@@ -5,7 +5,7 @@
 // (<area>/challenges.json names it):
 //
 // - `summary.md` (optional): the standard statement — frontmatter with the
-//   management fields (id, title, state, projects) and a free-form body;
+//   management fields (id, title, state, projects, tags) and a free-form body;
 // - any other files: source material that explains the challenge;
 // - `wedo/<trial>/`: one directory per trial, named and filled freely by
 //   whoever does the work; its `summary.md` is optional.
@@ -54,6 +54,7 @@ import { mkdir, rm, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml'
+import { normalizeTags } from '../shared/catalog.ts'
 import { git, gitBytes, gitOk } from './git.ts'
 import { withLock } from './lock.ts'
 import { openStore, transaction } from './sqlite.ts'
@@ -66,13 +67,17 @@ const ALLOCATED = /^ch-([0-9]{4,})$/
 export const CHALLENGE_STATES = ['open', 'resolved', 'withdrawn'] as const
 export type StandardState = typeof CHALLENGE_STATES[number]
 export type StateKind = StandardState | 'custom' | 'unspecified'
-export const STATE_FILTERS = ['all', ...CHALLENGE_STATES, 'custom', 'unspecified'] as const
+// `active`: neither resolved nor withdrawn (failure_farming p1) — what still asks for work.
+export const STATE_FILTERS = ['all', 'active', ...CHALLENGE_STATES, 'custom', 'unspecified'] as const
+const STANDARD_KEYS = ['id', 'title', 'state', 'projects', 'tags', 'signatures']
 export const OPERATION_STATES = ['pending', 'published', 'unsynced', 'conflict', 'refused', 'discarded'] as const
 export type OperationState = typeof OPERATION_STATES[number]
 const OPEN_OPS: OperationState[] = ['pending', 'unsynced', 'conflict']
 const PROJECT = /^[a-z0-9][a-z0-9_.-]{0,63}$/
 const STATE = /^[^\r\n]{1,60}$/
 const REQUEST = /^[A-Za-z0-9:._/#-]{8,200}$/
+const SIGNATURE = /^[^\r\n]{1,200}$/
+const cleanSignatures = (raw: readonly string[]) => [...new Set(raw.map(x => x.trim()).filter(Boolean))]
 const ACTOR = /^[^\n\r<>]{1,100}$/
 const MAX_TITLE = 200
 const MAX_BODY = 200_000
@@ -132,7 +137,11 @@ export function loadChallengeConfig(area: string): ChallengeConfig | { disabled:
 
 // The standard summary's fields. `state` is null when the summary names none
 // (or there is no summary); a state outside the standard three is kept.
-export interface Fields { title: string; state: string | null; projects: string[]; body: string }
+// `tags` (failure_farming p1) are free words in the braindump tag form;
+// `failure` marks a failure record (a problem with how the work went).
+// `signatures` (failure_farming p3): what makes a later case "the same" for whoever files cases (Observer):
+// plain strings, matched exactly (`end:auth`, `unowned-stop:<project>/<workflow>`, …).
+export interface Fields { title: string; state: string | null; projects: string[]; tags: string[]; signatures: string[]; body: string }
 export interface Person { at: string; by: string; commit: string }
 // A file of a challenge: `name` is its path inside the challenge's directory
 // (the same before and after challenge p3: `evidence/<f>` was
@@ -164,7 +173,7 @@ export interface Challenge extends Fields {
   updated: Person
   files: MaterialFile[] // its own files: neither its summary nor any trial's
   trials: Trial[]
-  extra: Record<string, unknown> // frontmatter fields beyond the four, kept as written
+  extra: Record<string, unknown> // frontmatter fields beyond the standard ones, kept as written
   problem?: string // why its summary could not be read as standard (it is shown as written)
 }
 export interface Source { kind: 'conversation'; conversation: string; message: number }
@@ -176,7 +185,7 @@ export interface OperationRow {
 }
 export interface Operation {
   id: number; request: string; kind: 'create' | 'edit'; challenge: string; base: string | null
-  fields: Partial<Fields> // what it sets in the summary (a create: all four)
+  fields: Partial<Fields> // what it sets in the summary (a create: all of them)
   files: { name: string; sha256: string; size: number }[] // added or replaced, by name in the challenge's directory
   drop: string[] // removed, by name
   paths: string[] // the repository paths it changes
@@ -184,15 +193,15 @@ export interface Operation {
   actor: string; onBehalfOf: string | null; run: string | null; attempt: string | null; source: Source | null; via: string; note: string
   state: OperationState; commit: string | null; current: string | null; error: string | null; tries: number; created: string; updated: string
 }
-interface RecordRow { id: string; state: string | null; state_kind: string; projects: string; text: string; commit_id: string; updated_at: string; data: string }
+interface RecordRow { id: string; state: string | null; state_kind: string; projects: string; tags: string; text: string; commit_id: string; updated_at: string; data: string }
 
 export interface Actor { by: string; onBehalfOf?: string | null; run?: string | null; attempt?: string | null; via: string }
 export interface AddFile { name: string; bytes: Buffer }
-export interface CreateInput extends Actor { request: string; title: string; body: string; projects?: string[]; state?: string; files?: AddFile[]; source?: Source | null; note?: string }
+export interface CreateInput extends Actor { request: string; title: string; body: string; projects?: string[]; tags?: string[]; signatures?: string[]; state?: string; files?: AddFile[]; source?: Source | null; note?: string }
 // An edit: summary fields, files (names in the challenge's directory, or in
 // `trial`'s when it is given) added or dropped — one commit. `base` is the
 // revision read; it may be left out only when every file is new.
-export interface EditInput extends Actor { request: string; base?: string | null; title?: string; body?: string; projects?: string[]; state?: string; trial?: string; files?: AddFile[]; drop?: string[]; source?: Source | null; note?: string }
+export interface EditInput extends Actor { request: string; base?: string | null; title?: string; body?: string; projects?: string[]; tags?: string[]; signatures?: string[]; state?: string; trial?: string; files?: AddFile[]; drop?: string[]; source?: Source | null; note?: string }
 export interface Accepted { operation: Operation; duplicate: boolean; record: Challenge | null; publication: Publication }
 export interface Publication { state: OperationState; commit: string | null; error: string | null; repository: string | null }
 
@@ -235,6 +244,23 @@ export class ChallengeStore {
         CREATE TABLE records (id TEXT PRIMARY KEY, state TEXT, state_kind TEXT NOT NULL, projects TEXT NOT NULL, text TEXT NOT NULL, commit_id TEXT NOT NULL,
           updated_at TEXT NOT NULL, data TEXT NOT NULL);
         CREATE TABLE trials (challenge TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (challenge, name));
+        DELETE FROM meta WHERE key IN ('indexed', 'indexed-at');
+      `),
+    }, {
+      // failure_farming p1: tags are a standard field. The index is derived:
+      // emptied and rebuilt from the repository; the journal is untouched.
+      version: 3,
+      up: db => db.exec(`
+        DELETE FROM records; DELETE FROM trials;
+        ALTER TABLE records ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+        DELETE FROM meta WHERE key IN ('indexed', 'indexed-at');
+      `),
+    }, {
+      // failure_farming p3: signatures are a standard field; the index is rebuilt.
+      version: 4,
+      up: db => db.exec(`
+        DELETE FROM records; DELETE FROM trials;
+        ALTER TABLE records ADD COLUMN signatures TEXT NOT NULL DEFAULT '[]';
         DELETE FROM meta WHERE key IN ('indexed', 'indexed-at');
       `),
     }])
@@ -324,10 +350,10 @@ export class ChallengeStore {
     const records = head ? await this.assemble(head, null) : []
     this.tx(() => {
       this.db.exec('DELETE FROM records; DELETE FROM trials')
-      const ins = this.db.prepare('INSERT INTO records (id, state, state_kind, projects, text, commit_id, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      const ins = this.db.prepare('INSERT INTO records (id, state, state_kind, projects, tags, signatures, text, commit_id, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       const tri = this.db.prepare('INSERT INTO trials (challenge, name, text) VALUES (?, ?, ?)')
       for (const r of records) {
-        ins.run(r.id, r.state, r.stateKind, JSON.stringify(r.projects), `${r.title}\n${r.body}`, r.commit, r.updated.at, JSON.stringify(r))
+        ins.run(r.id, r.state, r.stateKind, JSON.stringify(r.projects), JSON.stringify(r.tags), JSON.stringify(r.signatures ?? []), `${r.title}\n${r.body}`, r.commit, r.updated.at, JSON.stringify(r))
         for (const t of r.trials) tri.run(r.id, t.name, t.summary ? `${t.summary.title ?? ''}\n${t.summary.body}` : '')
       }
       this.setMeta('indexed', head ?? '')
@@ -398,28 +424,33 @@ export class ChallengeStore {
 
   // ---- reading -----------------------------------------------------------------------
 
-  // Published challenges by text, project and state, newest change first;
-  // with counts per state kind (for the same text and project), the custom
-  // states seen and every project named. Text matches a challenge's id,
-  // title, summary and projects, and its trials' names and summaries; the
-  // trials that matched are named (`matches`). Files are not searched.
-  list(q: { text?: string; project?: string; state?: string; limit?: number; offset?: number } = {}) {
+  // Published challenges by text, project, tag and state, newest change
+  // first; with counts per state kind (for the same text, project and tag),
+  // the custom states seen and every project named. Text matches a
+  // challenge's id, title, summary, projects and tags, and its trials' names
+  // and summaries; the trials that matched are named (`matches`). Files are
+  // not searched. A tag matches exactly, without case.
+  list(q: { text?: string; project?: string; tag?: string; signature?: string; state?: string; limit?: number; offset?: number } = {}) {
     const where: string[] = []
     const args: string[] = []
     const words = q.text?.trim() ? q.text.trim().split(/\s+/).slice(0, 8) : []
     const likes = words.map(w => `%${w.replace(/[\\%_]/g, c => `\\${c}`)}%`)
     for (const like of likes) {
-      where.push('(id LIKE ? ESCAPE \'\\\' OR text LIKE ? ESCAPE \'\\\' OR projects LIKE ? ESCAPE \'\\\' OR EXISTS (SELECT 1 FROM trials t WHERE t.challenge = records.id AND (t.name LIKE ? ESCAPE \'\\\' OR t.text LIKE ? ESCAPE \'\\\')))')
-      args.push(like, like, like, like, like)
+      where.push('(id LIKE ? ESCAPE \'\\\' OR text LIKE ? ESCAPE \'\\\' OR projects LIKE ? ESCAPE \'\\\' OR tags LIKE ? ESCAPE \'\\\' OR EXISTS (SELECT 1 FROM trials t WHERE t.challenge = records.id AND (t.name LIKE ? ESCAPE \'\\\' OR t.text LIKE ? ESCAPE \'\\\')))')
+      args.push(like, like, like, like, like, like)
     }
     if (q.project) { where.push('EXISTS (SELECT 1 FROM json_each(records.projects) WHERE value = ?)'); args.push(q.project) }
+    if (q.tag?.trim()) { where.push('EXISTS (SELECT 1 FROM json_each(records.tags) WHERE lower(value) = lower(?))'); args.push(q.tag.trim().replace(/^#+/, '')) }
+    if (q.signature?.trim()) { where.push('EXISTS (SELECT 1 FROM json_each(records.signatures) WHERE value = ?)'); args.push(q.signature.trim()) }
     const base = where.length ? `WHERE ${where.join(' AND ')}` : ''
     const counts = { open: 0, resolved: 0, withdrawn: 0, custom: 0, unspecified: 0 } as Record<StateKind, number>
     for (const r of this.all<{ k: string; n: number }>(`SELECT state_kind AS k, count(*) AS n FROM records ${base} GROUP BY state_kind`, ...args)) counts[r.k as StateKind] = r.n
     const custom = this.all<{ state: string; n: number }>(`SELECT state, count(*) AS n FROM records ${base ? `${base} AND` : 'WHERE'} state_kind = 'custom' GROUP BY state ORDER BY state`, ...args).map(r => ({ state: r.state, count: r.n }))
-    // A state filter: a kind (open, resolved, withdrawn, custom, unspecified), all, or one custom state exactly.
+    // A state filter: a kind (open, resolved, withdrawn, custom, unspecified), all, active, or one custom state exactly.
     const state = q.state ?? 'all'
-    const [filtered, fargs] = state === 'all' ? [base, []] : [`${base ? `${base} AND` : 'WHERE'} ${(STATE_FILTERS as readonly string[]).includes(state) ? 'state_kind' : 'state'} = ?`, [state]]
+    const and = base ? `${base} AND` : 'WHERE'
+    const [filtered, fargs] = state === 'all' ? [base, []] : state === 'active' ? [`${and} state_kind NOT IN ('resolved', 'withdrawn')`, []]
+      : [`${and} ${(STATE_FILTERS as readonly string[]).includes(state) ? 'state_kind' : 'state'} = ?`, [state]]
     const limit = Math.min(Math.max(q.limit ?? 50, 1), 500)
     const offset = Math.max(q.offset ?? 0, 0)
     const rows = this.all<RecordRow>(`SELECT * FROM records ${filtered} ORDER BY updated_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`, ...args, ...fargs)
@@ -550,6 +581,8 @@ export class ChallengeStore {
     }
     if (f.state !== undefined && f.state !== null && !STATE.test(f.state.trim())) throw new RequestError(400, `a state is one line of at most 60 characters (the standard ones: ${CHALLENGE_STATES.join(', ')})`)
     if (f.projects !== undefined && (!Array.isArray(f.projects) || !f.projects.every(p => typeof p === 'string' && PROJECT.test(p)))) throw new RequestError(400, 'projects are project ids (lower-case letters, digits, . _ -)')
+    if (f.tags !== undefined && (!Array.isArray(f.tags) || !f.tags.every(t => typeof t === 'string'))) throw new RequestError(400, 'tags are a list of words')
+    if (f.signatures !== undefined && (!Array.isArray(f.signatures) || !f.signatures.every(t => typeof t === 'string' && SIGNATURE.test(t)))) throw new RequestError(400, 'signatures are a list of one-line strings of at most 200 characters')
     if (f.body !== undefined && f.body.length > MAX_BODY) throw new RequestError(413, `a body is at most ${MAX_BODY} characters`)
   }
   // Files by name in the challenge's directory (under `prefix`, a trial's
@@ -607,7 +640,7 @@ export class ChallengeStore {
     this.need()
     if (!REQUEST.test(i.request)) throw new RequestError(400, 'a write needs a request identity (8–200 of A-Z a-z 0-9 : . _ / # -)')
     this.validActor(i)
-    const fields: Fields = { title: i.title.trim(), state: (i.state ?? 'open').trim(), projects: [...new Set(i.projects ?? [])], body: normalizeBody(i.body) }
+    const fields: Fields = { title: i.title.trim(), state: (i.state ?? 'open').trim(), projects: [...new Set(i.projects ?? [])], tags: cleanTags(i.tags ?? []), signatures: cleanSignatures(i.signatures ?? []), body: normalizeBody(i.body) }
     this.validate(fields)
     const f = this.validFiles(i.files ?? [], [], '')
     if (f.files.some(x => x.name === SUMMARY)) throw new RequestError(400, `${SUMMARY} is the summary itself: give its fields, not a file`)
@@ -633,7 +666,9 @@ export class ChallengeStore {
     const prefix = i.trial !== undefined ? `${WEDO}/${trialName(i.trial)}/` : ''
     const given: Partial<Fields> = {
       ...(i.title !== undefined ? { title: i.title.trim() } : {}), ...(i.state !== undefined ? { state: i.state.trim() } : {}),
-      ...(i.projects !== undefined ? { projects: [...new Set(i.projects)] } : {}), ...(i.body !== undefined ? { body: normalizeBody(i.body) } : {}),
+      ...(i.projects !== undefined ? { projects: [...new Set(i.projects)] } : {}), ...(i.tags !== undefined ? { tags: cleanTags(i.tags) } : {}),
+      ...(i.signatures !== undefined ? { signatures: cleanSignatures(i.signatures) } : {}),
+      ...(i.body !== undefined ? { body: normalizeBody(i.body) } : {}),
     }
     this.validate(given)
     const f = this.validFiles(i.files ?? [], i.drop ?? [], prefix)
@@ -883,6 +918,12 @@ interface LogEntry { commit: string; actor: string; at: string; subject: string;
 
 function validId(id: string) { if (!CHALLENGE_ID.test(id)) throw new RequestError(400, `"${id}" is not a challenge id (ch-0001, or the name of its directory)`) }
 const normalizeBody = (b: string) => b.replace(/\r\n/g, '\n').replace(/\s+$/, '')
+// Tags as a summary keeps them: the braindump tag form (shared/catalog.ts), each once.
+function cleanTags(raw: readonly string[]): string[] {
+  const n = normalizeTags(raw)
+  if (n.problems.length) throw new RequestError(400, `tags: ${n.problems.join('; ')}`)
+  return n.tags
+}
 
 function trailersOf(message: string): Record<string, string> {
   const out: Record<string, string> = {}
@@ -951,7 +992,7 @@ async function build(s: Shape, log: LogEntry[], read: (path: string) => Promise<
     return { commit: last?.commit ?? '', created: person(first), updated: person(last) }
   }
   const text = s.summary ? await read(s.summaryPath) : null
-  const r: ReturnType<typeof parseRecord> = text !== null ? parseRecord(s.id, text) : { title: s.id, state: null, projects: [], body: '', extra: {} }
+  const r: ReturnType<typeof parseRecord> = text !== null ? parseRecord(s.id, text) : { title: s.id, state: null, projects: [], tags: [], signatures: [], body: '', extra: {} }
   const trials = new Map<string, MaterialFile[]>()
   const own: MaterialFile[] = []
   for (const f of s.files) {
@@ -999,7 +1040,9 @@ const FRONT = /^(---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/
 // A new summary: id and the fields given, then the body.
 export function renderRecord(id: string, f: Partial<Fields>, extra: Record<string, unknown> = {}): string {
   const front = stringifyYaml({ id, ...(f.title !== undefined ? { title: f.title } : {}), ...(f.state !== undefined && f.state !== null ? { state: f.state } : {}), ...(f.projects !== undefined ? { projects: f.projects } : {}),
-    ...Object.fromEntries(Object.entries(extra).filter(([k]) => !['id', 'title', 'state', 'projects'].includes(k))) }, { lineWidth: 0 }).trimEnd()
+    ...(f.tags?.length ? { tags: f.tags } : {}),
+    ...(f.signatures?.length ? { signatures: f.signatures } : {}),
+    ...Object.fromEntries(Object.entries(extra).filter(([k]) => !STANDARD_KEYS.includes(k))) }, { lineWidth: 0 }).trimEnd()
   return `---\n${front}\n---\n\n${f.body ? `${f.body}\n` : ''}`
 }
 
@@ -1017,10 +1060,10 @@ export function updateSummary(id: string, text: string, f: Partial<Fields>): str
     if (m) {
       const doc = parseDocument(m[2]!)
       if (doc.errors.length) throw new Error(`the summary's frontmatter is not YAML: ${doc.errors[0]!.message}`)
-      for (const k of front) { if (k === 'state' && f.state === null) doc.delete('state'); else doc.set(k, f[k]) }
+      for (const k of front) { if ((k === 'state' && f.state === null) || (k === 'tags' && !f.tags?.length) || (k === 'signatures' && !f.signatures?.length)) doc.delete(k); else doc.set(k, f[k]) }
       head = `${m[1]}${doc.toString({ lineWidth: 0 }).replace(/\r?\n$/, '')}${m[3]}`
     } else {
-      head = `---\n${stringifyYaml(Object.fromEntries(front.filter(k => f[k] !== null).map(k => [k, f[k]])), { lineWidth: 0 }).trimEnd()}\n---\n`
+      head = `---\n${stringifyYaml(Object.fromEntries(front.filter(k => f[k] !== null && !(k === 'tags' && !f.tags?.length) && !(k === 'signatures' && !f.signatures?.length)).map(k => [k, f[k]])), { lineWidth: 0 }).trimEnd()}\n---\n`
       if (!bodyChanged) rest = `\n${rest}`
     }
   }
@@ -1028,13 +1071,13 @@ export function updateSummary(id: string, text: string, f: Partial<Fields>): str
   return `${head}${rest}`
 }
 
-// The standard reading of a summary: the four fields from its frontmatter,
+// The standard reading of a summary: the standard fields from its frontmatter,
 // with whatever else it holds kept. Nothing is replaced by a default: an
 // absent state is null, a nonstandard one is kept as written; what cannot be
 // read is named in `problem`, and the file is still shown as written.
 export function parseRecord(id: string, text: string): Fields & { extra: Record<string, unknown>; problem?: string } {
   const m = FRONT.exec(text)
-  const fallback = { title: id, state: null, projects: [] as string[], body: text.trim(), extra: {} }
+  const fallback = { title: id, state: null, projects: [] as string[], tags: [] as string[], signatures: [] as string[], body: text.trim(), extra: {} }
   if (!m) return { ...fallback, problem: 'the summary has no frontmatter' }
   let front: Record<string, unknown>
   try {
@@ -1046,8 +1089,10 @@ export function parseRecord(id: string, text: string): Fields & { extra: Record<
   if (front.id !== undefined && front.id !== id) problems.push(`its id is ${JSON.stringify(front.id)}, not ${id} (the directory names the challenge)`)
   const state = front.state === undefined || front.state === null ? null : typeof front.state === 'string' ? front.state : (problems.push(`state ${JSON.stringify(front.state)} is not text`), String(JSON.stringify(front.state)))
   const projects = Array.isArray(front.projects) ? front.projects.filter((p): p is string => typeof p === 'string') : (front.projects !== undefined && problems.push('projects is not a list'), [])
-  const extra = Object.fromEntries(Object.entries(front).filter(([k]) => !['id', 'title', 'state', 'projects'].includes(k)))
-  return { title: typeof front.title === 'string' && front.title.trim() ? front.title.trim() : id, state, projects, body: m[4]!.replace(/^\n+/, '').replace(/\s+$/, ''), extra, ...(problems.length ? { problem: problems.join('; ') } : {}) }
+  const tags = Array.isArray(front.tags) ? normalizeTags(front.tags.filter((t): t is string => typeof t === 'string')).tags : (front.tags !== undefined && front.tags !== null && problems.push('tags is not a list'), [])
+  const signatures = Array.isArray(front.signatures) ? front.signatures.filter((t): t is string => typeof t === 'string') : (front.signatures !== undefined && front.signatures !== null && problems.push('signatures is not a list'), [])
+  const extra = Object.fromEntries(Object.entries(front).filter(([k]) => !STANDARD_KEYS.includes(k)))
+  return { title: typeof front.title === 'string' && front.title.trim() ? front.title.trim() : id, state, projects, tags, signatures, body: m[4]!.replace(/^\n+/, '').replace(/\s+$/, ''), extra, ...(problems.length ? { problem: problems.join('; ') } : {}) }
 }
 
 // A trial's summary: shown as written. Frontmatter, if any, is kept apart;

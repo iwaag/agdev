@@ -20,8 +20,8 @@ work is done — to solve later, in any project, possibly together. Each one
 is a directory, challenges/<id>/, in the shared challenge repository:
 
   challenges/ch-0001/
-    summary.md            the statement: frontmatter id, title, state, projects
-                          and a free-form Markdown body (optional, standard)
+    summary.md            the statement: frontmatter id, title, state, projects,
+                          tags and a free-form Markdown body (optional, standard)
     voice.wav, …          source material that explains it (any names, any folders)
     wedo/<trial>/…        one directory per trial: whatever you tried, learned or
                           made — an idea, a failed experiment, a partial or a
@@ -33,7 +33,17 @@ you never type it into a file. Recording or reading starts no work; a
 finished run resolves nothing and a new trial changes no state. The state is
 the summary's: open | resolved | withdrawn are the standard ones; another
 value is kept as written, and none means unspecified. Resolved and withdrawn
-challenges still take trials.
+challenges still take trials. Tags are free words (the braindump tag form);
+one has a meaning here: failure.
+
+Failure records: a problem with how the work went — you were blocked, misled,
+made to wait, a hand-off went wrong, a tool got in the way, an annoyance that
+keeps coming back — is a challenge tagged failure. Search first
+(list --tag failure --text <words>); when one fits, add the new case as a file
+beside it, occurrences/<YYYY-MM-DD>-<slug>.md (publish needs no --base for a new
+file); otherwise create one --tag failure. Say what happened (runs, times), the
+state it left, why nothing resolved it and what you did not verify. One command,
+then go on with the work.
 
 A trial's summary.md is yours to shape. What was tried, what was learned,
 which files show it and what is still open often help the next reader; none of
@@ -41,11 +51,14 @@ it is required. Link files with relative paths (![](out.png), [take 2](take2.wav
 [the input](../../voice.wav)).
 
 Reading
-list [--text <words>] [--project <id>] [--state <s>] [--limit <n>]
+list [--text <words>] [--project <id>] [--tag <t>] [--signature <s>] [--state <s>] [--limit <n>]
                               every project's challenges, newest change first. Text matches
-                              ids, titles, summaries and trial names/summaries (not files);
-                              --state: open|resolved|withdrawn|custom|unspecified|all, or a
-                              state as written
+                              ids, titles, summaries, tags and trial names/summaries (not
+                              files); --tag one tag exactly; --signature one signature exactly
+                              (failure records: end:auth, unowned-stop:<project>/<workflow>, …);
+                              a record's occurrences/ files are counted; --state: active (the default:
+                              neither resolved nor withdrawn)|open|resolved|withdrawn|custom|
+                              unspecified|all, or a state as written
 show <id> [--at <commit>]     the summary, its files and trials, and the revision (the commit
                               to edit on, or to pin); --at reads a commit exactly as it was
 files <id> [--trial <name>] [--at <commit>]
@@ -61,14 +74,17 @@ publish <id> [--trial <name>] <path>[=<name>]... [--base <commit>] [--drop <name
                               brings its whole tree (=<name> puts it under that folder; .git
                               is skipped; a symbolic link pointing outside it is refused).
                               New files need no --base; replacing or dropping files does
-create --title <t> (--body <text> | --file <f|->) [--project <id>]... [--state <s>]
+create --title <t> (--body <text> | --file <f|->) [--project <id>]... [--tag <t>]... [--signature <s>]... [--state <s>]
        [--add <path>[=<name>]]... [--source-message <conv>:<id>] [--note <t>]
                               a new challenge (its id is allocated); --add puts source
                               material beside its summary
 edit <id> --base <commit> [--title <t>] [--body <text> | --file <f|->] [--project <id>]...
-       [--state <s>] [--add <path>[=<name>]]... [--drop <name>]... [--trial <name>] [--note <t>]
+       [--tag <t>... | --no-tags] [--signature <s>... | --no-signatures] [--state <s>]
+       [--add <path>[=<name>]]... [--drop <name>]... [--trial <name>] [--note <t>]
                               changes only what you name: the summary's other fields, its
-                              hand-written frontmatter and (unless --body) its body stay
+                              hand-written frontmatter and (unless --body) its body stay;
+                              --tag, --signature (and --project) given replace the whole
+                              list; --no-tags, --no-signatures clear it
 resolve|withdraw|reopen <id> --base <commit> [--note <why>]
                               a state change is an ordinary edit; --note is its commit message
 ops [--all]                   the journal: writes not yet published (unsynced, conflict, …)
@@ -171,7 +187,10 @@ export function collectFiles(specs: string[], fail: (m: string) => Error): { fil
 
 const short = (c: string | null | undefined) => c ? c.slice(0, 12) : '—'
 const stateText = (c: { state: string | null; stateKind?: string }) => c.state === null ? '(unspecified)' : c.stateKind === 'custom' ? `${c.state} (custom)` : c.state
-const recordLine = (c: Challenge) => `${c.id}  ${stateText(c).padEnd(9)} ${c.title}${c.projects.length ? `  [${c.projects.join(', ')}]` : ''}${c.trials.length ? `  ${c.trials.length} trial(s)` : ''}  (rev ${short(c.commit)}, ${c.updated.by} ${c.updated.at.slice(0, 10)})`
+const tagText = (c: { tags?: string[] }) => (c.tags ?? []).map(t => `#${t}`).join(' ')
+const occurrences = (c: Challenge) => c.files.filter(f => f.name.startsWith('occurrences/')).map(f => f.name).sort()
+const occurrenceText = (c: Challenge) => { const o = occurrences(c); return o.length ? `  ${o.length} occurrence(s), last ${o.at(-1)!.slice('occurrences/'.length, 'occurrences/'.length + 10)}` : '' }
+const recordLine = (c: Challenge) => `${c.id}  ${stateText(c).padEnd(9)} ${c.title}${c.projects.length ? `  [${c.projects.join(', ')}]` : ''}${c.tags?.length ? `  ${tagText(c)}` : ''}${occurrenceText(c)}${c.trials.length ? `  ${c.trials.length} trial(s)` : ''}  (rev ${short(c.commit)}, ${c.updated.by} ${c.updated.at.slice(0, 10)})`
 const opLine = (o: Operation) => `op ${o.id} ${o.kind} ${o.challenge}${o.trial ? ` ${WEDO}/${o.trial}` : ''} by ${o.actor}: ${o.state}${o.commit ? ` ${short(o.commit)}` : ''}${o.error ? ` — ${o.error}` : ''}`
 const fileLine = (f: MaterialFile, indent = '  ') => `${indent}${f.name}  ${f.size} bytes`
 const trialLine = (t: Trial) => `  ${t.dir}/  ${t.files.length} file(s)${t.summary ? `, summary${t.summary.title ? `: ${t.summary.title}` : ''}` : ', no summary'} — ${t.updated.by} ${t.updated.at.slice(0, 10)} (rev ${short(t.commit)})`
@@ -180,7 +199,7 @@ function showRecord(c: Challenge, o: { latest?: { commit: string } | null; pinne
   const at = o.pinned ? ` --at ${short(c.commit)}` : ''
   return [
     `${c.id}: ${c.title}${c.summary ? '' : ` (no ${SUMMARY})`}`,
-    `state ${stateText(c)}; projects ${c.projects.join(', ') || '(none)'}`,
+    `state ${stateText(c)}; projects ${c.projects.join(', ') || '(none)'}; tags ${tagText(c) || '(none)'}${c.signatures?.length ? `; signatures ${c.signatures.join(', ')}` : ''}${occurrenceText(c)}`,
     `revision ${c.commit}${o.pinned ? ` (pinned${o.latest && o.latest.commit !== c.commit ? `; the latest is ${short(o.latest.commit)}` : '; the latest'})` : ''} — edit on it with --base ${short(c.commit)}`,
     `recorded by ${c.created.by} ${c.created.at}; last changed by ${c.updated.by} ${c.updated.at}`,
     ...(c.layout === 'legacy' ? [`(the layout before challenge p3 at this commit: ${c.path} and evidence/${c.id}/)`] : []),
@@ -244,12 +263,12 @@ export async function challengeCommand(c: ChallengeCli): Promise<number> {
   try {
     switch (sub) {
       case 'list': {
-        const q = { text: c.opt('text'), project: c.opt('project'), state: c.opt('state') ?? 'all', limit: c.opt('limit') ? Number(c.opt('limit')) : undefined }
+        const q = { text: c.opt('text'), project: c.opt('project'), tag: c.opt('tag'), signature: c.opt('signature'), state: c.opt('state') ?? 'active', limit: c.opt('limit') ? Number(c.opt('limit')) : undefined }
         const r = service
           ? (await remote(service, 'GET', `api/challenges?${new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]))}`)).data as ReturnType<ChallengeStore['list']> & { operations: Operation[] }
           : (await local().sync(), { ...local().list(q), operations: local().operations({ open: true }) })
         const n = r.counts
-        const lines = [`${r.total} challenge(s)${q.state !== 'all' ? ` ${q.state}` : ''}${q.text ? ` matching "${q.text}"` : ''}${q.project ? ` of ${q.project}` : ''} (open ${n.open}, resolved ${n.resolved}, withdrawn ${n.withdrawn}, custom ${n.custom}${r.custom.length ? ` [${r.custom.map(x => `${x.state} ${x.count}`).join(', ')}]` : ''}, unspecified ${n.unspecified}):`,
+        const lines = [`${r.total} challenge(s)${q.state !== 'all' ? ` ${q.state}` : ''}${q.text ? ` matching "${q.text}"` : ''}${q.project ? ` of ${q.project}` : ''}${q.tag ? ` tagged ${q.tag}` : ''}${q.signature ? ` with signature ${q.signature}` : ''} (open ${n.open}, resolved ${n.resolved}, withdrawn ${n.withdrawn}, custom ${n.custom}${r.custom.length ? ` [${r.custom.map(x => `${x.state} ${x.count}`).join(', ')}]` : ''}, unspecified ${n.unspecified}):`,
           ...r.challenges.flatMap(x => [`  ${recordLine(x)}`, ...((x as { matches?: { trial: string; excerpt: string | null }[] }).matches ?? []).map(m => `      matched in ${WEDO}/${m.trial}${m.excerpt ? `: ${m.excerpt}` : ''}`)])]
         if (r.operations.length) lines.push('Not yet published:', ...r.operations.map(o => `  ${opLine(o)}`))
         c.out(lines.join('\n'), r)
@@ -297,7 +316,7 @@ export async function challengeCommand(c: ChallengeCli): Promise<number> {
       case 'create': {
         const title = c.opt('title')
         if (!title) throw c.usage('create --title <t> (--body <text> | --file <f|->)')
-        const fields = { title, body: bodyText() ?? '', projects: c.opts('project'), state: c.opt('state'), source: source(), note: c.opt('note') }
+        const fields = { title, body: bodyText() ?? '', projects: c.opts('project'), tags: c.opts('tag'), signatures: c.opts('signature'), state: c.opt('state'), source: source(), note: c.opt('note') }
         const files = collect(c.opts('add'))
         const w = writer({ ...fields, files: hashes(files) })
         if (service) return report((await remote(service, 'POST', 'api/challenges', { ...fields, request: w.request, author: w.by, onBehalfOf: w.onBehalfOf, run: w.run, attempt: w.attempt, via: 'cli', files: wire(files) })).data as Parameters<typeof report>[0])
@@ -308,11 +327,13 @@ export async function challengeCommand(c: ChallengeCli): Promise<number> {
         if (sub !== 'publish' && !base) throw c.usage(`${sub} <id> --base <commit>: the revision you read (wfe challenge show prints it)`)
         const state = sub === 'edit' ? c.opt('state') : sub === 'publish' ? undefined : ({ resolve: 'resolved', withdraw: 'withdrawn', reopen: 'open' } as const)[sub]
         const projects = c.opts('project')
+        const tags = c.opts('tag')
+        const signatures = c.opts('signature')
         const editing = sub === 'edit'
         const specs = sub === 'publish' ? names : editing ? c.opts('add') : []
         if (sub === 'publish' && !specs.length && !c.opts('drop').length) throw c.usage('publish <id> [--trial <name>] <path>[=<name>]...: the files or directories to publish')
         const files = collect(specs)
-        const fields = { base: base ?? null, title: editing ? c.opt('title') : undefined, body: editing ? bodyText() : undefined, projects: editing && projects.length ? projects : undefined, state, trial: c.opt('trial'), drop: sub === 'publish' || editing ? c.opts('drop') : [], source: source(), note: c.opt('note') }
+        const fields = { base: base ?? null, title: editing ? c.opt('title') : undefined, body: editing ? bodyText() : undefined, projects: editing && projects.length ? projects : undefined, tags: editing && c.flag('no-tags') ? [] : editing && tags.length ? tags : undefined, signatures: editing && c.flag('no-signatures') ? [] : editing && signatures.length ? signatures : undefined, state, trial: c.opt('trial'), drop: sub === 'publish' || editing ? c.opts('drop') : [], source: source(), note: c.opt('note') }
         const w = writer({ ...fields, files: hashes(files) })
         if (service) return report((await remote(service, 'POST', `api/challenges/${encodeURIComponent(needId())}`, { ...fields, request: w.request, author: w.by, onBehalfOf: w.onBehalfOf, run: w.run, attempt: w.attempt, via: 'cli', files: wire(files) })).data as Parameters<typeof report>[0])
         return report(await local().edit(needId(), { ...w, ...fields, files }))

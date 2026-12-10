@@ -134,7 +134,24 @@ class Store:
         return self.db.execute("SELECT * FROM assignments WHERE incident = ? ORDER BY n", (iid,)).fetchall()
 
     def open_assignments(self) -> list[sqlite3.Row]:
-        return self.db.execute("SELECT * FROM assignments WHERE closed IS NULL ORDER BY id").fetchall()
+        """Assignments still open whose incident is open: one of a closed incident is never taken up
+        (fixes/longtask_board p2: 45 such rows kept the recovery workspace read whole on every look)."""
+        marks = ",".join("?" * len(OPEN_STATES))
+        return self.db.execute(f"SELECT a.* FROM assignments a JOIN incidents i ON i.id = a.incident "
+                               f"WHERE a.closed IS NULL AND i.state IN ({marks}) ORDER BY a.id", OPEN_STATES).fetchall()
+
+    def close_orphaned_assignments(self, now: float | None = None) -> int:
+        """Close the open assignments of incidents that are no longer open, with the outcome
+        `incident-closed` and one `assignment-closed` event each. Returns how many."""
+        now = now or time.time()
+        marks = ",".join("?" * len(OPEN_STATES))
+        rows = self.db.execute(f"SELECT a.id, a.incident, a.n, i.outcome FROM assignments a JOIN incidents i ON i.id = a.incident "
+                               f"WHERE a.closed IS NULL AND i.state NOT IN ({marks})", OPEN_STATES).fetchall()
+        for r in rows:
+            why = f"its incident is closed ({r['outcome'] or 'no outcome'})"
+            self.db.execute("UPDATE assignments SET closed = ?, outcome = ?, note = COALESCE(note, ?) WHERE id = ?", (now, "incident-closed", why, r["id"]))
+            self.event(r["incident"], "assignment-closed", {"n": r["n"], "outcome": "incident-closed", "why": why})
+        return len(rows)
 
     # ---- outbox -------------------------------------------------------------------------
 

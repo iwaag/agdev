@@ -1,19 +1,20 @@
 // `wfe run …`: workflow runs from the command line (docs/runs.md). Thin over
 // server/runs.ts, the same operations the service uses; no command needs the
 // service running.
-import { readFileSync } from 'node:fs'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { RunResponse } from '../shared/api.ts'
 import { accessAt } from '../shared/access.ts'
 import { normalizeRepoPath, sessionPolicyOf } from '../shared/model.ts'
 import { docStepsOf, hasDocSteps, splitCounts } from '../shared/compile.ts'
-import { requestFrom, assessmentWords, describeSteps, effectiveOf, EXECUTOR_OPS, expectationStates, holderOf, knowledgeHistory, hostOf, notableEvents, questionState, runKey, type BecauseRef, type Correction, type EntrustRef, type HistoryEntry, type Instruction, type OpInput, type RunRecord, type RunRef } from '../shared/run.ts'
+import { givenMoments, type NodeGiven, requestFrom, assessmentWords, describeSteps, droppedNode, effectiveOf, ATTEMPT_OPS, expectationStates, holderOf, knowledgeHistory, hostOf, notableEvents, questionState, runKey, type BecauseRef, type Correction, type EntrustRef, type HistoryEntry, type Instruction, type OpInput, type RunRecord, type RunRef } from '../shared/run.ts'
 import {
-  adjustRun, checkRun, createRun, listRuns, readRun, recordDone, resolveRef, runDir, runOp, runResponse, usableRun, type AdjustResult, type CreateRunOptions,
+  adjustRun, checkRun, createRun, listRuns, newestRuns, readRun, recordDone, resolveRef, runDir, runOp, runResponse, usableRun, type AdjustResult, type CreateRunOptions,
 } from '../server/runs.ts'
 import { RequestError, type Workspace } from '../server/workspace.ts'
 import { humanBytes } from '../shared/shares.ts'
-import { runStatus } from '../shared/status.ts'
+import { runStatus, type StatusFacts } from '../shared/status.ts'
+import { hostFacts } from '../server/statusFacts.ts'
 import { sourceLabel } from '../shared/intake.ts'
 import { runSpace } from '../server/runspace.ts'
 import { integrationStatus } from '../shared/approval.ts'
@@ -34,6 +35,7 @@ export interface RunCli {
   serviceUrl: () => Promise<string | null> // the editor's base URL when it serves this registry
   exec: () => ExecStore // this host's execution management (queue, attempts, publication)
   area: () => string // the operating area (its node catalog is frozen into new runs, p7/ex1)
+  access?: () => Promise<import('../server/access.ts').AccessContext> // workflow_oriented p2: a node's guide of another project
 }
 
 // Said once in each help of an operation WFE may answer with reminders
@@ -91,11 +93,12 @@ One entry of an attempt's log in full (p10), as the run view's IO entry
 page shows it: the agent's message, tool call or result at that line,
 with credentials recognized by their shape masked. Reads only; never the
 raw log.`,
-  list: `wfe run list [<workflow>]
+  list: `wfe run list [<workflow>] [--all]
 
 Lists the runs of the project (or of one workflow): execution state, node
 counts, ready nodes, what waits for whom, last update. Runs whose record cannot
-be read are listed with the reason. Reads only.`,
+be read are listed with the reason. The newest 500 by last change are listed
+and the number left out is said; --all lists every run. Reads only.`,
   show: `wfe run show <run> [--history] [--rev <commit> | --rev root:<commit>]
 
 Shows one run: input and executor, the fixed definition and how its current
@@ -110,6 +113,19 @@ answers, artifacts, decisions, the run folder's files and the latest history
                   devdocs gitlink is followed, and the output names both.
 "running" is what the executor reported, not a check that anything runs.
 Reads only.`,
+  brief: `wfe run brief <run> [--resume]
+The brief an attempt of this run would be given now (a start, or with --resume a
+continuation), from the executor's own builder: the request, what it carried (an
+accepted manifest among it, docs/manifests.md), the plan and the nodes. A preview:
+nothing is recorded or queued.`,
+  adherence: `wfe run adherence <run> [--json]
+
+What each attempt did against what it was told (doer p3, docs/execution-methods.md
+*Adherence*): per attempt the node it was begun for, refusals by code, an untouched
+or left-running end, changes outside the run folder where its node has none, tool
+calls after its node's completion, completions under 2 s, talks completed unasked;
+turns, tokens (input, cache read, cache written, output) and seconds; summed. Read
+from the record, the exec store and the attempts' logs; nothing is written.`,
   state: `wfe run state <run> [--since <seq>]
 
 The run's current state in a few lines, for an agent continuing it
@@ -120,28 +136,14 @@ recorded and not yet taken up, every instruction not acknowledged and every
 delegation fact not taken up. --since <seq>: also one line per entry
 recorded after that seq. Not the whole record: wfe run show for that.
 Reads only.`,
-  storage: `wfe run storage <run>
+  discard: `wfe run discard <run> --by <name> [--dry-run]
 
-The run's working copy as a storage fact: ready, retiring, retired or restoring,
-whether its work is retained, why it keeps its copy, each worker's progress and
-the last failure. Independent of the run's status. docs/storage.md *Retirement*.`,
-  retire: `wfe run retire <run> --by <name> [--dry-run] [--discard <path>=<reason>]…
-
-Saves what the run's working copy holds and releases it. The record stays readable
-and writable; the run's number, receipts and links stay. --dry-run reports the
-inventory and changes nothing. Commits go to the project's retention repository,
-everything not committed to the run's archive, each verified before the tree goes.
-Data that cannot be classified keeps the copy; --discard names what is expendable,
-and why (recorded, reported at restoration). A worker that holds a copy must report
-first: until then the run stays retiring, and running this again continues. Refused
-with the reasons while anything still needs the tree. Exit 3 when refused.`,
-  restore: `wfe run restore <run> --by <name> [--dry-run]
-
-Brings back a retired run's working copy from its saved revisions and files, never
-from main, verified, with the latest record. Starts nothing: no job, no integration,
-no notification. On a retirement not finished, abandons it (the tree was never
-released). A job that needs the tree starts this by itself. --dry-run checks that
-the archive and the commits are available.`,
+Deletes a finished run's folder now, whatever its keep: the tree, the record copy,
+the envelope, its copies on workers and its run branches. Nothing is kept but its
+tombstone; it is read by name from its record on the project's default branch.
+Refused with the reasons while the run is not finished, its work is not published
+or integrated, or something still needs its tree. Exit 3 when refused.
+docs/storage.md *Lifetime*.`,
   check: `wfe run check [<run>]
 
 Checks one run, or every run: run.json parses, its history replays to exactly
@@ -150,13 +152,34 @@ record belongs to this project and location. Reads only; it never repairs. Exit 
 (warnings allowed); 1 otherwise.`,
   start: `wfe run start <run> <node> [--reason <text>]
 
-Records starting or reopening a node. Dependency edges suggest an order;
-any known node can start, including completed, waiting and failed work.
-An open attempt supplies its attempt id; stale writers receive its actual state. Writes run.json. Writes run.json.`,
+Records starting or reopening a node. The service keeps the graph's order:
+a node starts only after every node before it is completed; completed,
+waiting and failed work can start again. An open attempt supplies its
+attempt id; stale writers receive its actual state. Writes run.json.
+
+The answer is the node's brief (workflow_oriented p2): its name and
+description, what is expected of its result, its guide in full (the node's
+own text or the file its definition names, as the run's base has it), where
+it came from (template, fragment) and what follows it. Read what an agent
+must know at this node there, when it matters, not at the run's start. The
+guide given is recorded with the start, by hash. Starting it again gives it
+again. The same brief was given when the node became ready (the attempt's
+brief, or the answer of the completion before it); a consultation node's
+brief also carries the node catalog and the fragments.`,
+  node: `wfe run node <run> <node>
+
+Prints a node's brief, as wfe run start answers with it, without recording
+anything: to read a node before it is reached, or again.`,
   progress: `wfe run progress <run> <node> --note <text>
 
 Adds a progress note to a running or waiting node; its state stays. Writes run.json.`,
   wait: `wfe run wait <run> <node> --reason <text> --holder <who> --external <ref> [--deadline <time|90s|20m|2h>]
+       wfe run wait <run> <node> --delegation <d> --reason <text>
+
+--delegation: a running delegate node waits on its open delegation again
+(the child failed or was cancelled and you wait for its holder; a notice or
+an answered question returns the node to waiting by itself); refused while
+facts of it are not taken up.
 
 Records that a running node waits for an external result: why, who or what
 holds the next move, and a reference to what is awaited. For a question use
@@ -164,24 +187,77 @@ ask. --deadline says when the result is expected at the latest (an ISO time
 or a duration from now); a monitor treats the wait as uncertain after it and
 looks into it, while a wait inside it is left alone. Nothing changes state
 because of a deadline. Writes run.json.`,
-  complete: `wfe run complete <run> <node> --outcome <text> [--artifact <path>]... [--agreement <question>]
+  complete: `wfe run complete <run> <node> --outcome <text> [--handover <text>|@<file>] [--artifact <path>]... [--agreement <question>] [--as-guided]
+
+Under an execution method of scope node (doer/node-by-node), an attempt completes
+only its own node and its report, and --handover is required for a node that is
+neither a documentation step nor a talk: what the next node's agent (a new
+session) must know that the outcome and the diff do not say — what was left,
+what to distrust, where to look (handover-missing otherwise). The next node is
+the next attempt's: end your turn after this node and its report. Under
+attempt.session continue (doer/steered) --handover is optional: the session
+remembers, and the next node comes as the next prompt of the same conversation.
 
 Records the outcome of a running node. Available documentation is recorded
 by hash. Documents, plan agreement, review decisions, acknowledged input and
 presentation shutdown are optional records and do not gate completion.
 A combined adjustment is available with --definition and --completing. Writes run.json.
+
+The answer gives the brief of each node this completion makes ready (in
+full when there is one, named with sizes when several), before its work;
+the giving is recorded by hash (workflow_oriented p3 ex1).
+
+A completion that comes too soon is answered once with the node's brief:
+a node with a guide or expectations, started less than a minute ago
+(WFE_NODE_MIN_SECONDS) with no progress note since. Read it, then either
+complete the node as it is with --as-guided (recorded with how soon and
+when its brief was given), or go back to the work. No completion is refused
+for being fast; a node without guide and expectations is never asked.
 ${REMINDERS}`,
   fail: `wfe run fail <run> <node> --reason <text>
 
 Records that a problem prevents the running or waiting node from continuing.
-Dependent nodes stay blocked. Writes run.json.`,
+Dependent nodes stay blocked until it is resumed, adjusted or cancelled.
+Writes run.json.`,
   cancel: `wfe run cancel <run> [<node>] --reason <text> [--because answer:<q>[:<n>]|instruction:<i>]
 
 Discontinues one node, or (without <node>) the whole run: every pending,
-running or waiting node is cancelled in the same entry. Final. The run's
+running or waiting node is cancelled in the same entry. Final. A cancelled
+node is dropped: the steps after it go on without it (its report is not
+written); a failed node, by contrast, blocks what follows it. It is not a way
+to end an attempt early: a node that waits on a delegation, a question or an
+external result is left waiting (wfe run wait). The run's
 working copy, records and saved branch stay as they are (nothing is
 reverted). --because names the person's answer or instruction you acted on
 (the record shows whose words they were). Writes run.json.`,
+  handoff: `wfe run handoff <run> --needs <what a person must do> [--to <person>] [--then <command>] [--incident <id>] [--by <name>]
+
+Hands a run held interrupted or unknown to a person, when whoever looked at it
+(a recovery agent, Omni, a person) concluded that a retry cannot help — a lost
+login, a credential, a missing machine, a decision outside the run. The hold
+stays; it now names the person (--to, default: the person the run acts for),
+what they must do (--needs, in words they can act on) and the command to run
+afterwards (--then, usually the wfe run recover … the recovery would have run).
+From then on the run reads "Needs a person · <needs>" and wfe observe names
+person:<to>; a delegating parent is woken with a needs-person fact; Observer
+closes the incident (--incident) as handed-off and tells the owners once with
+these words, and assigns no further recovery for it. A later wfe run recover or
+a person's wfe run resume lifts the hold and the hand-off together. Refused
+when an attempt is open, the run is not held, or the hold is a person's stop
+(state). Writes run.json.`,
+  choice: `wfe run choice <run> --here --because <text>
+wfe run choice <run> --other <workflow>|<project>/<workflow> --because <text>
+
+Records whether this workflow serves the run's request or another does (workflow_oriented p3,
+docs/runs.md *Choice and hand-back*). --because names the workflows you considered (wfe workflows
+<project>) and why. The consultation (workflow__talk) does not complete without it.
+--other is a hand-back: WFE asks the requester (a delegating run, else the person) with what that
+workflow serves, your reasons, the node you reached, the node guides you were given and what you
+changed. They answer "there" (this run ends as handed-back and WFE makes the request there with
+the same words; a delegating run's delegate node follows it) or "here" (the run goes on; their
+answer arrives as their instruction). Until then no node starts: end your turn.
+Nothing serves it? That is not a hand-back: freework, and an adjustment of this run.
+Record it from the node you are at (a node must be running). Writes run.json.`,
   ask: `wfe run ask <run> [<node>] --question <text> --to <who> [--id q<n>] [--about-plan] [--about-adjustment <name>] [--subject <path>]... [--presentation <p>] [--output <o>]
 
 Records a question (ids q1, q2, … unless --id). With <node>, the running node
@@ -199,6 +275,14 @@ external output (wfe run publish): its bytes on the share are verified against
 its manifest in full, and the manifest is recorded as a subject, alone or
 with a presentation (a preview of it). Writes run.json.
 ${REMINDERS}`,
+  reserve: `wfe run reserve <run> (--point <id> | --kind milestone|reserved --clause "<the manifest's words>") --needs "<what needs the person's judgment>" [--node <n>] [--ask "<question>" --to <person>]
+
+situation_aware_workflow p1 (docs/cycles.md). In a cycle of a long task, records that this run reached a point the
+accepted manifest reserves for the person: a named review milestone or a decision/operation only the person makes
+(--point names one of the cycle's policy points; otherwise quote the clause). Do it before completing the node before
+a routine review: WFE then keeps that review required (prepare it as usual) instead of skipping it. With --ask, the
+question is asked from --node (running), and that node waits for the answer; work that does not depend on it goes on.
+Once per point: a retry finds the same record and question. Writes run.json.`,
   answer: `wfe run answer <run> <question> --answer <text> [--from <person>] [--source-message <conversation>:<id>]
 
 Records an answer to that question. The waiting node stays waiting until the
@@ -226,12 +310,22 @@ Records a person's additional instruction to the run (the same record an
 instruction in its conversation becomes): it changes no node and interrupts
 nothing; the executor sees it in its next state read or attempt brief. --from names whose
 words they are (default --by). Writes run.json.`,
-  ack: `wfe run ack <run> <instruction>... --response incorporate|clarify|new-run --note <text>
+  ack: `wfe run ack <run> <instruction>... --response incorporate|clarify|new-run --note <text> [--not-review <why>]
 
 Records that the executor took up these instructions and what it will do:
 incorporate them into upcoming work, clarify them with a question to the
 person, or explain why they need a new run. It tells the person their words
-reached the executor; no transition waits for it. Writes run.json.`,
+reached the executor; no transition waits for it. Writes run.json.
+
+An instruction that arrived while one of this run's human review rounds is
+still undecided is usually the person's answer to the review. Record it on
+the round before incorporating it: their acceptance with
+  wfe review approve <run> <rv> --because instruction:<i>
+or their feedback with
+  wfe review request-changes <run> <rv> --feedback <their words> --because instruction:<i>
+and prepare a new round (--previous <rv>) once the work is redone. An
+incorporate ack of such an instruction is refused (review-undecided) until the
+round is decided, unless --not-review says why it does not concern it.`,
   correction: `wfe run correction <run> [<c>] [--note <text>] [--no-change --note <why>]
 
 A correction is the run that delegated this one returning its completed
@@ -273,6 +367,28 @@ completing entry you assessed (wfe run result shows it); a newer result
 is refused, not corrected blind. Returning what the request asked for
 needs nobody's go-ahead; it is recorded as your finding (--evidence:
 what you read or ran). Materially new work is the person's to decide.`,
+  service: `wfe run service try [<service>…] [--data empty|copy] [--run <workspace>/<workflow>/<run>]
+wfe run service show | end [--run <workspace>/<workflow>/<run>]
+
+A trial (docs/services.md, Trials): the cluster runs the project's services
+from this run's commit, beside the live ones, on ports it gives, so a
+changed service is seen running before the run ends. try: every service the
+project declares at the commit, or the named ones. The commit is the head of
+the run's branch on Gitea: commit your work and push it first
+(git push origin HEAD:refs/heads/<the run's branch>). The service's node
+starts it at its next pass; you start nothing yourself. Asking again
+replaces the trial (the new commit, the same ports where possible, its data
+anew). --data empty (default): an empty data folder; copy: the live
+service's data folder as it is now (at most 5 GiB). A tried service reads
+AGDEV_SERVICE_PORT (its trial port), AGDEV_SERVICE_PORT_<NAME> (its
+project's other services: tried ones on their trial ports, the others live)
+and AGDEV_SERVICE_TRIAL (set only in a trial: it must not write where the
+live one keeps the person's work). It gets no secret of the live service.
+The trial ends with the run (completed, stopped, cancelled), with end, or 48
+hours after it was asked; its processes and its folder are then removed. It
+is not a place to keep anything. Inside an attempt it is this run's; a
+person names the run with --run. try and end write the cluster's trials;
+show reads.`,
   integrate: `wfe run integrate <run> [--dry-run|--status] [--by <actor>]
 
 Integrates the actual saved run copy into its recorded target branches.
@@ -328,9 +444,10 @@ Refused (exit 1) when: the hold is a person's (stopped), the run is cancelled,
 or it is not held and nothing in it waits for the executor or a job is queued
 (recover-human-hold, run-cancelled, state, recover-owned); the hold follows
 another attempt (recover-stale); --expect-seq is outdated (outdated); a
-process of the run still lives on this host (recover-process-alive); the run
-was already recovered 2 times since the last person's instruction (recover-budget).
-The same incident and attempt are recorded once. On success the resumption is
+process of the run still lives on this host (recover-process-alive). WFE
+counts no budget: Observer assigns at most max_assignments recoveries per
+incident (2 by default), then tells the owners. A recovery also lifts a
+hand-off (wfe run handoff) with the hold. The same incident and attempt are recorded once. On success the resumption is
 queued; the next attempt's brief says it was continued by recovery and why.
 It grants no replay of side effects, no acceptance, no plan change and no
 answer. Writes run.json.`,
@@ -412,6 +529,20 @@ Records an artifact reference (a report, a result file). <path> is
 project-relative, relative to the current directory, or a file name in the
 run folder. A missing file is recorded and shown as missing. Writes run.json.`,
   adjust: `wfe run adjust <run> --definition <file|-> --reason <text> [--source agent|request|answer:<q>|instruction:<i>|agreement:<q>|person] [--dry-run] [--expect-revision <r>]
+wfe run adjust <run> --fragment <id> --at <node> [--with <yaml>] [--replace=<yaml>] [--omit <node,…>] [--reason <text>] [--source …] [--dry-run]
+
+--fragment puts a fragment of the run's catalog snapshot (wfe run nodes <run>
+lists them; e.g. standard-work: work, present, agent review, human review,
+cleanup) at the position of a node that has not started (typically the
+placeholder): that node goes, edges into it reach the fragment's entry and
+edges out of it leave its exit. Then add, change or remove nodes as the
+request needs with --definition, as for any adjustment.
+What is this run's own inside the fragment, by the fragment's node ids:
+--with '{human-review: {description: …}}' changes texts (name, description,
+repositories, confirms, expectations); --replace='{human-review: {type: talk,
+name: …, description: …}}' puts a whole node of its own there, keeping the
+edges; --omit present,cleanup leaves nodes out and joins their neighbours
+(not the entry or the exit).
 
 Records a revision of the work graph, bindings, documentation or execution
 choices, including running and completed work. Default source is agent;
@@ -530,6 +661,26 @@ The run's definition revisions: the original (r1) and each adjustment —
 parent, reason, source, who, when and what it changed. --show prints a
 revision's definition; --diff compares two (authored nodes and edges).
 Reads only.`,
+  'look-over': `wfe run look-over <file|-> --occasion <label> [--ref <url or run>] [--via <service>] [--receipt <id>] [--because instruction:<i>|answer:<q>]
+
+Records that the person looked over these finished runs together, on an
+occasion, without assessing each one (docs/reviews.md *Looked over together*,
+expo p2). <file> (or - for standard input) lists one run per line as <project>/<workflow>/<run> (a JSON
+array is read too). Each run is written under its own lock and gets one
+lookedOver entry {by, at, occasion: {label, ref?}, via, service?}; the answer
+says per run recorded, already (the same receipt) or skipped with why (not
+completed, cancelled, unknown). One run that cannot be recorded does not fail
+the others.
+
+It is the person's: outside an attempt it is recorded as the installation's
+person. From an executing attempt it relays the person's own words and needs
+--because instruction:<i> or answer:<q> of the attempt's own run; the person is
+recorded as by and the agent as relayed.by. It is not a review, not an
+approval, not an acceptance of a delegated result and not permission to
+integrate; it changes no node, wakes nothing and queues nothing.
+
+The level each run has (reviewed > looked-over > none) is in wfe run list,
+--json and wfe runs finished.`,
   decide: `wfe run decide <run> --decision accepted|rejected --evidence <ref> --by <actor> [--note <text>]
 wfe run decide <run> --decision accepted|rejected --question <q> [--note <text>]
 
@@ -546,25 +697,30 @@ export function runIndex(): string {
   show <run>               one run in full (--history, --rev [root:]<commit>)
   state <run>              current state and pending input only (--since <seq>: entries after it)
   check [<run>]            check records and their definition copies
-  storage / retire / restore <run>   the working copy's lifecycle (docs/storage.md)
-  start <run> <node>       record a start (ready nodes), resume, or restart a failed node
+  discard <run>            delete a finished run's folder now (docs/storage.md *Lifetime*)
+  start <run> <node>       record a start (ready nodes), resume, or restart a failed node; answers with the node's brief
+  node <run> <node>        a node's brief (description, expectations, guide, what follows), recording nothing
   progress <run> <node>    add a progress note
   wait <run> <node>        wait for an external result
   complete <run> <node>    record completion with an outcome
   fail <run> <node>        record a failure
-  cancel <run> [<node>]    discontinue a node or the run (final)
+  cancel <run> [<node>]    drop a node (the steps after it go on) or end the run (final)
   stop / resume <run>      hold (work kept; others go on), resume a held run
+  handoff <run>            hand an interrupted hold to a person: what they must do, what to run then
   assign <run>             perform the run on another execution node from its next attempt
   recover <run>            a recovering agent continues an interrupted/unknown hold (incident, attempt)
   session <run>            the run's harness sessions; --retire ends the current one
+  service try|show|end     a trial: the project's services from this run's commit, beside the live ones
   events <run>             notification-worthy events (selection only)
   io <run>                 the run's detailed IO channel; one IO entry in full (--attempt, --line)
+  choice <run> --here|--other <wf>   whether this workflow serves the request; --other hands it back (the requester answers)
   ask / answer / take-up / withdraw    questions
   instructions / instruct / ack       additional instructions: list, give, acknowledge
   correction <run> [<c>]   a delegating or requesting run returned this run's result: list, take up, --no-change
   result <ws>/<wf>/<run>   a run's latest result: the claim beside its records, what to judge, and who may return it
   return <ws>/<wf>/<run>   as the run that requested it, return its result for correction
   access <run> [<path>]... what the run's definition declares for a path
+  brief <run> [--resume]   the brief an attempt would be given now (preview; records nothing)
   attach <run> <path>      record an artifact
   input / inputs <run>     select an input set from a shared:// reference; list and verify them
   publish / outputs <run>  publish an output to a shared area; list and verify them
@@ -634,14 +790,17 @@ const ago = (at: string | null | undefined) => {
   return `${at} (${span} ago)`
 }
 
+const isObjLike = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 function entryLine(e: HistoryEntry): string {
   const d = e as unknown as Record<string, unknown>
-  const subject = [d.node && `node ${d.node}`, d.question && `question ${d.question}`, d.path && `${d.path}`,
+  // workflow_oriented p3: run.choice names its mode and target; its question is the service's, by id.
+  const choice = e.op === 'run.choice' ? `${String(d.mode)}${isObjLike(d.target) ? ` ${String(d.target.project)}/${String(d.target.workflow)}` : ''}${e.change.question?.[1] ? `, question ${e.change.question[1]}` : ''}` : ''
+  const subject = [d.node && `node ${d.node}`, choice, !choice && typeof d.question === 'string' && `question ${d.question}`, e.op === 'run.hand-back' && `answer ${String(d.answer)}`, d.path && `${d.path}`,
     e.op === 'instruction.receive' && `instruction ${e.change.instruction?.[1] ?? ''}`, Array.isArray(d.instructions) && `instructions ${(d.instructions as string[]).join(', ')} (${String(d.response)})`].filter(Boolean).join(', ')
   const moves = Object.entries(e.change.nodes ?? {}).map(([n, [a, b]]) => a === null ? `${n} added as ${b} (recorded afterwards)` : `${n} ${a}→${b}`)
   if (e.change.execution) moves.push(`run ${e.change.execution[0] ?? '—'}→${e.change.execution[1]}`)
   // improve_wfnode p1: an assessment's evidence is a list, its words are the status and note.
-  const detail = e.op === 'expectation.assess' ? `${String(d.key)} on ${String(d.node)}: ${String(d.status)}${d.note ? ` — ${String(d.note)}` : ''}` : (d.reason ?? d.outcome ?? d.text ?? d.evidence ?? d.external ?? d.note ?? '') as string
+  const detail = e.op === 'run.choice' ? String(d.because ?? '') : e.op === 'expectation.assess' ? `${String(d.key)} on ${String(d.node)}: ${String(d.status)}${d.note ? ` — ${String(d.note)}` : ''}` : (d.reason ?? d.outcome ?? d.text ?? d.evidence ?? d.external ?? d.note ?? '') as string
   return `  ${String(e.seq).padStart(3)} ${e.at}  ${e.op.padEnd(17)} ${e.by} (${e.via})${subject ? `  ${subject}` : ''}${moves.length ? `  [${moves.join(', ')}]` : ''}${detail ? `\n${' '.repeat(30)}${first(detail, 140)}` : ''}`
 }
 
@@ -651,10 +810,26 @@ export function correctionLines(k: Correction): string[] {
     `     why: ${first(k.reason, 400)}`, `     add: ${first(k.text, 600)}`, ...(k.takenUp?.note ? [`     note: ${first(k.takenUp.note, 300)}`] : [])]
 }
 
-export function describeRun(r: RunResponse, opts: { history?: boolean; url?: string | null } = {}): string {
+export function describeRun(r: RunResponse, opts: { history?: boolean; url?: string | null; facts?: Pick<StatusFacts, 'job' | 'recovery' | 'delivery'> } = {}): string {
   const rec = r.record
   const lines: string[] = []
   if (r.revInfo) lines.push(`As committed in the ${r.revInfo.owner === 'root' ? 'project root' : 'devdocs repository'} at ${r.revInfo.commit.slice(0, 10)} (${r.revInfo.date}): ${r.revInfo.subject}${r.revInfo.root ? ` — the devdocs gitlink of root commit ${r.revInfo.root.slice(0, 10)}` : ''}`)
+  // controllable_run p4: a deleted run without run.json is described from its summary.
+  if (!rec && r.summary) {
+    const x = r.summary.summary
+    lines.push(`Run ${r.ref} — ${x.cancelled ? 'cancelled' : x.state}, ${r.deleted?.why === 'elsewhere' ? `made by ${r.deleted.by} (shared repository; its full record is in that installation's WFE)` : `deleted${r.deleted ? ` ${r.deleted.at}` : ''}`} (record: ${x.record}; read from ${r.summary.from === 'tombstone' ? 'its tombstone' : 'summary.json on the default branch'})`)
+    if (opts.url) lines.push(`Browser: ${opts.url}`)
+    lines.push(`Project: ${x.project}`, `Request: ${x.input.file}${x.input.author ? `, the words of ${x.input.author}` : x.input.requester ? `, by ${x.input.requester}` : ''}`, `Executor: ${x.executor.name}`,
+      `Definition: ${x.definition.root} (${x.definition.source?.kind ?? 'unknown'}${x.definition.source && 'commit' in x.definition.source && x.definition.source.commit ? ` ${String(x.definition.source.commit).slice(0, 10)}` : ''})${x.definition.method ? `; method ${x.definition.method}` : ''}${x.definition.revisions ? `; ${x.definition.revisions} revision(s)` : ''}`,
+      `Created ${x.created}; started ${x.started ?? '—'}; ended ${x.ended ?? '—'}; seq ${x.seq}`)
+    if (x.cancelled) lines.push(`Cancelled by ${x.cancelled.by}: ${x.cancelled.reason}`)
+    lines.push('Nodes:', ...Object.entries(x.nodes).map(([id, n]) => `  ${id.padEnd(20)} ${n.state}${n.outcome ? ` — ${n.outcome}` : ''}${n.failure ? ` — failed: ${n.failure}` : ''}`))
+    if (x.decisions.length) lines.push(`Decisions: ${x.decisions.map(d => `${d.decision} by ${d.by}`).join(', ')}`)
+    if (x.outputs?.length) lines.push('Shared outputs:', ...x.outputs.map(o => `  ${o.id} ${o.title} (${o.candidate}) ${o.count} files, ${o.bytes} bytes — ${o.ref}`))
+    if (r.files?.length) lines.push(`Committed files: ${r.files.map(f => f.name).join(', ')}`)
+    if (x.recoveries) lines.push(`Recoveries: ${x.recoveries}`)
+    return lines.join('\n')
+  }
   if (!rec) {
     lines.push(`Run ${r.ref} (${r.dir}) cannot be used: ${r.problem?.code ?? r.problem?.kind}: ${r.problem?.message}`,
       'Nothing was changed. Restore or fix the files by hand; wfe run check shows the difference.')
@@ -662,7 +837,7 @@ export function describeRun(r: RunResponse, opts: { history?: boolean; url?: str
   }
   const ex = rec.execution
   lines.push(`Run ${r.ref} — ${ex.state}   (${r.dir})`)
-  if (!r.revInfo) lines.push(`Status: ${runStatus(rec).text}`)
+  if (!r.revInfo) lines.push(`Status: ${runStatus(rec, opts.facts ?? {}).text}`)
   if (opts.url) lines.push(`Browser: ${opts.url}`)
   const i = rec.input
   lines.push(requestFrom(i) === 'person'
@@ -671,6 +846,8 @@ export function describeRun(r: RunResponse, opts: { history?: boolean; url?: str
   lines.push(`Executor: ${rec.executor.name} (backend: ${rec.executor.backend ?? 'unknown'})`)
   const defs = Object.entries(rec.definition.workflows)
   lines.push(`Project: ${rec.project}`)
+  const fromText = { workflow: 'the workflow', project: 'project.yaml', installation: 'the installation\'s record.json', builtin: 'default' } as const
+  lines.push(`Record: ${rec.definition.record ?? 'all'} (${fromText[rec.definition.recordFrom ?? 'builtin']}) — ${(rec.definition.record ?? 'all') === 'all' ? 'the whole run folder is committed' : rec.definition.record === 'documents' ? 'its documents, manifests and summary.json are committed; the rest lives with the envelope' : 'nothing is committed'}`)
   lines.push(`Definition (fixed): ${rec.definition.root} in ${r.dir}/definition/`)
   for (const [id, d] of defs) {
     const s = r.sources.find(x => x.workflow === id)
@@ -684,6 +861,8 @@ export function describeRun(r: RunResponse, opts: { history?: boolean; url?: str
   if (rec.predecessor) lines.push(`Predecessor: ${runKey(rec.predecessor)}${r.predecessor?.problem ? ` — ${r.predecessor.problem}` : r.predecessor?.execution ? ` (${r.predecessor.execution})` : ''}`)
   lines.push(`Created ${rec.created}; started ${rec.started ?? '—'}; ended ${rec.ended ?? '—'}; last update ${ago(rec.updated)}; seq ${rec.seq}`)
   if (rec.cancelled) lines.push(`Cancelled by ${rec.cancelled.by}: ${rec.cancelled.reason}`)
+  const ho = rec.control.hold?.handoff // failure_farming p2
+  if (ho) lines.push(`Needs a person: ${ho.to} — ${ho.needs}${ho.then ? `\n  Afterwards run: ${ho.then}` : ''}\n  (handed over by ${ho.by} at ${ho.at}${ho.incident ? ` for incident ${ho.incident}` : ''}; the run stays held ${rec.control.hold!.kind} until a recovery or a person's resume)`)
   const eff = effectiveOf(rec) // the revision in force (p7)
   const count = (c: Record<string, number>) => Object.entries(c).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') || 'none'
   if (eff) {
@@ -695,7 +874,7 @@ export function describeRun(r: RunResponse, opts: { history?: boolean; url?: str
   for (const [id, n] of Object.entries(rec.nodes)) {
     let what = ''
     if (eff?.nodes[id]?.example) { lines.push(`  ${id.padEnd(20)} example   a model for concrete work, not a task${groupOf(id) ? `; in list ${groupOf(id)}` : ''}; replace it with wfe run adjust (wfe run help specialize)`); continue }
-    if (n.state === 'pending') what = ex.ready.includes(id) ? 'READY to start' : ex.blocked.includes(id) ? 'blocked: a predecessor failed or was cancelled' : 'waits for predecessors'
+    if (n.state === 'pending') what = ex.ready.includes(id) ? 'READY to start' : ex.blocked.includes(id) ? `blocked: a predecessor failed${rec.drops ? '' : ' or was cancelled'}` : eff && droppedNode(rec.nodes, eff, id, rec.drops) ? `dropped with ${eff.nodes[id]?.step?.for} (cancelled): not written, not waited for` : 'waits for predecessors'
     else if (n.state === 'running') what = `reported started ${n.started}; last update ${ago(n.updated)}`
     else if (n.state === 'waiting' && n.wait) what = `waits: ${n.wait.reason}; next move: ${holderOf(rec, id)}${'external' in n.wait.on ? `; awaiting ${n.wait.on.external}` : ''}`
     else if (n.state === 'completed') what = `${n.retrospective ? `RECORDED AFTERWARDS by ${n.retrospective.by} at ${n.retrospective.at} (nothing ran it then: ${first(n.retrospective.reason, 80)}${n.retrospective.reported.started || n.retrospective.reported.ended ? `; reported work time ${n.retrospective.reported.started ?? '?'} – ${n.retrospective.reported.ended ?? '?'}` : ''}); ` : ''}outcome: ${first(n.outcome?.text ?? '', 120)}`
@@ -792,6 +971,32 @@ export async function runCommand(c: RunCli): Promise<number> {
       throw e
     }
   }
+  // expo p2: the person looked over several finished runs together.
+  if (sub === 'look-over') {
+    // The file is positional: --runs is a flag of other commands (the parser takes it as one).
+    const file = args[0] ?? c.opt('runs')
+    if (!file) throw c.usage('<file|-> is required: the runs, one <project>/<workflow>/<run> per line')
+    const raw = file === '-' ? await new Promise<string>(res => { let t = ''; process.stdin.on('data', d => { t += d }); process.stdin.on('end', () => res(t)) }) : await (await import('node:fs/promises')).readFile(file, 'utf8')
+    const runs = raw.trim().startsWith('[') ? (JSON.parse(raw) as unknown[]).map(String) : raw.split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'))
+    const label = c.opt('occasion')
+    if (!label?.trim()) throw c.usage('--occasion <label> is required: on what occasion the person looked them over (free text)')
+    const b = c.opt('because')
+    const m = b ? /^(answer|instruction):([a-z0-9]+)(?::(\d+))?$/.exec(b) : null
+    if (b && !m) throw c.usage('--because is answer:<question>[:<answer index>] or instruction:<instruction id>')
+    const because = m ? (m[1] === 'answer' ? { kind: 'answer' as const, question: m[2], ...(m[3] ? { answer: Number(m[3]) } : {}) } : { kind: 'instruction' as const, instruction: m[2] }) : undefined
+    const attempt = c.opt('attempt') ?? process.env.WFE_ATTEMPT ?? undefined
+    const { lookOver } = await import('../server/lookOver.ts')
+    const { loadRegistry } = await import('../server/registry.ts')
+    const acc = await c.access!()
+    const x = c.exec()
+    const r = await wrap(() => lookOver({ workspaces: async () => (await loadRegistry(acc.registryFile)).workspaces, open: id => x.workspace(id), attemptRun: id => x.attemptRun(id), via: 'cli' }, {
+      runs, occasion: { label, ...(c.opt('ref') ? { ref: c.opt('ref')! } : {}) }, ...(c.opt('via') ? { via: c.opt('via')! } : {}), ...(c.opt('receipt') ? { receipt: c.opt('receipt')! } : {}),
+      ...(c.opt('by') ? { by: c.opt('by')! } : {}), ...(attempt ? { attempt } : {}), ...(because ? { because } : {}),
+    }))
+    const n = (st: string) => r.results.filter(x => x.status === st).length
+    c.out([`Looked over by ${r.by} (${r.occasion.label}${r.occasion.ref ? `, ${r.occasion.ref}` : ''}): ${n('recorded')} recorded, ${n('already')} already, ${n('skipped')} skipped.`, ...r.results.map(x => `  ${x.status.padEnd(9)} ${x.run}${x.reason ? ` — ${x.reason}` : ''}${x.level ? ` (level ${x.level})` : ''}`)].join('\n'), r)
+    return r.results.some(x => x.status !== 'skipped') || !r.results.length ? 0 : 1
+  }
   // tidy p3: a requested run's result, read and returned across projects.
   if (sub === 'result' || sub === 'return') {
     const { parseRunName } = await import('../server/conversations.ts')
@@ -814,6 +1019,73 @@ export async function runCommand(c: RunCli): Promise<number> {
     if (seq !== undefined && !Number.isInteger(seq)) throw c.usage('--result-seq is the completing entry\'s seq (wfe run result shows it)')
     const r = await wrap(() => returnRequested(store, target, { requester: need(c, 'requester', 'your run, <project>/<workflow>/<run>'), instruction: need(c, 'instruction', 'what to add or change'), reason: need(c, 'reason', 'why it is returned'), evidence: c.opt('evidence'), resultSeq: seq, attempt: c.opt('attempt') ?? process.env.WFE_ATTEMPT ?? undefined, by: c.opt('by'), receipt: c.opt('receipt'), via: 'cli' }))
     c.out(r.duplicate ? 'Already recorded (same receipt); nothing changed.' : `Returned ${args[0]}'s result for correction (${r.correction})${r.job ? `; job ${r.job} continues it` : ''}. Its next completion is a new result: await it (conversation ask --node <n> --run ${args[0]}) and check the correction itself.`, { ok: true, correction: r.correction, job: r.job, duplicate: r.duplicate })
+    return 0
+  }
+  // service_needs p2 (docs/services.md, Trials): a trial of the project's services from the run's commit.
+  if (sub === 'service') {
+    const [act, ...names] = args
+    if (act !== 'try' && act !== 'show' && act !== 'end') throw c.usage('wfe run service try [<service>…] [--data empty|copy] | show | end   [--run <workspace>/<workflow>/<run>]')
+    if (act !== 'try' && names.length) throw c.usage(`wfe run service ${act} takes no service name: it is the run's whole trial`)
+    const { parseRunName } = await import('../server/conversations.ts')
+    const sv = await import('../server/services.ts')
+    const tr = await import('../server/trials.ts')
+    const { trialLine, trialRun, portVar, secretMissing } = await import('../shared/services.ts')
+    const x = c.exec()
+    const attemptId = c.opt('attempt') ?? process.env.WFE_ATTEMPT ?? undefined
+    const named = c.opt('run') ? await wrap(async () => parseRunName(c.opt('run')!)) : null
+    let target: { workspace: string; ref: RunRef }
+    if (attemptId) {
+      let row: ReturnType<ExecStore['attemptRow']>
+      try { row = x.attemptRow(attemptId) } catch { row = undefined as never }
+      if (!row) throw c.refused(`no attempt ${attemptId}`)
+      if (row.state === 'ended') throw c.refused(`attempt ${attemptId} has ended; an ended attempt asks for nothing`)
+      if (named && (named.workspace !== row.workspace || named.ref.workflow !== row.workflow || named.ref.run !== row.run)) throw c.refused(`attempt ${attemptId} is of ${row.workspace}/${row.workflow}/${row.run}: a run tries its own project's services from its own commit, not another run's`)
+      target = { workspace: row.workspace, ref: { workflow: row.workflow, run: row.run } }
+    } else if (named) target = named
+    else throw c.usage('--run <workspace>/<workflow>/<run> is required outside a run\'s attempt')
+    const tws = await wrap(() => x.workspace(target.workspace))
+    const rec = (await wrap(() => readRun(tws, target.ref))).record
+    if (!rec) throw c.refused(`${target.workspace} has no run ${runKey(target.ref)}`)
+    const view = async () => {
+      const desired = await sv.readDesired(c.area())
+      return (sv.servicesView(c.area(), desired, x.workersState(), { secrets: await sv.secretStates(c.area(), desired).catch(() => ({})), trials: await sv.readTrials(c.area()) }).trials ?? []).filter(t => t.workspace === target.workspace && t.ref === runKey(target.ref))
+    }
+    if (act === 'show') {
+      const rows = await view()
+      c.out(rows.length ? rows.map(trialLine).join('\n') : `Run ${target.workspace}/${runKey(target.ref)} has no trial (wfe run service try).`, { ok: true, trials: rows })
+      return 0
+    }
+    if (act === 'end') {
+      const t = await wrap(() => tr.endTrial(c.area(), null, target.workspace, target.ref))
+      c.out(t ? `The trial of ${trialRun(t)} is ended: ${[...new Set(t.services.map(s => s.node))].join(', ')} stops ${t.services.map(s => s.service).join(', ')} and removes the trial's folder at its next pass (about a minute).` : `Run ${target.workspace}/${runKey(target.ref)} has no trial.`, { ok: true, ended: t })
+      return 0
+    }
+    const data = c.opt('data') ?? 'empty'
+    if (data !== 'empty' && data !== 'copy') throw c.usage('--data is empty or copy')
+    const { trial, replaced } = await wrap(() => tr.requestTrial(x.accessContext(), x.workers(), { workspace: target.workspace, ref: target.ref, services: names, data, by: attemptId ? `${rec.executor.name} (attempt ${attemptId})` : c.opt('by')?.trim() || 'a person', runState: rec.execution.state }))
+    const rows = await view()
+    const lines = [`Trial of ${trialRun(trial)} at ${trial.commit.slice(0, 7)} (the head of ${trial.branch} on Gitea)${replaced ? `; it replaces the trial at ${replaced.commit.slice(0, 7)}` : ''}:`,
+      ...rows.map(t => `  ${t.service} on ${t.node}: ${t.url ?? (t.port ? `port ${t.port} on ${t.node}` : 'no port')}${t.port ? `  (${portVar(t.service)}=${t.port})` : ''}`)]
+    // What the run's own copy holds beyond that commit is not tried (only where this host can read the copy).
+    const node = rec.executor.node
+    if (!node || !x.isRemote(node)) {
+      const root = await runSpace(tws, target.ref).then(w => w.root, () => null)
+      if (root && existsSync(join(root, '.git'))) {
+        const { git } = await import('../server/git.ts')
+        const head = (await git(root, ['rev-parse', 'HEAD'])).stdout.trim(), dirty = (await git(root, ['status', '--porcelain', '-uno'])).stdout.trim()
+        if (head && head !== trial.commit) lines.push(`Note: the run's copy is at ${head.slice(0, 7)}, which Gitea does not have as the branch's head: the trial runs ${trial.commit.slice(0, 7)}. Push (git push origin HEAD:refs/heads/${trial.branch}) and ask again.`)
+        else if (dirty) lines.push('Note: the run\'s copy has uncommitted changes of tracked files: the trial does not run them. Commit, push and ask again.')
+      }
+    }
+    for (const t of rows) { const missing = (t.secrets ?? []).filter(s => !s.set).map(s => s.name); if (missing.length) lines.push(`Note: ${secretMissing(t.project, `${t.service}@trial`, missing)}; until then that service of the trial is not started. Say so to the person.`) }
+    lines.push(`Its node starts it at its next pass (about a minute; a node that held no service: up to five). Look: wfe run service show. It ends with the run, with wfe run service end, or at ${trial.ends}.`,
+      // workflow_oriented p2: what a trial requires, said here instead of to every run (from the run guide).
+      'A service must work from those variables (AGDEV_SERVICE_PORT, AGDEV_SERVICE_PORT_<NAME>), and under AGDEV_SERVICE_TRIAL it must not write where the live one keeps the person\'s work. You do not start the service yourself.',
+      'Look at the trial yourself first. When the request asks to be shown, or the change is to something a person works with, your own look is not the showing: hand it to the person (a question or a human review) while the trial is up, say "the trial on this run\'s page", and complete the run only after they answered; completing the run ends the trial.',
+      'A shared service the tool uses may have its own rule for a trial (where a tried tool saves): read that service\'s consuming document.',
+      'The address is for your own use and for the run\'s page (Open): tracked files and reports never hold it; say "the trial on this run\'s page".',
+      `Its data folder is ${trial.data === 'copy' ? 'a copy of the live service\'s, taken at its start' : 'empty'} and is deleted with the trial: a trial is not a place to keep anything.`)
+    c.out(lines.join('\n'), { ok: true, trial, replaced: replaced ? { commit: replaced.commit, asked: replaced.asked } : null, services: rows })
     return 0
   }
   const ws = await c.workspace()
@@ -898,13 +1170,65 @@ export async function runCommand(c: RunCli): Promise<number> {
   const op = async (input: OpInput, what: (rec: RunRecord) => string, r?: RunRef, after?: (target: RunRef, rec: RunRecord) => Promise<string | null>, advised?: Advice) => {
     const target = r ?? await ref()
     const foreign = await foreignOf(target)
-    const meta = { ...(attempt && !foreign && EXECUTOR_OPS.includes(input.op) ? { attempt } : {}), ...(receipt ? { receipt } : {}), ...(foreign ? { operator: { run: foreign.run, attempt: foreign.attempt } } : {}) }
+    const meta = { ...(attempt && !foreign && ATTEMPT_OPS.includes(input.op) ? { attempt } : {}), ...(receipt ? { receipt } : {}), ...(foreign ? { operator: { run: foreign.run, attempt: foreign.attempt } } : {}) }
     const who = await recorder(target)
-    const res = await wrap(() => runOp(ws, target, { ...input, ...meta }, { by: who, via: 'cli', expectSeq, ...(advised ? { advice: advised } : {}) }))
+    // doer p3: a refusal of the open attempt's operation is counted (docs/execution-methods.md *Adherence*).
+    const res = await wrap(() => runOp(ws, target, { ...input, ...meta }, { by: who, via: 'cli', expectSeq, ...(advised ? { advice: advised } : {}) }).catch(e => { if (meta.attempt) { try { c.exec().refused(meta.attempt, input as { op?: unknown; node?: unknown }, e) } catch { /* no exec store here */ } } throw e }))
     const extra = after ? await wrap(() => after(target, res.record)) : null
     return report(target, res.record, `${res.duplicate ? 'Already recorded (same receipt); nothing changed.' : what(res.record)}${extra ? `\n${extra}` : ''}`)
   }
   const node = () => { if (!args[1]) throw c.usage('<node> is required'); return args[1] }
+  // A node's brief (workflow_oriented p2, server/nodeBrief.ts); null when it cannot be composed
+  // (the start is recorded all the same; `must`: refuse instead).
+  const briefOf = async (r: RunRef, id: string, must = false) => {
+    try {
+      const { nodeBrief } = await import('../server/nodeBrief.ts')
+      return await nodeBrief(c.access ? await c.access() : { registryFile: '', area: c.area() }, ws, r, id)
+    } catch (e) { if (must) throw c.refused(`the brief of ${id} cannot be composed: ${(e as Error).message}`); return null }
+  }
+  // workflow_oriented p3 ex1 (docs/runs.md *A node's brief before its work*).
+  const accessCtx = async () => c.access ? await c.access() : { registryFile: '', area: c.area() }
+  const recordGiven = async (r: RunRef, given: NodeGiven[]) => { if (given.length) await runOp(ws, r, { op: 'node.given', given, ...(attempt ? { attempt } : {}) } as never, { by: await recorder(r), via: 'cli' }).catch(() => null) }
+  const readyAfter = async (target: RunRef, ids: string[]): Promise<string | null> => {
+    if (!ids.length) return null
+    try {
+      const nbm = await import('../server/nodeBrief.ts')
+      const { activeWorkflow } = await import('../server/exec.ts')
+      const { catalogOf } = await import('../server/runs.ts')
+      const space = await runSpace(ws, target)
+      const reading = await readRun(space, target)
+      const rec = reading.record
+      const w = rec ? activeWorkflow(rec, reading.bundle) : null
+      if (!rec || !w) return null
+      const given: NodeGiven[] = []
+      const lines = await nbm.readyBriefs(await accessCtx(), space, rec, w, ids, given, { catalog: catalogOf(rec, reading.bundle), heading: 'Ready after this completion' })
+      await recordGiven(target, given)
+      return lines.join('\n').trim() || null
+    } catch { return null }
+  }
+  const completionCheck = async (r: RunRef, id: string, rec: RunRecord): Promise<{ refuse?: string; asGuided?: { seconds: number; given: string[] } }> => {
+    const min = Number(process.env.WFE_NODE_MIN_SECONDS ?? 60)
+    if (rec.nodes[id]?.state !== 'running' || !(min > 0)) return {}
+    const last = [...rec.history].reverse().find(h => h.op === 'node.start' && (h as unknown as { node: string }).node === id)
+    if (!last) return {}
+    const secs = (Date.now() - Date.parse(last.at)) / 1000
+    if (secs >= min || rec.history.some(h => h.seq > last.seq && h.op === 'node.progress' && (h as unknown as { node: string }).node === id)) return {}
+    const nb = await briefOf(r, id)
+    const def = nb?.workflow.nodes[id]
+    if (!nb || !def || !(nb.guide || def.expectations?.length)) return {}
+    const all = givenMoments(rec, id)
+    const moments = all.map(m => `${m.moment} ${m.at.slice(11, 19)}Z`)
+    // --as-guided answers the check; given before the check has answered (since this start), it is not
+    // an answer and the check is made (summoner/review/run-080 passed it on every completion after one).
+    const answered = all.some(m => m.moment === 'complete-check' && m.seq > last.seq)
+    if (c.flag('as-guided') && answered) return { asGuided: { seconds: Math.round(secs), given: moments } }
+    await recordGiven(r, [{ node: id, moment: 'complete-check', ...(nb.guide ? { guide: nb.guide } : {}) }])
+    const run = runKey(r)
+    const has = [nb.guide && `a guide (${(nb.guide.bytes / 1024).toFixed(1)} KB)`, def.expectations?.length && `${def.expectations.length} expectation${def.expectations.length === 1 ? '' : 's'}`].filter(Boolean).join(' and ')
+    return { refuse: [nb.text, '', ...(c.flag('as-guided') ? ['--as-guided answers this check once it has been asked; it was given before, so the check is made now.'] : []),
+      `Not recorded yet: ${id} was started ${Math.round(secs)} s ago with no progress note since, and it has ${has}${moments.length ? `; its brief was given at ${moments.join(', ')}` : '; its brief had not been read before'}. The brief above is what its work was to follow.`,
+      `Complete it as it is, after reading the brief: wfe run complete ${run} ${id} --as-guided --outcome "…" (recorded with how soon). Or go back to the work: do what the brief asks, note it (wfe run progress ${run} ${id} --note "…") and complete it then.`].join('\n') }
+  }
   // tidy p2: the questions a result is assessed by, as it starts going back
   // (server/resultEvidence.ts says where); advice only, never a refusal.
   const reporting = (at: { started?: string; completed?: string }) => async (target: RunRef) => {
@@ -975,18 +1299,46 @@ export async function runCommand(c: RunCli): Promise<number> {
       return 0
     }
     case 'list': {
-      const runs = await wrap(() => listRuns(ws, args[0]))
-      const human = runs.length === 0 ? `No runs${args[0] ? ` of ${args[0]}` : ''} in this project.` : runs.map(s => s.problem
+      const exec = (() => { try { return c.exec() } catch { return null } })()
+      const every = await wrap(() => listRuns(ws, args[0], exec ? (ref, rec) => hostFacts(exec, ws.reg.id, ref, rec) : undefined))
+      const { runs, omitted } = c.flag('all') ? { runs: every, omitted: 0 } : newestRuns(every)
+      const human = runs.length === 0 ? `No runs${args[0] ? ` of ${args[0]}` : ''} in this project.` : (omitted ? `The newest ${runs.length} by last change; ${omitted} older run(s) not shown (--all lists every run).\n` : '') + runs.map(s => s.problem
         ? `${s.ref.padEnd(32)} CANNOT BE USED  ${s.problem.code ?? s.problem.kind}: ${s.problem.message}`
-        : `${s.ref.padEnd(32)} ${String(s.execution).padEnd(12)} ${Object.entries(s.counts ?? {}).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ')}  updated ${s.updated}${s.status && s.status.state !== 'done' ? `\n${' '.repeat(33)}${s.status.text}` : ''}${s.ready?.length ? `\n${' '.repeat(33)}ready: ${s.ready.join(', ')}` : ''}${s.waiting?.length ? `\n${' '.repeat(33)}waiting: ${s.waiting.map(w => `${w.node} (next move: ${w.holder})`).join(', ')}` : ''}${s.failed?.length ? `\n${' '.repeat(33)}failed: ${s.failed.join(', ')}` : ''}${s.decision ? `\n${' '.repeat(33)}decision: ${s.decision}` : ''}`).join('\n')
-      c.out(human, { workspace: ws.reg.id, runs })
+        : `${s.ref.padEnd(32)} ${String(s.execution).padEnd(12)} ${s.execution === 'completed' && s.level ? `[${s.level === 'reviewed' ? 'reviewed' : s.level === 'looked-over' ? 'looked over' : 'not seen'}${s.levelOf?.synthetic && s.level === 'none' ? ', synthetic check only' : ''}] ` : ''}${Object.entries(s.counts ?? {}).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ')}  updated ${s.updated}${s.status && (s.status.state !== 'done' || s.status.tone === 'warn') ? `\n${' '.repeat(33)}${s.status.text}` : ''}${s.ready?.length ? `\n${' '.repeat(33)}ready: ${s.ready.join(', ')}` : ''}${s.waiting?.length ? `\n${' '.repeat(33)}waiting: ${s.waiting.map(w => `${w.node} (next move: ${w.holder})`).join(', ')}` : ''}${s.failed?.length ? `\n${' '.repeat(33)}failed: ${s.failed.join(', ')}` : ''}${s.decision ? `\n${' '.repeat(33)}decision: ${s.decision}` : ''}`).join('\n')
+      c.out(human, { workspace: ws.reg.id, runs, omitted })
       return 0
     }
     case 'show': {
       const r = await ref()
       const resp = await wrap(() => runResponse(ws, r, { rev: c.opt('rev') }))
-      c.out(describeRun(resp, { history: c.flag('history'), url: c.opt('rev') ? null : await link(runKey(r)) }), resp)
-      return resp.record ? 0 : 1
+      const facts = resp.record && !c.opt('rev') ? (() => { try { return hostFacts(c.exec(), ws.reg.id, r, resp.record!) } catch { return undefined } })() : undefined
+      c.out(describeRun(resp, { history: c.flag('history'), url: c.opt('rev') ? null : await link(runKey(r)), facts }), resp)
+      return resp.record || resp.summary ? 0 : 1
+    }
+    // big_long_task p3: the brief an attempt of this run would be given now (a start, or --resume),
+    // from the same builder the executor uses; nothing is recorded or queued.
+    case 'brief': {
+      const r = await ref()
+      const { runSpace } = await import('../server/runspace.ts')
+      const x = c.exec()
+      const job = { id: 0, receipt: 'preview', kind: c.flag('resume') ? 'resume' : 'start', workspace: ws.reg.id, workflow: r.workflow, run: r.run, reason: 'preview (wfe run brief): what an attempt would be given now', state: 'queued', created: new Date().toISOString(), claimed: null, attempt: null, note: null, worker: null, decision: null, decision_id: null, defer_until: null } as import('../server/exec.ts').JobRow
+      const text = await wrap(async () => x.brief(await runSpace(ws, r), r, job))
+      console.log(text)
+      return 0
+    }
+    case 'adherence': {
+      const r = await ref()
+      const { adherenceLine } = await import('../server/adherence.ts')
+      const a = await wrap(() => c.exec().adherence(ws, r))
+      if (c.flag('json')) { console.log(JSON.stringify(a, null, 1)); return 0 }
+      const lines = [`${a.run}: ${adherenceLine(a)}`, '']
+      for (const [i, x] of a.attempts.entries()) {
+        const flags = [Object.entries(x.refused).map(([k, v]) => `refused ${k} ${v}`).join(', '), x.untouched ? 'untouched' : '', x.leftRunning ? 'left running' : '', x.outside ? `outside ${x.outside}` : '', x.after ? `after ${x.after}` : '', x.burst.length ? `burst ${x.burst.join(' ')}` : '', x.unasked.length ? `unasked ${x.unasked.join(' ')}` : ''].filter(Boolean).join('; ')
+        const tok = x.tokens ? `in ${x.tokens.input} / cr ${x.tokens.cacheRead} / cw ${x.tokens.cacheWrite} / out ${x.tokens.output}` : 'tokens ?'
+        lines.push(`${String(i + 1).padStart(2)}. ${x.attempt} ${x.node ?? (x.node === null ? '(no node)' : '')} ${x.seconds ?? '?'} s, ${x.turns ?? '?'} turns, ${tok}${x.session ? `, session ${x.session.mode}${x.session.reconstruct ? ' (reconstructed)' : ''}` : ''}${flags ? ` — ${flags}` : ''}`)
+      }
+      console.log(lines.join('\n'))
+      return 0
     }
     case 'state': {
       const r = await ref()
@@ -997,30 +1349,20 @@ export async function runCommand(c: RunCli): Promise<number> {
       if (since !== undefined && (!Number.isInteger(since) || since < 0)) throw c.usage('--since is a record seq (0 or more)')
       const { describeState, pendingAnswers } = await import('../server/continuation.ts')
       const rec = resp.record
-      c.out(describeState(rec, since), { ref: runKey(r), seq: rec.seq, execution: rec.execution, hold: rec.control.hold, pendingAnswers: pendingAnswers(rec).map(({ q, index }) => ({ question: q.id, answer: index, ...q.answers[index] })), pendingInstructions: Object.values(rec.instructions ?? {}).filter(i => !i.ack), since: since ?? null, entries: since === undefined ? [] : rec.history.filter(e => e.seq > since) })
+      // doer p2: an attempt of scope node is told its node first.
+      const mine = rec.control.attempt && rec.control.attempt.node !== undefined && rec.control.attempt.id === attempt ? rec.control.attempt.node : undefined
+      c.out(`${mine !== undefined ? `Your node: ${mine ?? '(none: this attempt was begun for an input, with nothing ready)'} — attempt ${attempt} was begun for it (one node per attempt); anything else is the next attempt's.\n` : ''}${describeState(rec, since)}`, { ref: runKey(r), seq: rec.seq, execution: rec.execution, hold: rec.control.hold, pendingAnswers: pendingAnswers(rec).map(({ q, index }) => ({ question: q.id, answer: index, ...q.answers[index] })), pendingInstructions: Object.values(rec.instructions ?? {}).filter(i => !i.ack), since: since ?? null, entries: since === undefined ? [] : rec.history.filter(e => e.seq > since) })
       return 0
     }
-    // The working copy's lifecycle (improve_wfrun p2, docs/storage.md).
-    case 'storage': case 'retire': case 'restore': {
-      const m = await import('../server/retention.ts')
+    // fixes/longtask_board p3: deleting a finished run now (docs/storage.md *Lifetime*).
+    case 'discard': {
+      const { discardRun } = await import('../server/discard.ts')
       const target = await ref()
-      if (sub === 'storage') {
-        const v = await m.storageView(c.exec(), ws, target)
-        c.out([`${v.ref}: ${v.state}. ${v.retained}`, ...v.reasons.map(r => `  keeps its copy: ${r}`), ...Object.entries(v.hosts).map(([h, p]) => `  worker ${h}: ${p.state}${p.detail ? ` (${p.detail})` : ''}`), ...(v.lifecycle?.failure ? [`  failure at ${v.lifecycle.failure.step}: ${v.lifecycle.failure.message}`] : [])].join('\n'), v)
-        return 0
-      }
       const by = c.opt('by')
-      if (!by) throw c.usage(`wfe run ${sub} <workflow>/<run> --by <name> [--dry-run]${sub === 'retire' ? ' [--discard <path>=<reason>]…' : ''}`)
-      if (sub === 'restore') {
-        const r = await m.restoreRun(c.exec(), ws, target, { by, dryRun: c.flag('dry-run') })
-        c.out([`${r.ref}: ${r.outcome} (now ${r.state})`, ...r.reasons.map(x => `  ${x}`), ...(r.discarded ?? []).map(d => `  discarded at retirement, not restored: ${d.path}${d.reason ? ` (${d.reason})` : ''}`)].join('\n'), r)
-        return r.outcome === 'failed' ? 1 : 0
-      }
-      const discard = c.opts('discard').map(d => { const i = d.indexOf('='); if (i < 1 || !d.slice(i + 1).trim()) throw c.usage('--discard <path>=<reason>: both are required'); return { path: d.slice(0, i).replace(/\/+$/, ''), reason: d.slice(i + 1).trim() } })
-      const r = await m.retireRun(c.exec(), ws, target, { by, dryRun: c.flag('dry-run'), discard })
-      const inv = r.inventory
-      c.out([`${r.ref}: ${r.outcome} (now ${r.state})`, ...(inv ? [`  to keep: ${inv.archive} files, ${inv.bytes} bytes outside commits; to discard: ${inv.discard}; repositories: ${inv.repositories.map(x => `${x.path} ${x.head?.slice(0, 10) ?? '?'}`).join(', ')}`] : []), ...r.reasons.map(x => `  ${x}`)].join('\n'), r)
-      return r.outcome === 'failed' ? 1 : r.outcome === 'refused' ? 3 : 0
+      if (!by) throw c.usage('wfe run discard <workflow>/<run> --by <name> [--dry-run]')
+      const r = await discardRun(c.exec(), ws, target, { by, dryRun: c.flag('dry-run'), now: true })
+      c.out([`${r.ref}: ${r.outcome}${r.kind ? ` (${r.kind})` : ''}`, ...r.reasons.map(x => `  ${x}`), ...(r.branches ?? []).map(b => `  branch ${b.branch}: ${b.result}`), ...(r.workers?.length ? [`  workers told to remove their copies: ${r.workers.join(', ')}`] : [])].join('\n'), r)
+      return r.outcome === 'failed' ? 1 : r.outcome === 'refused' || r.outcome === 'not-due' ? 3 : 0
     }
     case 'check': {
       const refs = args[0] ? [await ref()] : (await listRuns(ws)).map(s => ({ workflow: s.workflow, run: s.run }))
@@ -1029,27 +1371,66 @@ export async function runCommand(c: RunCli): Promise<number> {
       c.out(human, { ok: results.every(x => x.ok), runs: results })
       return results.every(x => x.ok) ? 0 : 1
     }
-    case 'start': return op({ op: 'node.start', node: node(), reason: c.opt('reason') }, rec => {
-      const from = rec.history.at(-1)!.change.nodes?.[args[1]]?.[0]
-      return from === 'pending' ? `Recorded: ${args[1]} started.` : from === 'waiting' ? `Recorded: ${args[1]} resumed (it was waiting).` : `Recorded: ${args[1]} restarted after its failure.`
-    }, undefined, reporting({ started: node() }))
+    // workflow_oriented p2: the answer is the node's brief (description, expectations, guide in full,
+    // origin, what follows); its guide is recorded with the start by hash.
+    case 'start': {
+      const r = await ref()
+      const nb = await briefOf(r, node())
+      return op({ op: 'node.start', node: node(), reason: c.opt('reason'), ...(nb?.guide ? { guide: nb.guide } : {}) }, rec => {
+        const from = rec.history.at(-1)!.change.nodes?.[args[1]]?.[0]
+        return from === 'pending' ? `Recorded: ${args[1]} started.` : from === 'waiting' ? `Recorded: ${args[1]} resumed (it was waiting).` : from === 'completed' ? `Recorded: ${args[1]} reopened.` : `Recorded: ${args[1]} restarted after its failure.`
+      }, r, async target => [nb ? `\n${nb.text}` : null, await reporting({ started: node() })(target)].filter(Boolean).join('\n') || null)
+    }
+    case 'node': {
+      const r = await ref()
+      const nb = await briefOf(r, node(), true)
+      c.out(nb!.text, { ref: runKey(r), node: node(), text: nb!.text, ...(nb!.guide ? { guide: nb!.guide } : {}), recorded: false })
+      return 0
+    }
     case 'progress': return op({ op: 'node.progress', node: node(), text: need(c, 'note', 'the progress note') }, () => `Recorded a note on ${args[1]}.`)
     case 'wait': {
       // --deadline (observer p3): an ISO time, or a duration from now (90s, 20m, 2h).
       const d = c.opt('deadline')
       const rel = d ? /^(\d+)(s|m|h)$/.exec(d) : null
       const deadline = d ? (rel ? new Date(Date.now() + Number(rel[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[rel[2] as 's' | 'm' | 'h']).toISOString() : d) : undefined
+      const dl = c.opt('delegation')
+      if (dl) return op({ op: 'node.wait', node: node(), delegation: dl, reason: need(c, 'reason', 'why the node waits') }, () => `Recorded: ${args[1]} waits on delegation ${dl}; the child's next fact resumes it.`)
       return op({ op: 'node.wait', node: node(), reason: need(c, 'reason', 'why the node waits'), holder: need(c, 'holder', 'who or what holds the next move'), external: need(c, 'external', 'a reference to the awaited result'), ...(deadline ? { deadline } : {}) }, () => `Recorded: ${args[1]} waits${deadline ? ` (until ${deadline} at the latest)` : ''}.`)
     }
+    // workflow_oriented p3 ex1: a completion that comes too soon after its start (a node with a guide or
+    // expectations, under WFE_NODE_MIN_SECONDS, no progress note between) is answered once with the
+    // node's brief; --as-guided completes it as it is and records how soon. The answer of a completion
+    // gives the brief of each node it makes ready.
     case 'complete': {
       const r = await ref()
+      const id = node()
       const root = await rootOf(r)
       const artifacts = c.opts('artifact').map(p => artifactPath(root, r, p))
       const agreement = c.opt('agreement')
-      return op({ op: 'node.complete', node: node(), outcome: need(c, 'outcome', 'what the node produced or concluded'), artifacts, ...(agreement ? { agreement } : {}) }, rec => {
-        const d = rec.nodes[args[1]]?.document
-        return `Recorded: ${args[1]} completed.${d ? ` Document ${d.path} checked (${d.bytes} bytes, sha256 ${d.sha256.slice(0, 12)}…).` : ''}${rec.nodes[args[1]]?.agreement ? ` Plan agreed in ${rec.nodes[args[1]].agreement!.question}.` : ''}`
-      }, r, reporting({ completed: node() }), await advice(r, `completing ${node()}`, { completing: node() }))
+      const outcome = need(c, 'outcome', 'what the node produced or concluded')
+      const { record: before } = await wrap(() => usableRun(ws, r))
+      const check = await completionCheck(r, id, before)
+      if (check.refuse) throw c.refused(check.refuse)
+      const readyBefore = new Set(before.execution.ready)
+      // doer p2: the hand-over, as text or @<file>.
+      const ho = c.opt('handover')
+      const handover = ho?.startsWith('@') ? (() => { try { return readFileSync(resolve(ho.slice(1)), 'utf8') } catch (e) { throw c.usage(`--handover ${ho}: ${(e as Error).message}`) } })() : ho
+      const scopedOwn = before.control.attempt?.node !== undefined && before.control.attempt?.id === attempt ? before.control.attempt.node ?? null : undefined
+      return op({ op: 'node.complete', node: id, outcome, artifacts, ...(agreement ? { agreement } : {}), ...(check.asGuided ? { asGuided: check.asGuided } : {}), ...(handover?.trim() ? { handover } : {}) }, rec => {
+        const d = rec.nodes[id]?.document
+        return `Recorded: ${id} completed${check.asGuided ? ` (as guided, ${check.asGuided.seconds} s after its start)` : ''}.${d ? ` Document ${d.path} checked (${d.bytes} bytes, sha256 ${d.sha256.slice(0, 12)}…).` : ''}${rec.nodes[id]?.agreement ? ` Plan agreed in ${rec.nodes[id].agreement!.question}.` : ''}`
+      }, r, async (target, rec) => {
+        const fresh = rec.execution.ready.filter(x => !readyBefore.has(x) && !rec.execution.active.includes(x))
+        // doer p2: in a scoped attempt the next node is the next attempt's; its brief comes with it.
+        if (scopedOwn !== undefined) {
+          const report = `_report.${scopedOwn}`
+          const own = scopedOwn && report in rec.nodes && !['completed', 'cancelled'].includes(rec.nodes[report].state) && id !== report ? report : null
+          // doer p3: under attempt.session continue the next node comes as the next prompt of this conversation.
+          const steered = rec.definition.method?.scope === 'node' && rec.definition.method.session === 'continue'
+          return [own ? `Your node's report ${own} is still yours: write and complete it now (wfe run start / complete ${runKey(target)} ${own}).` : steered ? `This attempt's node is done. End your turn now: the next prompt in this conversation names the next node${fresh.length ? ` (the system begins it for ${fresh[0]})` : ''}; do nothing of it before.` : `This attempt's node is done${fresh.length ? `; ${fresh.join(', ')} ${fresh.length === 1 ? 'is' : 'are'} the next attempt's (a new session, begun for ${fresh.length === 1 ? 'it' : 'the first'} by the system)` : ''}. End your turn now.`, await reporting({ completed: id })(target)].filter(Boolean).join('\n') || null
+        }
+        return [await readyAfter(target, fresh), await reporting({ completed: id })(target)].filter(Boolean).join('\n') || null
+      }, await advice(r, `completing ${id}`, { completing: id }))
     }
     case 'fail': return op({ op: 'node.fail', node: node(), reason: need(c, 'reason', 'what prevents continuation') }, () => `Recorded: ${args[1]} failed.`)
     case 'cancel':
@@ -1117,6 +1498,25 @@ export async function runCommand(c: RunCli): Promise<number> {
       }))
       return report(r, res.record, res.duplicate ? 'Already recorded (same incident and attempt); nothing changed.' : `Recorded: continued by recovery (${res.record.recoveries?.at(-1)?.by}).${res.job ? ` Queued job ${res.job.id} (${res.job.state}).` : ''}`)
     }
+    case 'handoff': {
+      // failure_farming p2: an interrupted/unknown hold handed to a person, with what they must do.
+      const r = await ref()
+      const rec = (await wrap(() => readRun(ws, r))).record
+      const to = c.opt('to') ?? rec?.input?.onBehalfOf ?? ''
+      if (!to.trim()) throw c.usage('--to <person> is required (the run names no person it acts for)')
+      return op({ op: 'run.handoff', to, needs: need(c, 'needs', 'what the person must do'), then: c.opt('then') ?? null, incident: c.opt('incident') ?? null } as OpInput,
+        x => `Recorded: handed to ${x.control.hold?.handoff?.to}. The run stays held; it reads "Needs a person" and its next move is theirs. A delegating parent is woken (needs-person), and Observer tells the owners once with these words.${x.control.hold?.handoff?.then ? ` Afterwards: ${x.control.hold.handoff.then}` : ''}`, r)
+    }
+    case 'choice': {
+      const r = await ref()
+      const here = c.flag('here'), other = c.opt('other')
+      if (here === !!other) throw c.usage('one of --here or --other <workflow>|<project>/<workflow> is required')
+      const { choiceOp } = await import('../server/handBack.ts')
+      const input = await wrap(async () => choiceOp(c.access ? await c.access() : { registryFile: '', area: c.area() }, ws, r, { mode: here ? 'here' : 'other', target: other, because: c.opt('because') ?? '' }))
+      return op(input, rec => rec.choice?.mode === 'other'
+        ? `Recorded: ${rec.choice.target!.project}/${rec.choice.target!.workflow} may serve this request. WFE asks ${rec.questions[rec.choice.question!].to} (question ${rec.choice.question}: there or here); nothing starts until they answer. End your turn now.`
+        : 'Recorded: this workflow serves the request.', r)
+    }
     case 'ask': {
       const r = await ref()
       const root = await rootOf(r)
@@ -1131,10 +1531,40 @@ export async function runCommand(c: RunCli): Promise<number> {
           } catch (e) { return `Not posted in its discussion yet (${(e as Error).message}); the executor's reconcile posts it.` }
         }, await advice(r, `asking ${c.opt('to') ?? ''}`.trim()))
     }
+    case 'reserve': {
+      // situation_aware_workflow p1 (docs/cycles.md): this cycle run reached a point reserved for the person. Recorded
+      // once per point (a retry finds it); with --ask, the person's question waits from --node, once.
+      const r = await ref()
+      const { record } = await wrap(() => usableRun(ws, r))
+      if (!record.input.cycle) throw c.refused(`${runKey(r)} has no cycle context (one-off work): ask the person with wfe run ask, or prepare the review`)
+      const point = c.opt('point')
+      const clause = c.opt('clause')
+      if (!point && !clause) throw c.usage(`--point <id> (one of: ${(record.input.cycle.policy.points ?? []).map(x => x.id).join(', ') || 'none in this policy'}) or --kind milestone|reserved --clause "<the manifest's words>"`)
+      const needs = need(c, 'needs', 'what needs the person\'s judgment')
+      const ask = c.opt('ask')
+      if (ask && !c.opt('to')) throw c.usage('--ask goes with --to <the person>')
+      const key = point ?? (await import('node:crypto')).createHash('sha256').update(clause!).digest('hex').slice(0, 16)
+      let rp = Object.values(record.reserved ?? {}).find(x => point ? x.point === point : x.clause === clause!.trim())
+      let rec = record
+      const who = await recorder(r)
+      if (!rp) {
+        const qid = ask ? (() => { let n = Object.keys(record.questions).length + 1; while (`q${n}` in record.questions) n++; return `q${n}` })() : undefined
+        const res = await wrap(() => runOp(ws, r, { op: 'cycle.reserve', reserve: `r${Object.keys(record.reserved ?? {}).length + 1}`, ...(point ? { point } : {}), ...(c.opt('kind') ? { kind: c.opt('kind') } : {}), ...(clause ? { clause } : {}), needs, ...(c.opt('node') ? { node: c.opt('node') } : {}), ...(qid ? { question: qid } : {}), receipt: `reserve:${key}`, ...(attempt ? { attempt } : {}) } as never, { by: who, via: 'cli' }))
+        rec = res.record
+        rp = Object.values(rec.reserved ?? {}).find(x => point ? x.point === point : x.clause === clause!.trim())!
+      }
+      let asked = ''
+      if (ask && rp.question && !(rp.question in rec.questions)) {
+        const res = await wrap(() => runOp(ws, r, { op: 'question.ask', question: rp!.question!, ...(rp!.node ? { node: rp!.node } : {}), text: `${ask}\n\n(Reserved for the person under "${rp!.clause}": ${rp!.needs}. Cycle ${rec.input.cycle!.n} of ${rec.input.cycle!.task}, ${rec.input.cycle!.manifest}.)`, to: c.opt('to')!, receipt: `reserve-ask:${key}`, ...(attempt ? { attempt } : {}) } as never, { by: who, via: 'cli' }))
+        rec = res.record
+        asked = ` Question ${rp.question} to ${rec.questions[rp.question]!.to}${rp.node ? `; ${rp.node} waits on it` : ''}.`
+      } else if (rp.question && rp.question in rec.questions) asked = ` Question ${rp.question} (${rec.questions[rp.question]!.answers.length ? 'answered' : 'awaiting the person'}).`
+      return report(r, rec, `Reserved point ${rp.id} (${rp.kind}${rp.point ? ` ${rp.point}` : ''}): "${rp.clause}" — ${rp.needs}. The routine review of this run stays required; work that depends on the person's answer waits.${asked}`)
+    }
     case 'answer': {
       if (!args[1]) throw c.usage('<question> is required')
       return op({ op: 'question.answer', question: args[1], text: need(c, 'answer', 'the answer text'), from: c.opt('from'), ...await sourceMessage() }, () => `Recorded an answer to ${args[1]}. A node waiting on it keeps waiting until the answer is taken up.`, undefined,
-        async (t, rec) => { if (hostOf(rec.executor) !== c.exec().executor) return null; const j = await c.exec().afterAnswer(ws, t, args[1]); return j ? `The executor resumes the run (job ${j.id}, ${j.state}).` : 'The run is not resumed automatically now (held, executing, or not waiting on this question).' })
+        async (t, rec) => { if (hostOf(rec.executor) !== c.exec().executor) return null; const k = await c.exec().continue(ws, t); return k.job ? `The executor continues the run (job ${k.job.id}, ${k.job.state}).` : `The run is not continued automatically now: ${k.why}.` })
     }
     case 'take-up': {
       if (!args[1]) throw c.usage('<question> is required')
@@ -1159,8 +1589,7 @@ export async function runCommand(c: RunCli): Promise<number> {
       if (!from?.trim()) throw c.usage('--from <person> (or --by) is required: whose instruction it is')
       return op({ op: 'instruction.receive', text: need(c, 'instruction', 'the instruction'), from, ...await sourceMessage() }, rec => `Recorded instruction ${Object.keys(rec.instructions ?? {}).at(-1)}; ${rec.executor.name} reads it at the next node boundary.`, undefined,
         async (t, rec) => {
-          const id = Object.keys(rec.instructions ?? {}).at(-1)
-          const job = id ? await c.exec().afterInstruction(ws, t, id) : null
+          const job = (await c.exec().continue(ws, t)).job
           if (job) return `Nobody was executing the run: queued job ${job.id} (${job.state}) so it reads the instruction now.`
           if (rec.execution.state === 'completed' && !rec.control.attempt) return 'The run is completed: nothing executes it for this instruction. New work for it is a new request naming it as --predecessor.'
           return rec.control.hold ? `The run is held (${rec.control.hold.kind}); it reads the instruction when resumed.` : null
@@ -1169,7 +1598,7 @@ export async function runCommand(c: RunCli): Promise<number> {
     case 'ack': {
       const ids = args.slice(1)
       if (!ids.length) throw c.usage('<instruction>... is required (i1 i2 …)')
-      return op({ op: 'instruction.ack', instructions: ids, response: need(c, 'response', 'incorporate, clarify or new-run'), note: need(c, 'note', 'what you will do about it') }, () => `Recorded: ${ids.join(', ')} acknowledged.`)
+      return op({ op: 'instruction.ack', instructions: ids, response: need(c, 'response', 'incorporate, clarify or new-run'), note: need(c, 'note', 'what you will do about it'), ...(c.opt('not-review') ? { notReview: c.opt('not-review')! } : {}) }, () => `Recorded: ${ids.join(', ')} acknowledged.`)
     }
     case 'correction': {
       const id = args[1]
@@ -1295,7 +1724,54 @@ export async function runCommand(c: RunCli): Promise<number> {
     }
     case 'adjust': {
       const r = await ref()
-      const text = readInput(c, need(c, 'definition', 'the adjusted definition file (- for standard input)'))
+      // general_workflow p1: a fragment of the run's catalog snapshot at the position of one node.
+      const fragmentId = c.opt('fragment')
+      let fragmentReason: string | undefined
+      let text: string
+      if (fragmentId) {
+        if (c.opt('definition')) throw c.usage('--fragment and --definition are two ways to say the new definition; give one')
+        const at = need(c, 'at', 'the node whose position the fragment takes')
+        const resp = await wrap(() => runResponse(ws, r))
+        const rec = resp.record
+        if (!rec) throw c.refused(`run ${runKey(r)} cannot be used: ${resp.problem?.message}`)
+        const cat = resp.catalog
+        const frags = cat?.state === 'supplied' ? cat.snapshot.fragments ?? [] : []
+        const frag = frags.find(f => f.id === fragmentId)
+        if (!frag) throw c.refused(`the run's catalog snapshot has no fragment "${fragmentId}" (${frags.map(f => f.id).join(', ') || 'none'}; wfe run nodes ${runKey(r)})`)
+        const active = rec.definition.active ?? 'r1'
+        const { readFile } = await import('node:fs/promises')
+        const { join } = await import('node:path')
+        const activeText = active === 'r1' ? await readFile(join(await rootOf(r), runDir(r), 'definition', `${rec.definition.root}.yaml`), 'utf8') : resp.revisions?.find(v => v.revision === active)?.text
+        if (!activeText) throw c.refused(`the definition in force (${active}) cannot be read`)
+        const { parseWorkflow, renderWorkflow } = await import('../server/yamlDoc.ts')
+        const parsed = parseWorkflow(activeText)
+        if (!parsed.ok) throw c.refused(`the definition in force (${active}) cannot be read: ${parsed.problem.message}`)
+        const { insertFragment } = await import('../shared/sharedWorkflow.ts')
+        if (!(at in parsed.model.nodes)) throw c.refused(`node "${at}" is not in ${runKey(r)}'s definition (${active})`)
+        if (rec.nodes[at] && rec.nodes[at].state !== 'pending') throw c.refused(`node "${at}" is ${rec.nodes[at].state}; a fragment takes the position of a node that has not started`)
+        // general_workflow p3: with what is this run's own inside it.
+        const { positionSpecOf } = await import('../shared/model.ts')
+        const { specialize } = await import('../shared/sharedWorkflow.ts')
+        const { parse: parseYaml } = await import('yaml')
+        const yamlOpt = (k: string) => { const v = c.opt(k); if (!v) return undefined; try { return parseYaml(v) } catch (e) { throw c.usage(`--${k}: not valid YAML: ${(e as Error).message}`) } }
+        const specBad: string[] = []
+        const spec = positionSpecOf({ fragment: frag.id, with: yamlOpt('with'), replace: yamlOpt('replace'), omit: c.opt('omit') ? c.opt('omit')!.split(',').map(x => x.trim()).filter(Boolean) : undefined }, m => specBad.push(m))
+        let placed = { nodes: structuredClone(frag.nodes), edges: structuredClone(frag.edges), entry: frag.entry, exit: frag.exit }
+        if (spec) {
+          const lib = { templates: new Map((cat?.state === 'supplied' ? cat.snapshot.templates : []).map(t => [t.id, t])), fragments: new Map() }
+          placed = specialize(placed, spec, lib, specBad, `fragment ${frag.id}`)
+        }
+        if (specBad.length) throw c.refused(specBad.join('; '))
+        const ins = insertFragment(parsed.model, placed, at)
+        const own = (k: string) => (spec?.replace?.[k] ? 'replace' as const : spec?.with?.[k] ? 'with' as const : undefined)
+        const keys = Object.keys(placed.nodes)
+        ins.added.forEach((n, i) => {
+          const k = keys[i]
+          ins.workflow.nodes[n].fragment = { id: frag.id, revision: frag.revision, at, ...(k === placed.entry ? { entry: true } : {}), ...(k === placed.exit ? { exit: true } : {}), ...(own(k) ? { own: own(k) } : {}), ...(spec ? { specialized: Object.fromEntries((['with', 'replace', 'omit'] as const).flatMap(x => { const v = x === 'omit' ? spec.omit : Object.keys(spec[x] ?? {}); return v?.length ? [[x, v]] : [] })) } : {}) }
+        })
+        text = renderWorkflow(parsed.doc, ins.workflow)
+        fragmentReason = `Put fragment ${frag.id} r${frag.revision} (${ins.added.join(' → ')}) at the position of ${at}${spec ? `; ${[spec.with ? `own texts: ${Object.keys(spec.with).join(', ')}` : '', spec.replace ? `own nodes: ${Object.keys(spec.replace).join(', ')}` : '', spec.omit ? `omitted: ${spec.omit.join(', ')}` : ''].filter(Boolean).join('; ')}` : ''}`
+      } else text = readInput(c, need(c, 'definition', 'the adjusted definition file (- for standard input)'))
       const src = c.opt('source') ?? 'agent'
       const m = /^(answer|instruction|agreement):([a-z0-9]+)(?::(\d+))?$/.exec(src)
       const source = src === 'agent' ? { kind: 'agent' as const } : src === 'request' ? { kind: 'request' as const } : src === 'person' ? { kind: 'person' as const, ...(by ? { by } : {}) } : m?.[1] === 'answer' ? { kind: 'answer' as const, question: m[2], ...(m[3] ? { answer: Number(m[3]) } : {}) } : m?.[1] === 'instruction' ? { kind: 'instruction' as const, instruction: m[2] } : m?.[1] === 'agreement' ? { kind: 'agreement' as const, question: m[2] } : null
@@ -1306,7 +1782,7 @@ export async function runCommand(c: RunCli): Promise<number> {
       if (!completing && c.opt('outcome')) throw c.usage('--outcome goes with --completing <node>')
       // The completion that goes with it is evaluated on the revised graph.
       const advised = completing && !c.flag('dry-run') ? await advice(r, `adjusting and completing ${completing.node}`) : undefined
-      const res = await wrap(() => adjustRun(ws, r, { text, reason: need(c, 'reason', 'why the run changes'), source, dryRun: c.flag('dry-run'), propose: c.opt('propose'), expectRevision: c.opt('expect-revision'), completing }, { by, via: 'cli', expectSeq, attempt, receipt, ...(advised ? { advice: advised } : {}) }))
+      const res = await wrap(() => adjustRun(ws, r, { text, reason: fragmentReason && !c.opt('reason') ? fragmentReason : `${need(c, 'reason', 'why the run changes')}${fragmentReason ? ` (${fragmentReason})` : ''}`, source, dryRun: c.flag('dry-run'), propose: c.opt('propose'), expectRevision: c.opt('expect-revision'), completing }, { by, via: 'cli', expectSeq, attempt, receipt, ...(advised ? { advice: advised } : {}) }))
       // A revision made from a discussion turn is recorded there (argue p4
       // ex3), from the run's own history, under the revision's id.
       if (res.ok && res.revision && !res.dryRun && attempt) {
@@ -1345,9 +1821,11 @@ export async function runCommand(c: RunCli): Promise<number> {
         c.out(full(t), t)
         return 0
       }
-      const { CATALOG_MEANING } = await import('../shared/nodeCatalog.ts')
+      const { catalogMeaning, snapshotVocabulary, sourceLine, tagLines } = await import('../shared/nodeCatalog.ts')
       c.out(cat.snapshot.templates.length
-        ? [`Node catalog of ${runKey(r)}, frozen at creation (${cat.snapshot.taken}; ${cat.file}):`, CATALOG_MEANING, '', ...cat.snapshot.templates.map(t => full(t)).join('\n\n').split('\n')].join('\n')
+        ? [`Node catalog of ${runKey(r)}, frozen at creation (${cat.snapshot.taken}; ${cat.file}${cat.snapshot.source && cat.snapshot.source.kind !== 'area' ? `; ${sourceLine(cat.snapshot.source)}` : ''}):`, ...catalogMeaning(cat.snapshot), '', ...cat.snapshot.templates.map(t => full(t)).join('\n\n').split('\n'),
+          '', ...(cat.snapshot.vocabulary ? [] : ['(Created before tag vocabularies were pinned: WFE\'s default wording.)']), ...tagLines(snapshotVocabulary(cat.snapshot)),
+          ...(cat.snapshot.fragments?.length ? ['', `Fragments (a part of a graph with one entry and one exit; put one in with wfe run adjust ${runKey(r)} --fragment <id> --at <node>):`, ...cat.snapshot.fragments.flatMap(f => [`  ${f.id} r${f.revision} — ${f.name}: ${Object.keys(f.nodes).join(' → ')}`, ...(f.intent ? f.intent.split('\n').map(l => `      ${l}`) : [])])] : [])].join('\n')
         : `The person's node catalog was empty when ${runKey(r)} was created: no activity is named as one they expect as its own node.`, cat)
       return 0
     }

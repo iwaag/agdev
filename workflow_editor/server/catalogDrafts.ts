@@ -11,22 +11,24 @@
 //   <root>/<id>/draft.json                   ag.catalog-draft.v1: text, tags, revision, receipt
 //   <root>/<id>/snapshots/<revision>.json    frozen when advice is asked; never rewritten
 //   <root>/<id>/advice/<advice>.json         ag.catalog-draft-advice.v1
+//   <root>/<id>/files/<sha256>               attach_to_braindump p1: a staged attachment's bytes
 //
 // A configured root that is not there (an unmounted share, a missing folder, no
 // marker) answers 503 and nothing is written anywhere else. Only the default
 // root is created on demand. Every write is a temporary file renamed into place,
 // under a lock per draft; a save names the revision it was made on.
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
-import { braindumpExcerpt, braindumpTitle, isBraindumpId, normalizeTags } from '../shared/catalog.ts'
-import { archivedAt, catalogSnapshot, changeBraindump, findRegistration, freePath, loadCatalogSetting, REGISTRATION_TRAILER, registerBraindump, setDraftsSetting, type CatalogContext } from './catalog.ts'
+import { braindumpExcerpt, braindumpTitle, isBraindumpId, MAX_ATTACHMENTS, normalizeTags, sameAttachment } from '../shared/catalog.ts'
+import { archivedAt, attachmentFile, braindumpAttachments, catalogSnapshot, changeBraindump, findRegistration, freePath, loadCatalogSetting, needAttachmentName, needAttachmentSize, REGISTRATION_TRAILER, registerBraindump, sameFiles, setDraftsSetting, type CatalogContext } from './catalog.ts'
 import { atomicWrite, readTextOrNull } from './files.ts'
 import { withLock } from './lock.ts'
 import { loadShareConfig, resolveRef, shareRoot } from './shares.ts'
 import { RequestError } from './workspace.ts'
+import { type Advice, type AskAction, type AskKind, type AskedLine, DRAFT_SCHEMA, type Draft, type DraftListView, type DraftReadView, type DraftSummary, type Registration, type RegistrationPreview, type TagSuggestion } from '../shared/views/catalogDrafts.ts'
+export { type Advice, type AskAction, type AskActionState, type AskKind, type AskedLine, DRAFT_SCHEMA, type Draft, type DraftAttachment, type DraftListView, type DraftReadView, type DraftSummary, type Registration, type RegistrationPreview, type TagSuggestion } from '../shared/views/catalogDrafts.ts'
 
-export const DRAFT_SCHEMA = 'ag.catalog-draft.v1'
 // user_catalog p7: an ask is ex1's advice record, widened (kind, actions, dismissed); the old schema name is read as one.
 export const ADVICE_SCHEMA = 'ag.catalog-ask.v1'
 const OLD_ADVICE_SCHEMA = 'ag.catalog-draft-advice.v1'
@@ -35,44 +37,6 @@ const DRAFT_ID = /^d-[0-9]{8}-[0-9a-f]{8}$/
 const ADVICE_ID = /^a-[0-9]{8}-[0-9a-f]{8}$/
 const MAX_TEXT = 512 * 1024
 
-export interface Registration {
-  operation: string; path: string; revision: number; sha256: string; tags: string[]; at: string; by: string
-  state: 'pending' | 'registered' | 'failed'; commit?: string; confirmedAt?: string; problem?: string
-}
-export interface Draft {
-  schema: typeof DRAFT_SCHEMA; id: string; catalog: string
-  created: { at: string; by: string }; saved: { at: string; by: string }
-  revision: number; sha256: string; text: string; tags: string[]; path?: string
-  // user_catalog p6 ex2: a change of a registered braindump, written in the same
-  // field: the braindump (`of`) and the commit of its text that was read (`ofBase`).
-  of?: string; ofBase?: string
-  state: 'draft' | 'registered'; registration?: Registration
-}
-export interface TagSuggestion { op: 'add' | 'remove'; tag: string; reason: string }
-// What the summoner proposes under its answer (server/catalogAsk.ts): nothing is done before the owner's click.
-export type AskActionState = 'proposed' | 'done' | 'declined' | 'failed'
-export interface AskAction {
-  do: string; why?: string; braindump?: string; to?: string; changes?: TagSuggestion[]
-  tag?: string; project?: string; licence?: string; follows?: string; source?: { braindump: string; commit: string; sentence: string }; rule?: string
-  publishTarget?: string // publish (p8): the project, or mycatalog for the catalog
-  target?: { workspace: string; workflow: string } // hand-over: who receives the text
-  state: AskActionState
-  result?: { at: string; by: string; message: string; commit?: string; href?: string }
-}
-export type AskKind = 'braindump' | 'instruction' | 'question'
-export interface Advice {
-  schema: string; id: string; draft: string
-  kind?: AskKind // what the summoner says the text is; the service never decides it
-  actions?: AskAction[]
-  dismissed?: { at: string; by: string }
-  revision: number; sha256: string // the snapshot it reads
-  requested: { at: string; by: string }
-  ask?: string // what the owner wants advice on, in their words; kept here, never in the request
-  run?: { workspace: string; workflow: string; run: string; href: string }
-  state: 'requested' | 'written' | 'failed'
-  written?: { at: string; by: string; head?: string; read?: string }
-  text?: string; tags?: TagSuggestion[]; rewrite?: string; problem?: string
-}
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const sha256 = (t: string) => createHash('sha256').update(t).digest('hex')
@@ -182,14 +146,14 @@ const needPath = (path: unknown): string | undefined => {
   return p
 }
 
-export type DraftSummary = Pick<Draft, 'id' | 'revision' | 'saved' | 'created' | 'state' | 'tags' | 'path' | 'of'> & { title: string; excerpt: string; registration?: Registration; advice: { total: number; requested: number; written: number }; asked?: AskKind }
-const summary = (d: Draft, advice: Advice[]): DraftSummary => ({ id: d.id, revision: d.revision, saved: d.saved, created: d.created, state: d.state, tags: d.tags, ...(d.path ? { path: d.path } : {}), ...(d.of ? { of: d.of } : {}),
+const summary = (d: Draft, advice: Advice[]): DraftSummary => ({ id: d.id, revision: d.revision, saved: d.saved, created: d.created, state: d.state, tags: d.tags, files: d.attachments?.length ?? 0, ...(d.path ? { path: d.path } : {}), ...(d.of ? { of: d.of } : {}),
   title: braindumpTitle('(untitled)', d.text), excerpt: braindumpExcerpt(d.text, 240), ...(d.registration ? { registration: d.registration } : {}),
   advice: { total: advice.length, requested: advice.filter(a => a.state === 'requested').length, written: advice.filter(a => a.state === 'written').length },
   // The newest answer's reading of the text: an instruction or a question is listed under Asked, not under Unfinished.
   ...(advice.find(a => a.state === 'written' && !a.dismissed)?.kind ? { asked: advice.find(a => a.state === 'written' && !a.dismissed)!.kind } : {}) })
 
-export async function listDrafts(ctx: CatalogContext) {
+
+export async function listDrafts(ctx: CatalogContext): Promise<DraftListView> {
   const root = await draftRoot(ctx)
   const out: DraftSummary[] = []
   for (const e of (await readdir(root.dir, { withFileTypes: true })).filter(e => e.isDirectory() && DRAFT_ID.test(e.name))) {
@@ -213,14 +177,15 @@ export async function createDraft(ctx: CatalogContext, o: { text?: string; tags?
   const text = needText(o.text ?? '')
   const id = newId('d')
   const at = now()
+  const of = needPath(o.of)
   const d: Draft = { schema: DRAFT_SCHEMA, id, catalog: root.catalog, created: { at, by: o.by.trim() }, saved: { at, by: o.by.trim() }, revision: 1, sha256: sha256(text), text, tags: needTags(o.tags),
-    ...(needPath(o.path) ? { path: needPath(o.path) } : {}), ...(needPath(o.of) ? { of: needPath(o.of), ...(needCommit(o.ofBase) ? { ofBase: needCommit(o.ofBase) } : {}) } : {}), state: 'draft' }
+    ...(needPath(o.path) ? { path: needPath(o.path) } : {}), ...(of ? { of, ...(needCommit(o.ofBase) ? { ofBase: needCommit(o.ofBase) } : {}), ...await catalogAttachments(ctx, of) } : { attachments: [] }), state: 'draft' }
   await mkdir(draftDir(root, id), { recursive: true })
   await writeDraftFile(root, d)
   return { ok: true, message: `Saved draft ${id} (revision 1).`, draft: d }
 }
 
-export async function readDraft(ctx: CatalogContext, id: string, o: { revision?: number } = {}) {
+export async function readDraft(ctx: CatalogContext, id: string, o: { revision?: number } = {}): Promise<DraftReadView> {
   const root = await draftRoot(ctx)
   const d = await readDraftFile(root, id)
   const advice = await listAdvice(root, id)
@@ -254,7 +219,78 @@ export async function saveDraft(ctx: CatalogContext, id: string, o: { text?: unk
   })
 }
 
-// Explicit cleanup by the owner: the draft with its snapshots and advice.
+// ---- files of a draft (attach_to_braindump p1) -----------------------------------------
+//
+// Adding or removing a file is a save: a new revision that records the set, so reloading, a removal
+// and a retry keep what was chosen. The bytes of an added file are staged beside the draft, outside
+// Git, by their hash; they go into the catalog with the text when it is registered, and are removed
+// with the draft.
+const stagedFile = (root: DraftRoot, id: string, hash: string) => join(draftDir(root, id), 'files', hash)
+async function catalogAttachments(ctx: CatalogContext, of: string): Promise<Pick<Draft, 'attachments' | 'ofAttachments'>> {
+  const a = await braindumpAttachments(ctx, of)
+  return { attachments: a.files.map(f => ({ name: f.name, sha256: f.sha256, size: f.size, from: 'catalog' as const })), ofAttachments: a.files.map(f => ({ name: f.name, sha256: f.sha256 })) }
+}
+// A draft written before attachments (an edit) learns its braindump's files first, so that a change does not drop them.
+async function withAttachments(ctx: CatalogContext, d: Draft): Promise<Draft> {
+  if (d.attachments) return d
+  return d.of ? { ...d, ...await catalogAttachments(ctx, d.of) } : { ...d, attachments: [] }
+}
+function needWritable(d: Draft, base: number) {
+  if (d.state === 'registered') throw new RequestError(409, `draft ${d.id} was registered as ${d.registration?.path} (${d.registration?.commit?.slice(0, 7)}); change the braindump in the catalog instead`, { code: 'registered' })
+  if (d.registration?.state === 'pending') throw new RequestError(409, `draft ${d.id} is being registered as ${d.registration.path}; register it again to finish, before changing it`, { code: 'registering' })
+  if (!Number.isInteger(base) || base !== d.revision) throw new RequestError(409, `draft ${d.id} was saved since revision ${base} (now revision ${d.revision}, by ${d.saved.by} at ${d.saved.at}); nothing was changed`, { code: 'stale', revision: d.revision, saved: d.saved })
+}
+export async function addDraftFile(ctx: CatalogContext, id: string, o: { name: string; bytes: Buffer; base: number; by: string }) {
+  if (!o.by.trim()) throw new RequestError(400, 'adding a file needs your name (author)')
+  const name = needAttachmentName(o.name)
+  needAttachmentSize(o.bytes.length, name)
+  const root = await draftRoot(ctx)
+  needDraftId(id)
+  return lockDraft(root, id, async () => {
+    const d = await withAttachments(ctx, await readDraftFile(root, id))
+    needWritable(d, o.base)
+    const list = d.attachments!
+    if (list.some(a => sameAttachment(a.name, name))) throw new RequestError(409, `a file named ${name} is attached already: remove it first, or rename this one`, { code: 'attachment-taken' })
+    if (list.length >= MAX_ATTACHMENTS) throw new RequestError(400, `at most ${MAX_ATTACHMENTS} files`, { code: 'attachment-limit' })
+    const hash = createHash('sha256').update(o.bytes).digest('hex')
+    await mkdir(join(draftDir(root, id), 'files'), { recursive: true })
+    if (!await exists(stagedFile(root, id, hash))) await atomicWrite(stagedFile(root, id, hash), o.bytes)
+    const next: Draft = { ...d, attachments: [...list, { name, sha256: hash, size: o.bytes.length, from: 'staged' }], revision: d.revision + 1, saved: { at: now(), by: o.by.trim() } }
+    await writeDraftFile(root, next)
+    return { ok: true, message: `Attached ${name} (${o.bytes.length} bytes) to draft ${id} (revision ${next.revision}).`, draft: next }
+  })
+}
+export async function removeDraftFile(ctx: CatalogContext, id: string, raw: string, o: { base: number; by: string }) {
+  if (!o.by.trim()) throw new RequestError(400, 'removing a file needs your name (author)')
+  const root = await draftRoot(ctx)
+  needDraftId(id)
+  return lockDraft(root, id, async () => {
+    const d = await withAttachments(ctx, await readDraftFile(root, id))
+    needWritable(d, o.base)
+    const name = raw.normalize('NFC')
+    if (!d.attachments!.some(a => a.name === name)) throw new RequestError(404, `draft ${id} has no file ${name}`)
+    // The staged bytes stay until the draft is removed: an earlier revision still names them.
+    const next: Draft = { ...d, attachments: d.attachments!.filter(a => a.name !== name), revision: d.revision + 1, saved: { at: now(), by: o.by.trim() } }
+    await writeDraftFile(root, next)
+    return { ok: true, message: `Took ${name} off draft ${id} (revision ${next.revision})${d.of && d.attachments!.find(a => a.name === name)?.from === 'catalog' ? `; it is removed from ${d.of} when the change is put in the catalog` : ''}.`, draft: next }
+  })
+}
+// A file of the draft, for its preview: the staged bytes, or the braindump's file in the catalog.
+export async function draftAttachmentFile(ctx: CatalogContext, id: string, raw: string): Promise<{ name: string; bytes: Buffer }> {
+  const root = await draftRoot(ctx)
+  const d = await readDraftFile(root, id)
+  const name = raw.normalize('NFC')
+  const a = d.attachments?.find(x => x.name === name)
+  if (!a) {
+    // An edit written before attachments: the braindump's own files.
+    if (!d.attachments && d.of) return attachmentFile(ctx, d.of, name)
+    throw new RequestError(404, `draft ${id} has no file ${name}`)
+  }
+  if (a.from === 'catalog') return attachmentFile(ctx, d.of!, name)
+  return { name, bytes: await readFile(stagedFile(root, id, a.sha256)).catch(() => { throw new RequestError(410, `the staged bytes of ${name} are gone from ${root.where}`) }) }
+}
+
+// Explicit cleanup by the owner: the draft with its snapshots, advice and staged files.
 export async function removeDraft(ctx: CatalogContext, id: string, o: { by: string }) {
   if (!o.by.trim()) throw new RequestError(400, 'removing a draft needs your name')
   const root = await draftRoot(ctx)
@@ -385,8 +421,6 @@ export async function updateAsk<T>(ctx: CatalogContext, id: string, aid: string,
     return r.out
   })
 }
-// Every ask that is not dismissed, on any text, newest first; each with its text's title.
-export type AskedLine = Pick<Advice, 'id' | 'draft' | 'revision' | 'state' | 'kind' | 'requested' | 'run' | 'problem'> & { title: string; registered: boolean; older: boolean; actions: Pick<AskAction, 'do' | 'state'>[] }
 export async function listAsked(ctx: CatalogContext): Promise<AskedLine[]> {
   const root = await draftRoot(ctx)
   const out: AskedLine[] = []
@@ -418,7 +452,7 @@ export async function dismissAsk(ctx: CatalogContext, id: string, aid: string, o
 // ---- registration ------------------------------------------------------------------
 
 // What registering would write, and what stands in its way. Nothing is changed.
-export async function previewRegistration(ctx: CatalogContext, id: string, o: { path?: unknown }) {
+export async function previewRegistration(ctx: CatalogContext, id: string, o: { path?: unknown }): Promise<RegistrationPreview> {
   const root = await draftRoot(ctx)
   const d = await readDraftFile(root, id)
   const given = d.of ?? needPath(o.path ?? d.path)
@@ -446,9 +480,13 @@ export async function registerDraft(ctx: CatalogContext, id: string, o: { path?:
     let d = await readDraftFile(root, id)
     const done = (x: Draft, how: string) => ({ ok: true, message: `${how} braindump ${x.registration!.path} (${x.registration!.commit!.slice(0, 7)}) from draft ${id}, revision ${x.registration!.revision}. The draft stays until you remove it.`, draft: x, commit: x.registration!.commit!, path: x.registration!.path })
     if (d.state === 'registered') return done(d, 'Already registered:')
-    const confirm = async (r: Registration, c: { commit: string; text: string | null; id: string | null; tags: string[] }) => {
+    const confirm = async (r: Registration, c: { commit: string; text: string | null; id: string | null; tags: string[]; files: { name: string; sha256: string }[] }) => {
       if (c.id !== r.path || c.text === null || sha256(c.text.endsWith('\n') ? c.text : `${c.text}\n`) !== sha256(d.text.endsWith('\n') ? d.text : `${d.text}\n`)) {
         throw new RequestError(409, `the catalog's commit ${c.commit.slice(0, 7)} of this registration does not hold the draft's text at ${r.path}; nothing was marked registered`)
+      }
+      // attach_to_braindump p1: and the files the receipt expects, by name and hash.
+      if (r.files && !sameFiles(c.files, r.files)) {
+        throw new RequestError(409, `the catalog's commit ${c.commit.slice(0, 7)} of this registration does not hold the draft's files at ${r.path} (expected ${r.files.map(f => f.name).join(', ') || 'none'}, found ${c.files.map(f => f.name).join(', ') || 'none'}); nothing was marked registered`)
       }
       const next: Draft = { ...d, state: 'registered', registration: { ...r, state: 'registered', commit: c.commit, confirmedAt: now() } }
       await writeDraftFile(root, next)
@@ -456,7 +494,7 @@ export async function registerDraft(ctx: CatalogContext, id: string, o: { path?:
     }
     // A pending receipt: an earlier attempt's result is not known. Look for its commit first.
     if (d.registration?.state === 'pending') {
-      const found = await findRegistration(ctx, d.registration.operation)
+      const found = await findRegistration(ctx, d.registration.operation, d.registration.path)
       if (found) return done(await confirm(d.registration, found), 'Registered (an earlier attempt had committed it):')
     }
     if (o.base !== d.revision) throw new RequestError(409, `draft ${id} was saved since revision ${o.base} (now ${d.revision}); preview it again and register what you see`, { code: 'stale', revision: d.revision })
@@ -467,25 +505,37 @@ export async function registerDraft(ctx: CatalogContext, id: string, o: { path?:
     const archived = given && !d.of ? await archivedAt(ctx, path) : []
     if (archived.length && !o.reuseArchived) throw new RequestError(409, `${archived.join(', ')} held a braindump at ${path}: a new one there takes that old identity (what cited the old one is listed as citing the new one). Confirm to use the path for the same braindump, or choose another path`, { code: 'archived-path', archived })
     const same = d.registration?.state === 'pending' && d.registration.path === path && d.registration.revision === d.revision
-    const r: Registration = same ? d.registration! : { operation: `reg-${randomBytes(8).toString('hex')}`, path, revision: d.revision, sha256: d.sha256, tags: d.tags, at: now(), by: o.by.trim(), state: 'pending' }
+    // attach_to_braindump p1: the staged bytes of the files, read before anything is committed.
+    const files = d.attachments ?? null
+    const staged: { name: string; bytes: Buffer }[] = []
+    for (const a of files ?? []) if (a.from === 'staged') {
+      const bytes = await readFile(stagedFile(root, id, a.sha256)).catch(() => null)
+      if (!bytes) throw new RequestError(409, `the staged bytes of ${a.name} are gone from ${root.where}: take the file off and add it again`, { code: 'attachment-missing' })
+      staged.push({ name: a.name, bytes })
+    }
+    if (!d.of && files?.some(a => a.from === 'catalog')) throw new RequestError(409, 'a new braindump cannot take files of another braindump: add them again', { code: 'attachment-missing' })
+    const r: Registration = same ? d.registration! : { operation: `reg-${randomBytes(8).toString('hex')}`, path, revision: d.revision, sha256: d.sha256, tags: d.tags, at: now(), by: o.by.trim(), state: 'pending',
+      ...(files ? { files: files.map(a => ({ name: a.name, sha256: a.sha256 })) } : {}) }
     d = { ...d, path, registration: r }
     await writeDraftFile(root, d)
     try {
       if (d.of) {
-        // A change of a registered braindump: an edit against the commit its text was read at.
-        const x = await changeBraindump(ctx, { op: 'edit', id: d.of, text: d.text, author: o.by.trim(), base: d.ofBase, message: `Edit braindump ${d.of}`, trailer: `Changed from the catalog page (revision ${d.revision}).\n\n${REGISTRATION_TRAILER}: ${r.operation}` })
+        // A change of a registered braindump: an edit against the commit its text was read at, with the
+        // attachments it read (a change of them meanwhile is refused as a change of the text is).
+        const x = await changeBraindump(ctx, { op: 'edit', id: d.of, text: d.text, author: o.by.trim(), base: d.ofBase, message: `Edit braindump ${d.of}`, trailer: `Changed from the catalog page (revision ${d.revision}).\n\n${REGISTRATION_TRAILER}: ${r.operation}`,
+          ...(files ? { attachments: { list: files.map(a => a.name), add: staged, expected: d.ofAttachments ?? [] } } : {}) })
           .catch(e => { const err = e as RequestError; if (err instanceof RequestError && err.status === 409) throw new RequestError(409, `${err.message}. Your text is kept`, { code: 'changed' }); throw e })
         if (!x.changed) {
           const next: Draft = { ...d, state: 'registered', registration: { ...r, state: 'registered', commit: x.commit, confirmedAt: now() } }
           await writeDraftFile(root, next)
           return { ...done(next, 'Unchanged:'), unchanged: true }
         }
-      } else await registerBraindump(ctx, { id: path, text: d.text, tags: d.tags, author: o.by.trim(), operation: r.operation, draft: id, revision: d.revision })
+      } else await registerBraindump(ctx, { id: path, text: d.text, tags: d.tags, author: o.by.trim(), operation: r.operation, draft: id, revision: d.revision, files: staged })
     } catch (e) {
       const err = e as RequestError
       // Refused before anything was committed (a taken path, a bad text): the receipt is closed, the draft is unchanged.
       if (err instanceof RequestError && err.status >= 400 && err.status < 500) {
-        const found = await findRegistration(ctx, r.operation).catch(() => null)
+        const found = await findRegistration(ctx, r.operation, r.path).catch(() => null)
         if (found) return done(await confirm(r, found), 'Registered:')
         d = { ...d, registration: { ...r, state: 'failed', problem: err.message } }
         await writeDraftFile(root, d)
@@ -493,7 +543,7 @@ export async function registerDraft(ctx: CatalogContext, id: string, o: { path?:
       }
       throw new RequestError(502, `the result of registering ${path} is not known (${err.message}). The draft is kept with its receipt; register again: it looks for the commit before committing anything`, { code: 'unknown' })
     }
-    const found = await findRegistration(ctx, r.operation)
+    const found = await findRegistration(ctx, r.operation, r.path)
     if (!found) throw new RequestError(502, `the commit of registering ${path} was not found on the catalog's branch after it was made; the draft is kept with its receipt; register again to reconcile`, { code: 'unknown' })
     return done(await confirm(r, found), d.of ? 'Changed' : 'Registered')
   })

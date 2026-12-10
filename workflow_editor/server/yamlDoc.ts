@@ -1,14 +1,15 @@
 // Round-trip YAML: parse into a Document, check the supported subset, and
 // apply an edited model back onto the same Document so that comments, key
 // order, styles and unrelated fields survive. There is no text patching.
+import { collapseFragments } from '../shared/sharedWorkflow.ts'
 import {
   Document, isMap, isPair, isScalar, isSeq, parseAllDocuments, visit,
   type Node as YamlNode, type ToStringOptions,
 } from 'yaml'
 import {
-  acceptsRequests, projectFromData, workflowFromData, type Project, type ShapeIssue, type Workflow,
+  acceptsRequests, POSITION_KEYS, projectFromData, workflowFromData, type Project, type ShapeIssue, type Workflow,
 } from '../shared/model.ts'
-import { METADATA_SCHEMA, normalizeTags, mycatalogFromData, projectsFromData, summonplanFromData, type CatalogDoc, type ProjectsDoc, type Summonplan } from '../shared/catalog.ts'
+import { attachmentNameProblem, METADATA_SCHEMA, normalizeAttachmentName, normalizeTags, sameAttachment,mycatalogFromData, projectsFromData, summonplanFromData, type CatalogDoc, type ProjectsDoc, type Summonplan } from '../shared/catalog.ts'
 
 export const STRINGIFY: ToStringOptions = { lineWidth: 0, minContentWidth: 0, flowCollectionPadding: false }
 
@@ -99,13 +100,38 @@ export const parseProjects = (text: string) => parseWith<ProjectsDoc>(text, proj
 // p6: archiving). A list left without a ground is `because: []`. Returns the
 // new text and what changed; null when the text cannot be read.
 export interface BecauseChange { entry: string; before: string[]; after: string[] }
-export function dropBecause(text: string, listKey: 'entries' | 'projects', gone: ReadonlySet<string>): { text: string; changed: BecauseChange[] } | null {
+// bind_braindump_to_projects p1: a binding (`bound` item of a plan entry) removed with its
+// braindump, or rewritten to its new path (`to`).
+export interface BoundChange { entry: string; braindump: string; note: string; to?: string }
+const scalarText = (x: unknown) => isScalar(x) ? String(x.value ?? '') : ''
+// The `bound` items of one entry that name a braindump `hit` selects: removed (to: null) or renamed.
+// p2: the plan's own `bound` (every project) is the document's top mapping, reported as entry `*`.
+export const PLAN_WIDE = '*'
+function changeBound(item: unknown, hit: (path: string) => string | null | undefined, out: BoundChange[], planWide = false): void {
+  if (!isMap(item)) return
+  const bound = item.get('bound', true)
+  if (!isSeq(bound)) return
+  const entry = planWide ? PLAN_WIDE : String(item.get('project') ?? '')
+  bound.items = bound.items.filter(x => {
+    if (!isMap(x)) return true
+    const path = scalarText(x.get('braindump', true)), to = hit(path)
+    if (to === undefined) return true
+    out.push({ entry, braindump: path, note: scalarText(x.get('note', true)), ...(to === null ? {} : { to }) })
+    if (to === null) return false
+    x.set('braindump', to)
+    return true
+  })
+  if (!bound.items.length) item.delete('bound')
+}
+export function dropBecause(text: string, listKey: 'entries' | 'projects', gone: ReadonlySet<string>): { text: string; changed: BecauseChange[]; bound: BoundChange[] } | null {
   const r = parseSubset(text)
   if (!r.ok) return null
   const seq = r.doc.get(listKey, true)
-  const changed: BecauseChange[] = []
+  const changed: BecauseChange[] = [], bound: BoundChange[] = []
+  if (listKey === 'entries') changeBound(r.doc.contents, p => gone.has(p) ? null : undefined, bound, true)
   if (isSeq(seq)) for (const item of seq.items) {
     if (!isMap(item)) continue
+    changeBound(item, p => gone.has(p) ? null : undefined, bound)
     const because = item.get('because', true)
     if (!isSeq(because)) continue
     const value = (x: unknown) => isScalar(x) ? String(x.value) : null
@@ -115,18 +141,21 @@ export function dropBecause(text: string, listKey: 'entries' | 'projects', gone:
     because.flow = true
     changed.push({ entry: String(item.get('project') ?? ''), before, after: because.items.map(x => value(x) ?? '') })
   }
-  return { text: changed.length ? r.doc.toString(STRINGIFY) : text, changed }
+  return { text: changed.length || bound.length ? r.doc.toString(STRINGIFY) : text, changed, bound }
 }
 
 // user_catalog p6 ex2: a renamed braindump. Every `because` item naming `from`
 // names `to` instead, in place; the rest of the document is kept as it is.
-export function renameBecause(text: string, listKey: 'entries' | 'projects', from: string, to: string): { text: string; changed: BecauseChange[] } | null {
+// A `bound` item naming it follows the same way, with its note.
+export function renameBecause(text: string, listKey: 'entries' | 'projects', from: string, to: string): { text: string; changed: BecauseChange[]; bound: BoundChange[] } | null {
   const r = parseSubset(text)
   if (!r.ok) return null
   const seq = r.doc.get(listKey, true)
-  const changed: BecauseChange[] = []
+  const changed: BecauseChange[] = [], bound: BoundChange[] = []
+  if (listKey === 'entries') changeBound(r.doc.contents, p => p === from ? to : undefined, bound, true)
   if (isSeq(seq)) for (const item of seq.items) {
     if (!isMap(item)) continue
+    changeBound(item, p => p === from ? to : undefined, bound)
     const because = item.get('because', true)
     if (!isSeq(because)) continue
     const value = (x: unknown) => isScalar(x) ? String(x.value) : null
@@ -135,7 +164,64 @@ export function renameBecause(text: string, listKey: 'entries' | 'projects', fro
     for (const x of because.items) if (isScalar(x) && String(x.value) === from) x.value = to
     changed.push({ entry: String(item.get('project') ?? ''), before, after: because.items.map(x => value(x) ?? '') })
   }
-  return { text: changed.length ? r.doc.toString(STRINGIFY) : text, changed }
+  return { text: changed.length || bound.length ? r.doc.toString(STRINGIFY) : text, changed, bound }
+}
+
+// bind_braindump_to_projects p1: the owner's binding of one braindump to one project of a
+// plan, on the document itself. bind adds `{braindump, note}` to the entry's `bound` (placed
+// after `because`), or replaces the note of the item that names the braindump; unbind takes
+// the item out (a list left empty is removed). `was`: the note before (null: not bound).
+// Returns null when the text cannot be read or the plan has no entry for the project.
+// p2: project null is the plan-wide binding (every project of the plan): the same edit on the
+// plan's top-level `bound`, placed before `entries`.
+function boundHolder(doc: Document, project: string | null) {
+  if (project === null) return isMap(doc.contents) ? doc.contents : null
+  const seq = doc.get('entries', true)
+  const item = isSeq(seq) ? seq.items.find(x => isMap(x) && String(x.get('project') ?? '') === project) : undefined
+  return isMap(item) ? item : null
+}
+export function bindInPlan(text: string, project: string | null, braindump: string, note: string): { text: string; was: string | null; changed: boolean } | null {
+  const r = parseSubset(text)
+  if (!r.ok) return null
+  const item = boundHolder(r.doc, project)
+  if (!item) return null
+  let bound = item.get('bound', true)
+  if (!isSeq(bound)) {
+    bound = r.doc.createNode([]) as never
+    const key = (k: string) => item.items.findIndex(p => isScalar(p.key) && p.key.value === k)
+    const at = project === null ? key('entries') : key('because') >= 0 ? key('because') + 1 : -1
+    if (item.has('bound')) item.set('bound', bound)
+    else item.items.splice(at >= 0 ? at : item.items.length, 0, r.doc.createPair('bound', bound) as never)
+  }
+  if (!isSeq(bound)) return null
+  bound.flow = false
+  const had = bound.items.find(x => isMap(x) && scalarText(x.get('braindump', true)) === braindump)
+  if (isMap(had)) {
+    const was = scalarText(had.get('note', true))
+    if (was === note && had.has('note')) return { text, was, changed: false }
+    had.set('note', noteNode(r.doc, note))
+    return { text: r.doc.toString(STRINGIFY), was, changed: true }
+  }
+  const node = r.doc.createNode({ braindump }) as never as { set: (k: string, v: unknown) => void; flow?: boolean }
+  node.set('note', noteNode(r.doc, note))
+  node.flow = false
+  bound.items.push(node as never)
+  return { text: r.doc.toString(STRINGIFY), was: null, changed: true }
+}
+// A note is the owner's sentence: quoted on one line, a literal block when it has several.
+function noteNode(doc: Document, note: string): YamlNode {
+  const n = doc.createNode(note) as YamlNode
+  if (isScalar(n)) n.type = note.includes('\n') ? 'BLOCK_LITERAL' : 'QUOTE_DOUBLE'
+  return n
+}
+export function unbindInPlan(text: string, project: string | null, braindump: string): { text: string; was: string | null; changed: boolean } | null {
+  const r = parseSubset(text)
+  if (!r.ok) return null
+  const item = boundHolder(r.doc, project)
+  if (!item) return null
+  const out: BoundChange[] = []
+  changeBound(item, p => p === braindump ? null : undefined, out, project === null)
+  return out.length ? { text: r.doc.toString(STRINGIFY), was: out[0].note, changed: true } : { text, was: null, changed: false }
 }
 
 // user_catalog p7: links agreed by the owner. For each project named, the
@@ -170,6 +256,26 @@ export function changeBecause(text: string, listKey: 'entries' | 'projects', add
   return { text: changed.length ? r.doc.toString(STRINGIFY) : text, changed }
 }
 
+// cluster_building p1: one entry appended to a summonplan's entries (a project made
+// here); the rest of the document is kept. An empty text starts a new plan named
+// `o.name`. `cluster` and `grounds`, when given, are set (a cluster: ground).
+export function appendEntry(text: string, entry: Record<string, unknown>, o: { name: string; cluster?: string; grounds?: string }): string {
+  const base = text.trim() ? text : `schema: ag.summonplan.v1\nname: ${o.name}\nintent: ""\ngrounds: ""\nentries: []\n`
+  const r = parseSubset(base)
+  if (!r.ok) throw new Error(`the plan cannot be read: ${r.problem.message}`)
+  if (o.cluster) {
+    if (r.doc.has('cluster')) r.doc.set('cluster', o.cluster)
+    else { const m = r.doc.contents; if (isMap(m)) { const at = m.items.findIndex(p => isScalar(p.key) && p.key.value === 'grounds'); const pair = r.doc.createPair('cluster', o.cluster); if (at >= 0) m.items.splice(at, 0, pair as never); else m.items.push(pair as never) } }
+  }
+  if (o.grounds) r.doc.set('grounds', o.grounds)
+  let seq = r.doc.get('entries', true)
+  if (!isSeq(seq)) { seq = r.doc.createNode([]) as never; r.doc.set('entries', seq) }
+  const node = r.doc.createNode(entry) as never as { get: (k: string, keep: true) => unknown }
+  for (const k of ['because', 'roles']) { const v = node.get(k, true) as { flow?: boolean } | undefined; if (v && typeof v === 'object') v.flow = true }
+  if (isSeq(seq)) { seq.flow = false; seq.items.push(node as never) }
+  return r.doc.toString(STRINGIFY)
+}
+
 // ---- applying a model onto a document ------------------------------------
 
 // A shape tells the sync which keys the model owns. "record" owns only the
@@ -189,15 +295,18 @@ const list = (item: Shape, block = false): Shape => ({ kind: 'list', item, block
 const approval = record({ digest: scalar, approver: scalar, at: scalar })
 export const WORKFLOW_SHAPE = record({
   schema: scalar, id: scalar, name: scalar, intent: scalar,
+  serves: record({ when: scalar, not: scalar, needs: scalar }),
   documentation: record({ policy: scalar, plan: scalar, reports: scalar, final: scalar }),
-  execution: record({ agent: scalar, profile: scalar, guides: list(scalar), session: scalar, node: scalar, lane: scalar }),
+  execution: record({ agent: scalar, profile: scalar, guides: list(scalar), session: scalar, node: scalar, lane: scalar, method: scalar, keep: scalar, copy: scalar }),
   intake: record({ zulip: { kind: 'scalar', absent: 'requests' }, requests: scalar }),
+  record: record({ repository: scalar }),
   repositories: dict(record({ path: scalar, access: scalar, integrate: scalar }, true)),
-  nodes: dict(record({ type: scalar, name: scalar, confirms: scalar, activity: scalar, appearance: record({ icon: scalar, color: scalar }, true), description: scalar, repositories: list(scalar), workflow: scalar, project: scalar, instance: scalar, accepts: scalar, template: record({ id: scalar, revision: scalar, expectation: scalar }), example: scalar, expectations: list(record({ key: scalar, strength: scalar, note: scalar })), specializes: record({ examples: list(scalar), revision: scalar }, true), knowledge: list(record({ category: scalar, note: scalar, findings: list(record({ id: scalar, repository: scalar, commit: scalar, path: scalar, sha256: scalar, title: scalar, summary: scalar, status: scalar })) })) })),
+  nodes: dict(record({ type: scalar, name: scalar, confirms: scalar, activity: scalar, appearance: record({ icon: scalar, color: scalar }, true), description: scalar, guide: scalar, repositories: list(scalar), workflow: scalar, project: scalar, instance: scalar, accepts: scalar, template: record({ id: scalar, revision: scalar, expectation: scalar }), example: scalar, expectations: list(record({ key: scalar, strength: scalar, note: scalar })), specializes: record({ examples: list(scalar), revision: scalar }, true), fragment: scalar, knowledge: list(record({ category: scalar, note: scalar, findings: list(record({ id: scalar, repository: scalar, commit: scalar, path: scalar, sha256: scalar, title: scalar, summary: scalar, status: scalar })) })) })),
   edges: list(record({ from: scalar, to: scalar }, true)),
   groups: dict(record({ name: scalar, kind: scalar, cardinality: scalar, description: scalar, members: list(scalar, true), appearance: record({ color: scalar }, true) })),
   approvals: record({ intent: approval, definition: approval }),
   layout: record({ nodes: dict(record({ x: scalar, y: scalar }, true)) }),
+  shared: record({ id: scalar, revision: scalar, catalog: scalar, source: record({ kind: scalar, repository: scalar, branch: scalar, commit: scalar }, true) }),
 })
 // A new file declares whether it takes requests (intake.requests), so the
 // opt-out is in sight. (The older intake.zulip key is read, never written new.)
@@ -350,25 +459,31 @@ export function applyModel(doc: Document, model: object, shape: Shape) {
 export function workflowForWrite(w: Workflow): Record<string, unknown> {
   const nodes: Record<string, unknown> = {}
   for (const [id, n] of Object.entries(w.nodes)) {
+    // general_workflow p2: a fragment position is written as it is in the file.
+    // general_workflow p3: with its specialization (with, replace, omit) as written.
+    if (n.fragment?.position) { nodes[id] = { fragment: n.fragment.id, ...structuredClone(n.fragment.spec ?? {}) }; continue }
     nodes[id] = {
       type: n.type, name: n.name || undefined, confirms: n.confirms || undefined, activity: n.activity || undefined,
       appearance: n.appearance && (n.appearance.icon || n.appearance.color) ? { icon: n.appearance.icon || undefined, color: n.appearance.color || undefined } : undefined,
-      description: n.description,
+      description: n.description, guide: n.guide || undefined,
       repositories: n.repositories, workflow: n.workflow || undefined, project: n.project || undefined, instance: n.instance || undefined, accepts: n.accepts || undefined,
       template: n.template ? { id: n.template.id, revision: n.template.revision, expectation: n.template.expectation } : undefined,
       example: n.example ? true : undefined,
-      expectations: n.expectations?.length ? n.expectations.map(x => ({ key: x.key, strength: x.strength, note: x.note || undefined })) : undefined,
+      expectations: n.expectations?.length ? n.expectations.map(x => ({ key: x.key, strength: x.strength, note: x.note || undefined, condition: x.condition || undefined })) : undefined,
       specializes: n.specializes ? { examples: n.specializes.examples, revision: n.specializes.revision } : undefined,
       knowledge: n.knowledge?.length ? n.knowledge.map(a => ({ category: a.category || undefined, note: a.note || undefined, findings: a.findings?.length ? a.findings.map(f => ({ id: f.id, repository: f.repository, commit: f.commit, path: f.path, sha256: f.sha256, title: f.title || undefined, summary: f.summary || undefined, status: f.status || undefined })) : undefined })) : undefined,
+      fragment: n.fragment ? { id: n.fragment.id, revision: n.fragment.revision, at: n.fragment.at, entry: n.fragment.entry || undefined, exit: n.fragment.exit || undefined, own: n.fragment.own || undefined, specialized: n.fragment.specialized || undefined } : undefined,
     }
   }
   const approvals: Record<string, unknown> = {}
   for (const [k, a] of Object.entries(w.approvals)) if (a) approvals[k] = a
   return {
     schema: w.schema, id: w.id, name: w.name, intent: w.intent,
-    documentation: w.documentation, execution: { agent: w.execution.agent, profile: w.execution.profile, guides: w.execution.guides, session: w.execution.session || undefined, node: w.execution.node || undefined, lane: w.execution.lane || undefined }, intake: w.intake, repositories: Object.fromEntries(Object.entries(w.repositories).map(([k, b]) => [k, { path: b.path, access: b.access, integrate: b.integrate || undefined }])), nodes, edges: w.edges,
+    serves: w.serves && (w.serves.when || w.serves.not || w.serves.needs) ? { when: w.serves.when, not: w.serves.not || undefined, needs: w.serves.needs || undefined } : undefined,
+    documentation: w.documentation, execution: { agent: w.execution.agent, profile: w.execution.profile, guides: w.execution.guides, session: w.execution.session || undefined, node: w.execution.node || undefined, lane: w.execution.lane || undefined, method: w.execution.method || undefined, keep: w.execution.keep || undefined, copy: w.execution.copy || undefined }, intake: w.intake, record: w.record?.repository ? { repository: w.record.repository } : undefined, repositories: Object.fromEntries(Object.entries(w.repositories).map(([k, b]) => [k, { path: b.path, access: b.access, integrate: b.integrate || undefined }])), nodes, edges: w.edges,
     groups: w.groups && Object.keys(w.groups).length ? Object.fromEntries(Object.entries(w.groups).map(([k, g]) => [k, { name: g.name, kind: g.kind, cardinality: g.cardinality, description: g.description, members: g.members, appearance: g.appearance?.color ? { color: g.appearance.color } : undefined }])) : undefined,
     approvals, layout: w.layout,
+    shared: w.shared ? { id: w.shared.id, revision: w.shared.revision, catalog: w.shared.catalog, source: w.shared.source ? { ...w.shared.source } : undefined } : undefined,
   }
 }
 
@@ -376,8 +491,34 @@ export function projectForWrite(p: Project): Record<string, unknown> {
   return { schema: p.schema, id: p.id, name: p.name, devdocs: p.devdocs, intent: p.intent, goals: p.goals, guides: p.guides?.length ? p.guides : undefined, execution: p.execution?.node || p.execution?.lane ? { node: p.execution.node || undefined, lane: p.execution.lane || undefined } : undefined }
 }
 
+// general_workflow p2: where the file holds fragment positions ({fragment: <id>}),
+// the nodes expanded from them are written back as those positions.
+export function filePositions(doc: Document): Set<string> {
+  const nodes = doc.get('nodes', true)
+  const out = new Set<string>()
+  if (isMap(nodes)) for (const pair of nodes.items) {
+    const v = pair.value
+    if (isScalar(pair.key) && isMap(v) && isScalar(v.get('fragment', true))) out.add(String(pair.key.value))
+  }
+  return out
+}
 export function renderWorkflow(doc: Document, w: Workflow, shape: Shape = WORKFLOW_SHAPE): string {
+  const positions = filePositions(doc)
+  if (positions.size) w = collapseFragments(w, positions)
   applyModel(doc, workflowForWrite(w), shape)
+  // general_workflow p4: a position's with/replace/omit, when the model states them (the
+  // editor's specialization; {} removes them). Without a stated spec the file keeps its own.
+  for (const [id, n] of Object.entries(w.nodes)) {
+    const spec = n.fragment?.position ? n.fragment.spec : undefined
+    if (!spec) continue
+    for (const k of POSITION_KEYS) {
+      const v = (spec as Record<string, unknown>)[k]
+      const has = Array.isArray(v) ? v.length > 0 : !!v && typeof v === 'object' && Object.keys(v).length > 0
+      const cur = doc.getIn(['nodes', id, k], true) as { toJSON?: () => unknown } | undefined
+      if (has && JSON.stringify(cur?.toJSON?.() ?? null) !== JSON.stringify(v)) doc.setIn(['nodes', id, k], doc.createNode(v))
+      else if (!has && doc.hasIn(['nodes', id, k])) doc.deleteIn(['nodes', id, k])
+    }
+  }
   return doc.toString(STRINGIFY)
 }
 
@@ -403,27 +544,48 @@ export function newProjectText(p: Project): string {
 // Read: the tags, and a problem when the file cannot be read (then no tags, and
 // the braindump stays a braindump). Write: tags set on the same document so that
 // any other key the owner keeps there survives; null when nothing is left to keep.
-export function readBraindumpMetadata(text: string | null): { tags: string[]; problem?: string } {
-  if (text === null || !text.trim()) return { tags: [] }
+// attach_to_braindump p1: `attachments`, the sibling filenames the braindump holds, is
+// read and written the same way; a write of tags keeps the list and a write of the list keeps
+// the tags. A name that is not one acceptable filename is left out with a problem.
+export function readBraindumpMetadata(text: string | null): { tags: string[]; attachments: string[]; problem?: string } {
+  if (text === null || !text.trim()) return { tags: [], attachments: [] }
   const r = parseSubset(text)
-  if (!r.ok) return { tags: [], problem: r.problem.message }
+  if (!r.ok) return { tags: [], attachments: [], problem: r.problem.message }
   const raw = r.doc.toJS() as unknown
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { tags: [], problem: 'not a mapping' }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { tags: [], attachments: [], problem: 'not a mapping' }
+  const problems: string[] = []
   const t = (raw as Record<string, unknown>).tags
-  if (t === undefined || t === null) return { tags: [] }
-  if (!Array.isArray(t)) return { tags: [], problem: 'tags is not a list' }
-  const { tags, problems } = normalizeTags(t.filter(x => typeof x === 'string' || typeof x === 'number').map(String))
-  return problems.length ? { tags, problem: problems.join('; ') } : { tags }
+  let tags: string[] = []
+  if (t !== undefined && t !== null) {
+    if (!Array.isArray(t)) problems.push('tags is not a list')
+    else { const n = normalizeTags(t.filter(x => typeof x === 'string' || typeof x === 'number').map(String)); tags = n.tags; problems.push(...n.problems) }
+  }
+  const a = (raw as Record<string, unknown>).attachments
+  const attachments: string[] = []
+  if (a !== undefined && a !== null) {
+    if (!Array.isArray(a)) problems.push('attachments is not a list')
+    else for (const x of a) {
+      const name = normalizeAttachmentName(String(x ?? ''))
+      const p = typeof x === 'string' || typeof x === 'number' ? attachmentNameProblem(name) : 'an attachment is not a filename'
+      if (p) problems.push(`attachments: ${p}`)
+      else if (!attachments.some(y => sameAttachment(y, name))) attachments.push(name)
+    }
+  }
+  return { tags, attachments, ...(problems.length ? { problem: problems.join('; ') } : {}) }
 }
-export function writeBraindumpMetadata(text: string | null, tags: readonly string[]): string | null {
+export function writeBraindumpMetadata(text: string | null, set: { tags?: readonly string[]; attachments?: readonly string[] }): string | null {
   const parsed = text !== null && text.trim() ? parseSubset(text) : null
   const doc = parsed?.ok ? parsed.doc : new Document({ schema: METADATA_SCHEMA })
   if (!doc.has('schema')) doc.set('schema', METADATA_SCHEMA)
-  if (tags.length) {
-    const seq = doc.createNode([...tags]) as import('yaml').YAMLSeq
-    seq.flow = true
-    doc.set('tags', seq)
-  } else doc.delete('tags')
+  for (const key of ['tags', 'attachments'] as const) {
+    const list = set[key]
+    if (list === undefined) continue
+    if (list.length) {
+      const seq = doc.createNode([...list]) as import('yaml').YAMLSeq
+      seq.flow = true
+      doc.set(key, seq)
+    } else doc.delete(key)
+  }
   const raw = doc.toJS() as Record<string, unknown>
   if (Object.keys(raw).every(k => k === 'schema')) return null
   return doc.toString(STRINGIFY)

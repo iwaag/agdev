@@ -45,6 +45,9 @@ name = "agdev-example"
 # url = "http://parent.example.local:8082/wfe/"
 # [display.boast_links.<project>]   # destinations a project's Boast page reaches by name (workflow_editor/docs/boast.md)
 # workflow-editor = "http://child.example.local:8082/wfe/"
+# [[display.catalog_links]]         # a page of your own, linked from the Catalog page (workflow_editor/docs/site.md); none by default
+# name = "My view"
+# url = "local-views/my-view/index.html"   # below WFE's route (files in <area>/local-views/my-view/), or an http(s) URL
 
 # [source]                          # where the core is built from; omit to use <owner>/agdev on this installation's Gitea
 # url = "http://dev-host.example.local:8080/owner/agdev.git"   # a candidate builds from its development host's repository

@@ -2,11 +2,13 @@
 // well-formed and that its references resolve; it never judges whether the
 // graph fulfils the intent. Errors block approval; drafts may still be saved.
 import {
-  ACCESS_LEVELS, ACTIVITIES, activityType, APPEARANCE_COLORS, APPEARANCE_ICONS, CONFIRMS, GROUP_CARDINALITIES, GROUP_KINDS, DELEGATE_ACCEPTS, INSTANCE_ID, DEVDOCS_MODES, DOC_POLICIES, DOC_STEPS, ID_PATTERN, INTAKE_MODES, NODE_TYPES, NODE_PATTERN, LANE_PATTERN, PROFILE_PATTERN, SESSION_POLICIES, PROJECT_SCHEMA, WORKFLOW_SCHEMA, INTEGRATE_MODES, guideKey, guideRef, normalizeRepoPath, workspaceRelPath, RUN_ENVELOPE_RESERVED,
+  ACCESS_LEVELS, ACTIVITIES, activityType, APPEARANCE_COLORS, APPEARANCE_ICONS, CONFIRMS, GROUP_CARDINALITIES, GROUP_KINDS, DELEGATE_ACCEPTS, INSTANCE_ID, DEVDOCS_MODES, DOC_POLICIES, DOC_STEPS, ID_PATTERN, INTAKE_MODES, NODE_TYPES, NODE_PATTERN, LANE_PATTERN, PROFILE_PATTERN, SESSION_POLICIES, keepMs, RECORD_MODES, PROJECT_SCHEMA, WORKFLOW_SCHEMA, INTEGRATE_MODES, guideKey, guideRef, normalizeRepoPath, workspaceRelPath, RUN_ENVELOPE_RESERVED, SERVICE_ID, SERVICE_SECRET_NAME, SERVES_WHEN_MAX, acceptsRequests,
   type Issue, type Project, type Workflow,
 } from './model.ts'
-import { EXPECTATION_KEYS, EXPECTATION_STRENGTHS } from './expectations.ts'
+import { EXPECTATION_KEYS, EXPECTATION_STRENGTHS, type Vocabulary } from './expectations.ts'
 import { knowledgeProblems } from './knowledge.ts'
+import { MACHINE_CONDITIONS, isMachineCondition } from './cycle.ts'
+import { methodRefProblem } from './method.ts'
 
 // What the project offers to resolve references against. Supplied by the
 // service from .gitmodules, Git state and the workflow directory.
@@ -31,6 +33,9 @@ export interface ValidationContext {
   // workflows (from the registry), for cross-project delegate targets.
   project?: string
   projects?: Record<string, WorkflowRef[]>
+  // use_braindump_more p4: the tag vocabulary in force (a run's, or the live catalog's);
+  // default WFE's documented keys.
+  vocabulary?: Vocabulary
 }
 
 const REVISION = /^r[0-9]{1,4}$/
@@ -66,6 +71,7 @@ export function findCycle(nodes: string[], next: (id: string) => string[]): stri
 
 export function validateWorkflow(w: Workflow, ctx: ValidationContext = {}): Issue[] {
   const issues: Issue[] = []
+  const vocab = ctx.vocabulary ?? EXPECTATION_KEYS
   if (w.schema === 'ag.workflow.v1') issues.push(err('schema', `Schema ag.workflow.v1 is not read since p5: set schema to ${WORKFLOW_SCHEMA} and declare documentation: {policy: default | manual | custom}.`, { field: 'schema' }))
   else if (w.schema !== WORKFLOW_SCHEMA) issues.push(err('schema', w.schema ? `Unsupported schema "${w.schema}"; expected ${WORKFLOW_SCHEMA}.` : `Missing schema; expected ${WORKFLOW_SCHEMA}.`, { field: 'schema' }))
   if (!w.documentation.policy) issues.push(err('documentation-policy', `documentation.policy is not declared; expected ${DOC_POLICIES.join(', ')}.`, { field: 'documentation' }))
@@ -85,6 +91,9 @@ export function validateWorkflow(w: Workflow, ctx: ValidationContext = {}): Issu
   else if (!ID_PATTERN.test(w.id)) issues.push(err('id-invalid', `Workflow id "${w.id}" must match ${ID_PATTERN.source}.`, { field: 'id' }))
   if (!w.name.trim()) issues.push(warn('name-missing', 'Workflow name is empty.', { field: 'name' }))
   if (!w.intent.trim()) issues.push(err('intent-missing', 'Intent is empty; it is the truth the rest is reviewed against.', { field: 'intent' }))
+  // workflow_oriented p1: what a workflow serves is what an agent that chooses reads.
+  if (!w.serves?.when.trim()) { if (acceptsRequests(w)) issues.push(warn('serves-missing', 'The workflow does not say what it serves (serves.when): an agent choosing a workflow for a request sees only its id and name.', { field: 'serves' })) }
+  else if (w.serves.when.length > SERVES_WHEN_MAX) issues.push(warn('serves-long', `serves.when is ${w.serves.when.length} characters; keep it to one or two sentences (${SERVES_WHEN_MAX} at most): it is read beside every other workflow of the project.`, { field: 'serves' }))
 
   if (ctx.workflows && w.id) {
     const others = ctx.workflows.filter(r => r.id === w.id && r.file !== ctx.file)
@@ -97,6 +106,17 @@ export function validateWorkflow(w: Workflow, ctx: ValidationContext = {}): Issu
   if (w.execution.node && !NODE_PATTERN.test(w.execution.node)) issues.push(err('execution-node', `execution.node "${w.execution.node}" must be an execution node id (${NODE_PATTERN.source}).`, { field: 'execution' }))
   if (w.execution.lane && !LANE_PATTERN.test(w.execution.lane)) issues.push(err('execution-lane', `execution.lane "${w.execution.lane}" must be a worker lane name (${LANE_PATTERN.source}).`, { field: 'execution' }))
   if (w.execution.session && !(SESSION_POLICIES as readonly string[]).includes(w.execution.session)) issues.push(err('execution-session', `execution.session "${w.execution.session}" is not a session policy; expected ${SESSION_POLICIES.join(' or ')} (or leave it out for fresh).`, { field: 'execution' }))
+  if (w.execution.keep && keepMs(w.execution.keep) === null) issues.push(err('execution-keep', `execution.keep "${w.execution.keep}" is not a keep; expected "<n>h" or "<n>d", from 1h to 30d (or leave it out: 24h).`, { field: 'execution' }))
+  if (w.record?.repository && !(RECORD_MODES as readonly string[]).includes(w.record.repository)) issues.push(err('record-repository', `record.repository "${w.record.repository}" is not a record mode; expected ${RECORD_MODES.join(', ')} (or leave it out: the project's, else the installation's default).`, { field: 'execution' }))
+  // controllable_run p2: a run without a working copy can neither edit nor commit.
+  if (w.execution.copy && w.execution.copy !== 'none') issues.push(err('execution-copy', `execution.copy "${w.execution.copy}" is not a copy mode; expected none (or leave it out: each run gets its own working copy).`, { field: 'execution' }))
+  if (w.execution.copy === 'none') {
+    const editable = Object.entries(w.repositories).filter(([, b]) => b.access === 'editable').map(([k]) => k)
+    if (editable.length) issues.push(err('execution-copy-editable', `execution.copy is none, but ${editable.join(', ')} ${editable.length === 1 ? 'is' : 'are'} bound editable: a run without a working copy edits nothing. Bind ${editable.length === 1 ? 'it' : 'them'} readonly, or leave execution.copy out.`, { field: 'execution' }))
+    if ((w.record?.repository ?? 'all') !== 'none') issues.push(err('execution-copy-record', `execution.copy is none, but record.repository is ${w.record?.repository ?? 'all (absent)'}: without a working copy nothing of the run can be committed. Set record.repository: none, or leave execution.copy out.`, { field: 'execution' }))
+  }
+  // doer p1: builtin | <project>/<id> (docs/execution-methods.md); whether it can be read is the creation's.
+  if (w.execution.method && methodRefProblem(w.execution.method)) issues.push(err('execution-method', `${methodRefProblem(w.execution.method)}; leave it out for the installation's default.`, { field: 'execution' }))
   w.execution.guides.forEach((g, i) => {
     const { path: p } = guideRef(g)
     if (p === null || p === '.') issues.push(err('execution-guide-path', `execution.guides[${i}] "${g}" must be a project-relative file path without "..", or <project>:<path> for a file of another managed project.`, { field: 'execution' }))
@@ -175,8 +195,12 @@ export function validateWorkflow(w: Workflow, ctx: ValidationContext = {}): Issu
     ;(n.expectations ?? []).forEach((x, i) => {
       if (!x.key || !ID_PATTERN.test(x.key)) issues.push(err('expectation-key', `Node "${id}" expectation ${i + 1} has key "${x.key}"; a key must match ${ID_PATTERN.source}.`, { node: id }))
       else if (keys.has(x.key)) issues.push(err('expectation-duplicate', `Node "${id}" lists expectation "${x.key}" twice; keep one entry with its strength and note.`, { node: id }))
-      else if (!(x.key in EXPECTATION_KEYS)) issues.push(warn('expectation-unknown', `Node "${id}" has expectation "${x.key}", which is not one of ${Object.keys(EXPECTATION_KEYS).join(', ')}; it is kept and shown with its note, and nothing executes it.`, { node: id }))
+      else if (!(x.key in vocab)) issues.push(warn('expectation-unknown', `Node "${id}" has expectation "${x.key}", which is not one of ${Object.keys(vocab).join(', ')}; it is kept and shown with its note, and nothing executes it.`, { node: id }))
       keys.add(x.key)
+      if (x.condition !== undefined && x.key !== 'conditional') issues.push(err('expectation-machine-condition', `Node "${id}" expectation "${x.key}" has a condition; only conditional carries one.`, { node: id }))
+      else if (x.condition !== undefined && !isMachineCondition(x.condition)) issues.push(err('expectation-machine-condition', `Node "${id}" names condition "${x.condition}"; WFE evaluates ${Object.keys(MACHINE_CONDITIONS).join(', ')} (or leave it out and write the condition in the note).`, { node: id }))
+      else if (x.condition === 'routine-review' && n.type !== 'review') issues.push(err('expectation-machine-condition', `Node "${id}" is ${n.type}; routine-review is evaluated on a review node.`, { node: id }))
+      if (x.key === 'conditional' && !x.note?.trim()) issues.push(warn('expectation-condition', `Node "${id}" is conditional but names no condition: write the condition in the expectation's note.`, { node: id }))
       if (x.strength !== undefined && !(EXPECTATION_STRENGTHS as readonly string[]).includes(x.strength)) issues.push(err('expectation-strength', `Node "${id}" expectation "${x.key}" has strength "${x.strength}"; expected ${EXPECTATION_STRENGTHS.join(' or ')} (leaving it out means preferred).`, { node: id }))
     })
     // Knowledge (improve_workflow p3): a malformed reference is an authoring
@@ -253,6 +277,7 @@ export function validateProject(p: Project): Issue[] {
   if (p.schema !== PROJECT_SCHEMA) issues.push(err('schema', p.schema ? `Unsupported schema "${p.schema}"; expected ${PROJECT_SCHEMA}. Older formats are not read; register the project again under the current contract.` : `Missing schema; expected ${PROJECT_SCHEMA}.`, { field: 'schema' }))
   if (!(DEVDOCS_MODES as readonly string[]).includes(p.devdocs)) issues.push(err('devdocs-mode', p.devdocs ? `devdocs "${p.devdocs}" is not a storage mode; expected directory or submodule.` : 'devdocs (the storage mode: directory or submodule) is not declared.', { field: 'devdocs' }))
   if (!p.id) issues.push(err('id-missing', 'Project id is missing.', { field: 'id' }))
+  if (p.record?.repository && !(RECORD_MODES as readonly string[]).includes(p.record.repository)) issues.push(err('record-repository', `record.repository "${p.record.repository}" is not a record mode; expected ${RECORD_MODES.join(', ')} (or leave it out: the installation's default).`, { field: 'record' }))
   else if (!ID_PATTERN.test(p.id)) issues.push(err('id-invalid', `Project id must match ${ID_PATTERN.source}.`, { field: 'id' }))
   if (!p.name.trim()) issues.push(warn('name-missing', 'Project name is empty.', { field: 'name' }))
   if (!p.intent.trim()) issues.push(warn('intent-missing', 'Project intent is empty.', { field: 'intent' }))
@@ -272,6 +297,23 @@ export function validateProject(p: Project): Issue[] {
     if (path === null || path === '.') issues.push(err('guide-path', `guides[${i}] "${g}" must be a project-relative file path without "..", or <project>:<path> for a file of another managed project.`, { field: 'guides' }))
   })
   if (new Set((p.guides ?? []).map(guideKey)).size !== (p.guides ?? []).length) issues.push(warn('guide-duplicate', 'guides lists a guide twice.', { field: 'guides' }))
+  for (const sv of p.services ?? []) {
+    const at = `services.${sv.id}`
+    const bad = (code: string, message: string) => issues.push(err(code, `${at}: ${message}`, { field: 'services' }))
+    if (!SERVICE_ID.test(sv.id)) bad('service-id', `a service id must match ${SERVICE_ID.source}.`)
+    if (!sv.start.trim()) bad('service-start', 'start (the command line that runs the service) is missing.')
+    if (sv.node && !/^[a-z][a-z0-9-]{0,31}$/.test(sv.node)) bad('service-node', `node "${sv.node}" is not an execution node id.`)
+    if (normalizeRepoPath(sv.cwd) === null) bad('service-path', `cwd "${sv.cwd}" must be a project-relative folder without "..".`)
+    if (sv.port !== null && (sv.port < 1 || sv.port > 65535)) bad('service-port', `port ${sv.port} is not a port (1 to 65535).`)
+    if (sv.health && !sv.health.startsWith('/')) bad('service-health', `health "${sv.health}" must be an HTTP path starting with "/".`)
+    if (sv.health && sv.port === null) bad('service-health', 'health needs port (the port the path is asked on).')
+    sv.watch.forEach(w => { if (normalizeRepoPath(w) === null) bad('service-path', `watch "${w}" must be a project-relative path without "..".`) })
+    sv.secrets.forEach((n, i) => {
+      if (!SERVICE_SECRET_NAME.test(n)) bad('service-secret', `secret "${n}" is not a name (${SERVICE_SECRET_NAME.source}): secrets lists names only, the owner sets the values (wfe services secret set).`)
+      else if (n.startsWith('AGDEV_')) bad('service-secret', `secret "${n}": names starting with AGDEV_ are the system's own.`)
+      else if (sv.secrets.indexOf(n) !== i) bad('service-secret', `secret "${n}" is listed twice.`)
+    })
+  }
   const w = p.workspace
   if (w) {
     const bad = (what: string, raw: string) => { const r = workspaceRelPath(raw); if (typeof r !== 'string') issues.push(err('workspace-path', `workspace.${what}: ${r.problem}.`, { field: 'workspace' })) }

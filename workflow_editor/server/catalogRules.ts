@@ -45,7 +45,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Document } from 'yaml'
 import {
-  BRAINDUMP_FILE, braindumpPath, braindumpTitle, EPISODES_DIR, globMatch, metadataPath, normalizeTag, PROJECTS_PATH, PUBLICATION_CONTRACT, publishedPaths,
+  attachmentPath, BRAINDUMP_FILE, braindumpPath, braindumpTitle, linkedAttachments, EPISODES_DIR, globMatch, metadataPath, normalizeTag, PROJECTS_PATH, PUBLICATION_CONTRACT, publishedPaths,
   readPublicationContract, RECOMMENDED_TAG, reviewPath, sameTag,
 } from '../shared/catalog.ts'
 import { catalogSnapshot, internals, type CatalogContext } from './catalog.ts'
@@ -55,19 +55,18 @@ import { withLock } from './lock.ts'
 import { loadRegistry } from './registry.ts'
 import { RequestError } from './workspace.ts'
 import { parseSubset, readBraindumpMetadata, STRINGIFY } from './yamlDoc.ts'
+import { type ContentLine, type Disclosure, type DisclosureLine, type DisclosureState, PROJECT_FOLLOWS, type ProjectFollows, type PublicRule, type PublicationCheck, type RuleSource, type RuleView, type Statement } from '../shared/views/catalogRules.ts'
+export { type ContentLine, type Disclosure, type DisclosureLine, type DisclosureState, PROJECT_FOLLOWS, type ProjectFollows, type PublicRule, type PublicationCheck, type RuleSource, type RuleView, type Statement } from '../shared/views/catalogRules.ts'
 
 export const RULES_PATH = 'rules.yaml'
 export const RULES_SCHEMA = 'ag.catalog-rules.v2'
 export const RULES_SCHEMAS = ['ag.catalog-rules.v1', RULES_SCHEMA]
 export const FOLLOWS = ['never-publish', 'suggest-publish'] as const // of a tag
-export const PROJECT_FOLLOWS = ['never-publish', 'publish'] as const
 export const LICENCE_FOLLOWS = 'default-licence'
 export const CONTENTS = ['runs', 'workflows', 'episodes'] as const
 export const CONTENT_FOLLOWS = ['suggest-publish', 'never-publish'] as const
 export type Content = typeof CONTENTS[number]
 export type Follows = typeof FOLLOWS[number]
-export type ProjectFollows = typeof PROJECT_FOLLOWS[number]
-export interface RuleSource { braindump: string; commit: string; sentence: string }
 export interface Rule { id: string; tag: string; follows: Follows; share?: 'never'; source: RuleSource; adopted: { by: string; at: string } }
 export interface ProjectRule { id: string; project: string; follows: ProjectFollows; share?: 'never'; source: RuleSource; adopted: { by: string; at: string } }
 export interface ContentRule { id: string; content: Content; project?: string; follows: typeof CONTENT_FOLLOWS[number]; share?: 'never'; source: RuleSource; adopted: { by: string; at: string } }
@@ -75,8 +74,6 @@ export interface LicenceRule { id: 'default-licence'; follows: typeof LICENCE_FO
 export type AnyRule = Rule | ProjectRule | LicenceRule | ContentRule
 type Body<T> = Omit<T, 'id' | 'adopted'>
 export type RuleBody = Body<Rule> | Body<ProjectRule> | Body<LicenceRule> | Body<ContentRule>
-// What the page and the CLI read: one flat shape for every kind.
-export interface RuleView { id: string; kind: 'tag' | 'project' | 'licence' | 'content'; follows: string; tag?: string; project?: string; licence?: string; content?: string; share?: string; source: RuleSource; adopted: { by: string; at: string }; sourceChanged: boolean; sourceNote?: string }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const str = (v: unknown) => typeof v === 'string' ? v : ''
@@ -167,7 +164,21 @@ export async function knownProjects(ctx: CatalogContext): Promise<string[]> {
     ...(snap.plans.find(p => p.name === snap.setting.plan)?.plan?.entries ?? []).map(e => e.project),
     ...(snap.projects.doc?.projects ?? []).map(p => p.project),
     ...reg.workspaces.map(w => w.project ?? '').filter(Boolean),
+    // cluster_building p2: projects made from this catalog on other installations of the cluster.
+    ...(await clusterIds(ctx, snap.setting)),
   ])].sort()
+}
+async function clusterIds(ctx: CatalogContext, s: import('./catalog.ts').CatalogSetting): Promise<string[]> {
+  return (await (await import('./catalogCluster.ts')).clusterProjects(ctx, s).catch(() => [])).map(p => p.project)
+}
+// Where a project of the cluster lives when it is not on this installation (cluster_building p2).
+export async function elsewhereOf(ctx: CatalogContext): Promise<Map<string, { instance: string; installation: string | null; catalog: string | null }>> {
+  const snap = await catalogSnapshot(ctx)
+  const reg = await loadRegistry(ctx.registryFile).catch(() => ({ workspaces: [] as { id: string; project?: string }[] }))
+  const here = new Set([...(snap.plans.find(p => p.name === snap.setting.plan)?.plan?.entries ?? []).map(e => e.project), ...reg.workspaces.map(w => w.project ?? w.id)])
+  const out = new Map<string, { instance: string; installation: string | null; catalog: string | null }>()
+  for (const p of await (await import('./catalogCluster.ts')).clusterProjects(ctx, snap.setting).catch(() => [])) if (!here.has(p.project) && !out.has(p.project)) out.set(p.project, { instance: p.instance, installation: p.installation, catalog: p.links.catalog })
+  return out
 }
 
 export type RuleInput = { tag?: unknown; project?: unknown; follows?: unknown; licence?: unknown; content?: unknown; source?: unknown }
@@ -244,9 +255,6 @@ export async function shareRule(ctx: CatalogContext, o: { id: string; share: str
   return { ok: true, message: `${r.changed ? `Rule ${o.id}: share ${o.share} (${r.commit.slice(0, 7)})` : `Rule ${o.id} is share ${o.share} already`}: ${o.share === 'never' ? 'it stays in this installation; it is neither published nor offered by a style import' : 'it is public when its braindump is in the public list and it names nothing private'}.`, commit: r.commit, changed: r.changed }
 }
 
-// What of rules.yaml the publication tool publishes (improve_publish p1 decision 4; the tool's public_rules is the
-// authority): a rule whose source braindump the list selects, not never-publish on a project, not share: never.
-export interface PublicRule { id: string; public: boolean; why: string }
 export function publicRules(rd: RulesFile, selected: Map<string, string>, privateIds: string[] = []): PublicRule[] {
   if (!selected.has(RULES_PATH)) return rd.all.map(r => ({ id: r.id, public: false, why: `${RULES_PATH} is not in the public list` }))
   return rd.all.map(r => {
@@ -291,11 +299,11 @@ export async function rules(ctx: CatalogContext, o: { maxAgeMs?: number } = {}):
     const out: RuleView[] = []
     for (const r of cur.all) {
       const path = braindumpPath(r.source.braindump)
-      const now = await git(dir, ['rev-parse', '--verify', '--quiet', `HEAD:${path}`])
-      const then = await git(dir, ['rev-parse', '--verify', '--quiet', `${r.source.commit}:${path}`])
-      const text = now.code === 0 ? await readTextOrNull(join(dir, path)) : null
-      const note = now.code !== 0 ? `its source braindump ${r.source.braindump} is no longer in the catalog`
-        : now.stdout.trim() !== then.stdout.trim() ? `${r.source.braindump} changed after ${r.source.commit.slice(0, 7)}${text !== null && holds(text, r.source.sentence) ? '; the sentence is still there' : '; the sentence is no longer there'}` : ''
+      const now = await internals.blobAt(dir, 'HEAD', path)
+      const then = await internals.blobAt(dir, r.source.commit, path)
+      const text = now ? await readTextOrNull(join(dir, path)) : null
+      const note = !now ? `its source braindump ${r.source.braindump} is no longer in the catalog`
+        : now !== then ? `${r.source.braindump} changed after ${r.source.commit.slice(0, 7)}${text !== null && holds(text, r.source.sentence) ? '; the sentence is still there' : '; the sentence is no longer there'}` : ''
       out.push(viewOf(r, !!note, note || undefined))
     }
     return { head: snap.head, rules: out, ...(cur.problem ? { problem: cur.problem } : {}) }
@@ -304,24 +312,6 @@ export async function rules(ctx: CatalogContext, o: { maxAgeMs?: number } = {}):
 
 // ---- disclosure: what the owner's words make of each project ----------------------------
 
-export type DisclosureState = 'private' | 'to be published' | 'public' | 'public without a statement' | 'not stated'
-export interface Statement { follows: ProjectFollows; braindump: string; sentence: string; commit?: string; rule?: string; proposal?: { suggestion: string; n: number; by: string } }
-export interface DisclosureLine {
-  project: string; state: DisclosureState
-  // The statement that decides (an adopted rule, or a proposal not yet answered), and any other.
-  decides?: Statement; also: Statement[]
-  public: { destination: string; commit: string; at: string }[] // from the journal of its workspace
-  workspace?: string; note?: string
-}
-// improve_publish p2: what the owner's words say about a kind of content, in force (an adopted rule, a proposed
-// never-publish) or waiting for OK (a proposed suggest-publish).
-export interface ContentLine { content: string; project?: string; follows: string; braindump: string; sentence: string; rule?: string; proposal?: { suggestion: string; n: number; by: string }; inForce: boolean }
-export interface Disclosure {
-  head: string; projects: DisclosureLine[]; contents: ContentLine[]
-  licence: { rule?: RuleView; proposal?: { licence: string; braindump: string; sentence: string; suggestion: string; by: string } } | null
-  // Where a first publication goes: the owner of the catalog's own destination (github.com/<owner>/mycatalog).
-  publicOwner: string | null
-}
 export async function journalOf(path: string): Promise<DisclosureLine['public']> {
   try {
     const j = JSON.parse((await readTextOrNull(join(path, '.agdev', 'publication', 'github.json'))) ?? 'null') as { repositories?: Record<string, { destination?: string; publications?: { status?: string; public_commit?: string; published_at?: string; destination?: string }[] }> } | null
@@ -339,12 +329,13 @@ export async function disclosure(ctx: CatalogContext, o: { maxAgeMs?: number; pr
   const cur = await inCheckout(ctx, async dir => readRules(await readTextOrNull(join(dir, RULES_PATH))))
   const ruleViews = (await rules(ctx).catch(() => ({ rules: [] as RuleView[] }))).rules
   const { readLinkSuggestion } = await import('./catalogLinks.ts')
-  const s = await readLinkSuggestion(ctx.area)
+  const s = await readLinkSuggestion(ctx)
   const proposals = (s?.disclosure ?? []).filter(x => x.state === 'suggested')
   const projects = o.project ? [o.project] : await knownProjects(ctx)
   const contract = await inCheckout(ctx, async dir => readTextOrNull(join(dir, PUBLICATION_CONTRACT)))
   const publicOwner = contract ? /github\.com\/([^/]+)\//.exec(readPublicationContract(contract).destination)?.[1] ?? null : null
   const lines: DisclosureLine[] = []
+  const away = await elsewhereOf(ctx).catch(() => new Map<string, { instance: string; installation: string | null; catalog: string | null }>())
   for (const p of projects) {
     const ws = reg.workspaces.find(w => w.project === p) ?? reg.workspaces.find(w => w.id === p)
     const pub = ws ? await journalOf(ws.path) : []
@@ -360,7 +351,7 @@ export async function disclosure(ctx: CatalogContext, o: { maxAgeMs?: number; pr
     const note = never && stated.some(x => x.follows === 'publish') ? 'stated public and private: private wins'
       : never && pub.length ? 'it was public before this statement: nothing further is published, and what is public is not withdrawn'
       : !never && !publish && decides ? 'proposed public: nothing follows until you answer OK' : undefined
-    lines.push({ project: p, state, ...(decides ? { decides } : {}), also: stated.filter(x => x !== decides), public: pub, ...(ws ? { workspace: ws.id } : {}), ...(note ? { note } : {}) })
+    lines.push({ project: p, state, ...(decides ? { decides } : {}), also: stated.filter(x => x !== decides), public: pub, ...(ws ? { workspace: ws.id } : {}), ...(note ? { note } : {}), ...(away.has(p) ? { elsewhere: away.get(p)! } : {}) })
   }
   const lv = ruleViews.find(r => r.kind === 'licence')
   const lp = s?.licence && s.licence.state === 'suggested' ? { licence: s.licence.licence, braindump: s.licence.braindump, sentence: s.licence.quote, suggestion: s.id, by: s.by } : undefined
@@ -373,7 +364,7 @@ export async function disclosure(ctx: CatalogContext, o: { maxAgeMs?: number; pr
 export function disclosureLines(d: Disclosure): string[] {
   const st = (x: Statement) => `${x.rule ? `rule ${x.rule}` : `proposed by ${x.proposal?.by} (suggestion ${x.proposal?.suggestion}, ${x.proposal?.n})`}, from ${x.braindump}: “${x.sentence}”`
   return [
-    ...d.projects.map(l => [`${l.project.padEnd(16)} ${l.state}${l.public.length ? `  (${l.public.map(p => p.destination.replace(/^https:\/\//, '').replace(/\.git$/, '')).join(', ')})` : ''}`,
+    ...d.projects.map(l => [`${l.project.padEnd(16)} ${l.state}${l.elsewhere ? `  [on ${l.elsewhere.installation ?? l.elsewhere.instance} (${l.elsewhere.instance}); not published from here]` : ''}${l.public.length ? `  (${l.public.map(p => p.destination.replace(/^https:\/\//, '').replace(/\.git$/, '')).join(', ')})` : ''}`,
       ...(l.decides ? [`  ${st(l.decides)}`] : []), ...l.also.map(x => `  also: ${x.follows}, ${st(x)}`), ...(l.note ? [`  ${l.note}`] : [])].join('\n')),
     ...(d.contents.length ? ['', ...d.contents.map(x => `${(contentNames[x.content] ?? x.content).padEnd(16)} ${x.project ? `of ${x.project}` : 'of every project'}: ${x.follows}${x.inForce ? '' : ' (proposed: nothing follows until you answer OK)'}\n  ${st({ follows: x.follows as ProjectFollows, braindump: x.braindump, sentence: x.sentence, ...(x.rule ? { rule: x.rule } : {}), ...(x.proposal ? { proposal: x.proposal } : {}) })}`)]
       : ['', 'run records and episodes: no rule states a criterion, so they stay local (the publisher proposes none)']),
@@ -424,25 +415,6 @@ export function disclosureRunsLines(x: RunsListing): string[] {
 
 // ---- the check before a publication ---------------------------------------------------
 
-export interface PublicationCheck {
-  contract: boolean; rules: number; problem?: string
-  // A candidate that holds any of these is refused.
-  refusals: { rule: string; tag: string; braindump: string; path: string; public: string; source: RuleSource; kind?: 'file' | 'because' }[]
-  // Other selected files that name a braindump a never-publish rule covers: reported, for the owner to read.
-  mentions: { rule: string; braindump: string; path: string; public: string; by: 'path' | 'title' }[]
-  suggestions: { rule: string; tag: string; braindump: string }[]
-  // Per braindump a rule says something about.
-  braindumps: Record<string, { never?: string; suggest?: string; selected: boolean }>
-  // p8, improve_publish p1: selected files that name a project kept private. The publication tool refuses each
-  // unless the contract's [[allow]] (found = "private:<id>") records why the name is needed: allowed holds that why.
-  projectMentions: { project: string; path: string; public: string; why: string; allowed?: string }[]
-  // improve_publish p1: what of rules.yaml is public (when it is selected), per rule.
-  publicRules: PublicRule[]
-  // p8: braindumps no tag rule covers (neither published nor kept private by a rule).
-  undecided: string[]
-  // p8: rules.yaml in the public list: selected, suggested (a braindump tagged mybraindump is), or neither.
-  rulesFile: 'selected' | 'suggested' | 'internal' | 'absent'
-}
 const TEXTUAL = /\.(md|markdown|txt|ya?ml|toml|json)$/i
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 // The name of a private project as the publication tool searches it: case-insensitive, not next to [A-Za-z0-9].
@@ -452,15 +424,21 @@ export type PrivateProject = { project: string; why: string }
 export async function checkFolder(dir: string, files: string[], o: { privateProjects?: PrivateProject[] } = {}): Promise<PublicationCheck> {
   const rd = readRules(await readTextOrNull(join(dir, RULES_PATH)))
   const ct = await readTextOrNull(join(dir, PUBLICATION_CONTRACT))
-  const out: PublicationCheck = { contract: ct !== null, rules: rd.all.length, ...(rd.problem ? { problem: `${RULES_PATH} cannot be read (${rd.problem})` } : {}), refusals: [], mentions: [], suggestions: [], braindumps: {}, projectMentions: [], publicRules: [], undecided: [], rulesFile: files.includes(RULES_PATH) ? 'internal' : 'absent' }
+  const out: PublicationCheck = { contract: ct !== null, rules: rd.all.length, ...(rd.problem ? { problem: `${RULES_PATH} cannot be read (${rd.problem})` } : {}), refusals: [], mentions: [], suggestions: [], braindumps: {}, projectMentions: [], publicRules: [], undecided: [], rulesFile: files.includes(RULES_PATH) ? 'internal' : 'absent', omittedAttachments: [] }
   const contract = ct === null ? null : readPublicationContract(ct)
   const selected = contract === null ? new Map<string, string>() : publishedPaths(contract, files)
   if (selected.has(RULES_PATH)) out.rulesFile = 'selected'
   if (selected.has(RULES_PATH)) out.publicRules = publicRules(rd, selected, (o.privateProjects ?? []).map(p => p.project))
   const ids = files.filter(f => f.startsWith(`${EPISODES_DIR}/`) && f.endsWith(`/${BRAINDUMP_FILE}`)).map(f => f.slice(EPISODES_DIR.length + 1, -BRAINDUMP_FILE.length - 1))
-  const never: { id: string; rule: Rule; title: string }[] = []
+  const never: { id: string; rule: Rule; title: string; attachments: string[] }[] = []
   for (const id of ids) {
-    const tags = readBraindumpMetadata(await readTextOrNull(join(dir, metadataPath(id)))).tags
+    const md = readBraindumpMetadata(await readTextOrNull(join(dir, metadataPath(id))))
+    const tags = md.tags
+    // attach_to_braindump p1: a selected braindump that links to its own attachment the list leaves out.
+    if (selected.has(braindumpPath(id)) && md.attachments.length) {
+      const text = (await readTextOrNull(join(dir, braindumpPath(id)))) ?? ''
+      for (const name of linkedAttachments(text, md.attachments)) if (!selected.has(attachmentPath(id, name)) && files.includes(attachmentPath(id, name))) out.omittedAttachments.push({ braindump: id, name, path: attachmentPath(id, name) })
+    }
     if (out.rulesFile === 'internal' && selected.has(braindumpPath(id)) && tags.some(t => sameTag(t, RECOMMENDED_TAG))) out.rulesFile = 'suggested'
     const n = rd.rules.find(r => r.follows === 'never-publish' && tags.some(t => sameTag(t, r.tag)))
     const s = rd.rules.find(r => r.follows === 'suggest-publish' && tags.some(t => sameTag(t, r.tag)))
@@ -468,8 +446,9 @@ export async function checkFolder(dir: string, files: string[], o: { privateProj
     const isSelected = selected.has(braindumpPath(id))
     out.braindumps[id] = { ...(n ? { never: n.id } : {}), ...(s ? { suggest: s.id } : {}), selected: isSelected }
     if (n) {
-      never.push({ id, rule: n, title: braindumpTitle(id, (await readTextOrNull(join(dir, braindumpPath(id)))) ?? '') })
-      for (const p of [braindumpPath(id), reviewPath(id)]) if (selected.has(p)) out.refusals.push({ rule: n.id, tag: n.tag, braindump: id, path: p, public: selected.get(p)!, source: n.source, kind: 'file' })
+      never.push({ id, rule: n, title: braindumpTitle(id, (await readTextOrNull(join(dir, braindumpPath(id)))) ?? ''), attachments: md.attachments.map(a => attachmentPath(id, a)) })
+      // Its registered attachments are its own: refused alone too, whichever [[file]] or [[tree]] selects them.
+      for (const p of [braindumpPath(id), reviewPath(id), ...md.attachments.map(a => attachmentPath(id, a))]) if (selected.has(p)) out.refusals.push({ rule: n.id, tag: n.tag, braindump: id, path: p, public: selected.get(p)!, source: n.source, kind: 'file' })
     } else if (s && !isSelected) out.suggestions.push({ rule: s.id, tag: s.tag, braindump: id })
   }
   const priv = o.privateProjects ?? []
@@ -477,7 +456,7 @@ export async function checkFolder(dir: string, files: string[], o: { privateProj
     if (!TEXTUAL.test(from)) continue
     const text = await readFile(join(dir, from), 'utf8').catch(() => '')
     for (const n of never) {
-      if (from === braindumpPath(n.id) || from === reviewPath(n.id)) continue
+      if (from === braindumpPath(n.id) || from === reviewPath(n.id) || n.attachments.includes(from)) continue
       const by = text.includes(`${EPISODES_DIR}/${n.id}/`) || text.includes(`${n.id}/${BRAINDUMP_FILE}`) ? 'path' as const : n.title !== n.id && n.title.length >= 6 && text.includes(n.title) ? 'title' as const : null
       // p8 decision 4: a because of the public projects.yaml that names a braindump kept private is refused.
       if (by === 'path' && from === PROJECTS_PATH) out.refusals.push({ rule: n.rule.id, tag: n.rule.tag, braindump: n.id, path: from, public: pub, source: n.rule.source, kind: 'because' })
@@ -514,7 +493,7 @@ export function checkLines(c: PublicationCheck): string[] {
     ...(c.problem ? [`problem ${c.problem}`] : []),
     ...c.refusals.map(r => r.kind === 'because'
       ? `refused ${r.path}: a because names braindump ${r.braindump}, which is tagged #${r.tag} and never published (rule ${r.rule}). Take the link out of the shared project, or keep ${r.path} out of the public list`
-      : `refused ${r.path}: braindump ${r.braindump} is tagged #${r.tag}, which is never published (rule ${r.rule}, adopted from ${r.source.braindump}@${r.source.commit.slice(0, 7)}: "${r.source.sentence}"). Take it out of ${PUBLICATION_CONTRACT}, or change the tag or the rule`),
+      : `refused ${r.path}: ${r.path === braindumpPath(r.braindump) || r.path === reviewPath(r.braindump) ? '' : 'one of the attachments of '}braindump ${r.braindump}, tagged #${r.tag}, which is never published (rule ${r.rule}, adopted from ${r.source.braindump}@${r.source.commit.slice(0, 7)}: "${r.source.sentence}"). Take it out of ${PUBLICATION_CONTRACT}, or change the tag or the rule`),
     ...c.mentions.map(m => `names   ${m.path} names braindump ${m.braindump} by its ${m.by} (kept private by rule ${m.rule}): read what it says of it before publishing`),
     ...c.projectMentions.map(m => m.allowed !== undefined
       ? `project ${m.path} names project ${m.project}, kept private (${m.why}); kept by [[allow]]: ${m.allowed}. What it tells beyond the name is not allowed`
@@ -523,6 +502,7 @@ export function checkLines(c: PublicationCheck): string[] {
     ...c.suggestions.map(s => `suggest braindump ${s.braindump} is tagged #${s.tag} and is not in the public list (rule ${s.rule}): wfe catalog publication add ${s.braindump}`),
     ...(c.rulesFile === 'suggested' ? [`suggest ${RULES_PATH} is not in the public list, and a braindump tagged ${RECOMMENDED_TAG} is: wfe catalog publication add ${RULES_PATH}`] : []),
     ...(c.undecided.length ? [`undecided braindumps no rule covers (internal, not decided): ${c.undecided.join(', ')}`] : []),
+    ...(c.omittedAttachments ?? []).map(o => `omitted braindump ${o.braindump} is selected and links to its attachment ${o.name}, which the public list leaves out (${o.path}): add it, or publish the text without it`),
   ]
 }
 

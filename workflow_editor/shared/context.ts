@@ -29,7 +29,7 @@ export type ContextCategory = 'default' | 'override' | 'input'
 export type ContextPurpose = 'execution' | 'authoring'
 export type ContextDelivery = 'body' | 'reference' | 'absent' | 'error'
 // 'override' is a p13 snapshot's single local override; p14 bundles have blocks.
-export type ContextKind = 'contract' | 'block' | 'override' | 'intent' | 'grounds' | 'preference' | 'guide' | 'input'
+export type ContextKind = 'contract' | 'block' | 'override' | 'intent' | 'grounds' | 'bound' | 'preference' | 'guide' | 'guidance' | 'node-policy' | 'input'
 
 export interface ContextOrigin {
   file?: string // a portable path: project-relative, or the context store's logical path
@@ -41,7 +41,7 @@ export interface ContextOrigin {
 }
 
 export interface ContextSource {
-  key: string // stable within a bundle: system/contract, system/preference/<name>, system/block/<id>, project/intent, project/grounds, guide/<key>, project/block/<id>, workflow/intent, workflow/block/<id>, run/input
+  key: string // stable within a bundle: system/contract, system/preference/<name>, system/block/<id>, project/intent, project/grounds, project/bound/<braindump id> (a cluster's: project/bound/cluster/<id>), guide/<key>, <project|workflow>/guidance/<binding>, project/block/<id>, workflow/intent, workflow/block/<id>, run/input
   scope: ContextScope
   category: ContextCategory
   kind: ContextKind
@@ -115,8 +115,8 @@ export const changeWords = (c: ContextChange) => `${c.key} ${c.change === 'deliv
 
 const SCOPE_WORD: Record<ContextScope, string> = { system: 'System', project: 'Project', workflow: 'Workflow', run: 'Run' }
 const CATEGORY_WORD: Record<ContextCategory, string> = { default: 'default', override: 'local', input: 'input' }
-export const sourceLabel = (s: Pick<ContextSource, 'scope' | 'category' | 'title' | 'block'>) =>
-  s.block ? `${SCOPE_WORD[s.scope]} ${s.block.kind === 'information' ? 'environment information' : 'instruction'} — ${s.title}` : `${SCOPE_WORD[s.scope]} ${CATEGORY_WORD[s.category]} — ${s.title}`
+export const sourceLabel = (s: Pick<ContextSource, 'scope' | 'category' | 'title' | 'block'> & { kind?: ContextKind }) =>
+  s.kind === 'guidance' ? `${SCOPE_WORD[s.scope]} operating guidance — ${s.title}` : s.kind === 'bound' ? `${SCOPE_WORD[s.scope]} binding by the owner — ${s.title}` : s.block ? `${SCOPE_WORD[s.scope]} ${s.block.kind === 'information' ? 'environment information' : 'instruction'} — ${s.title}` : `${SCOPE_WORD[s.scope]} ${CATEGORY_WORD[s.category]} — ${s.title}`
 
 function originWords(s: ContextSource): string {
   const o = s.origin

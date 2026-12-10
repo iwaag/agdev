@@ -31,7 +31,19 @@ branch `wfe/<project>/<workflow>/<run>`; the folder itself is durable, beside th
 recorded before p9 that were not migrated, and runs an IDE agent creates
 there with `wfe run create`. Every operation resolves the place first
 (`runSpace`). A run's folder that reaches the project's shared branch (an
-integration) is a snapshot; the copy's `run.json` stays the live record.
+integration) is a snapshot; the copy's `run.json` stays the live record. What of
+the folder reaches a branch at all is the run's record mode, from the workflow's
+`record.repository`, else the project's, else the installation's `record.json`
+(controllable_run p1, p4; [storage.md](storage.md) *What a run commits*): the whole
+folder below (`all`), its prose, manifests and a `summary.json` (`documents`), or
+nothing (`none`).
+A run list (`wfe run list`, the browser's runs) holds the runs that have a folder: a
+live envelope, or a committed folder in the project's checkout. A deleted run of a
+`none` workflow has neither and is left out; it is still opened by name, from its
+tombstone's summary.
+A workflow with `execution.copy: none` gives its runs no copy at all: they work in
+the record root of their envelope (controllable_run p2, [storage.md](storage.md) *Runs
+without a copy*).
 
 ```text
 devdocs/runs/<workflow-id>/<run-id>/
@@ -84,7 +96,7 @@ be read from a devdocs commit; use the current run to read them.
 | Identifier | Pattern | Notes |
 | --- | --- | --- |
 | Workflow id, node id | `^[a-z0-9][a-z0-9_.-]{0,63}$` | from the definition contract |
-| Run id (= directory name) | `^run-[a-z0-9][a-z0-9_.-]{0,59}$` | `run-001`, `run-002`, … by default (next number after the highest `run-NNN`), or `run-<name>` |
+| Run id (= directory name) | `^run-[a-z0-9][a-z0-9_.-]{0,59}$` | `run-<slug>-001`, `run-<slug>-002`, … by default, `<slug>` the installation's (`run-a-001` on agdev-A, `run-b-001` on agdev-B; next number after this installation's highest), or `run-<name>`. Runs made before update_from_parent p2 keep their `run-NNN` |
 | Run reference | `<workflow-id>/<run-id>` | unique in a project; two invocations of one workflow have two run ids |
 | Run identity | project id + workflow id + run id | `run.json` names its `project`; a record naming another project is a `location` problem. Machine paths are never identifiers |
 | Question id | `^q[0-9]{1,6}$` | `q1`, `q2`, … in order of asking, per run |
@@ -93,6 +105,13 @@ be read from a devdocs commit; use the current run to read them.
 Timestamps are ISO 8601 UTC with milliseconds (`2026-10-10T12:34:56.789Z`,
 JavaScript `toISOString()`). They come from the writer's clock and are
 display facts only: nothing expires, fails or completes because of a time.
+
+**Run ids carry the installation** (update_from_parent p2). A project shared by two installations (a
+system project followed with `wfe summon follow --merge`, docs/summon.md) holds the runs of both in one
+history; with the slug in the id, two installations never write the same record path, so merging one's
+`main` into the other's conflicts only where a definition was really changed on both. The slug is the
+installation's (`<area>/instance.json`); a checkout without one makes `run-NNN`. Every reader takes both
+forms; lists are ordered by last change, not by id.
 
 **Creating a run never overwrites.** The run directory is created exclusively;
 an existing name is refused ("run-001 already exists") and nothing in it is
@@ -108,6 +127,14 @@ says who made it (user_catalog p3):
 | --- | --- | --- |
 | `person` | the person | `author` (the person's name) |
 | `agent` | an agent, on someone's behalf | `requester` (the agent), `entrustedBy` (reference), optional `onBehalfOf` |
+
+**A request that names no workflow** (workflow_oriented p3) is allowed for a person: `wfe request --request …
+--author <person>` without a workflow, `POST …/runs` without one, and the request form's last row (*Not sure — let
+the run choose*). It is a run of `freework` with `input.workflowChosen: false`; its context says so
+(`workflow/not-chosen`: *the choice is the first thing to settle*), and its choice (*Choice and hand-back*) is the
+answer: `--here`, or `--other`, whose question the person answers with one click on the run's page. From an executing
+attempt or with `--requester` a missing workflow is an error whose text is the project's correspondence. A run made
+by a hand-back records `input.handedBackFrom` (`<project>/<workflow>/<run>`).
 
 A person's request holds their own words. An agent that saves them is
 recorded as `recordedBy`; that does not make them an agent's request. An agent
@@ -208,6 +235,13 @@ compiler version is followed as recorded. A record without
 (no generated steps); nothing converts it. A workflow the compiler refuses
 (no nodes, broken edges, an unknown policy) is refused at creation (422)
 before anything is written.
+
+**The execution method is frozen too (doer p1).** The run's method (`execution.method`, or the
+installation's default) is resolved at creation and kept as `definition.method` — id, title, scope, how it
+was chosen, sha256 — with the declaration's bytes in `definition/method.yaml` (none for `builtin`), checked by
+hash on every reading. A method that cannot be read refuses the run. Each `attempt.begin` records
+`settings.method`. A record without `definition.method` was carried by `builtin`.
+[execution-methods.md](execution-methods.md).
 
 Definition approval stays a statement about a definition. Its state is
 recorded and shown; it is not a gate, not permission to execute and not
@@ -317,10 +351,35 @@ a name. Both are declarations, as approvers are. **Who records (p9):**
 | `cancelled` | Work was explicitly discontinued (final) | `cancel` from `pending`, `running`, `waiting` or `failed`; run cancellation |
 
 - A node is **ready** when it is `pending` and every predecessor is
-  `completed`. Only a ready node can start. A join therefore waits for all of
+  `completed` or dropped. Only a ready node can start. A join therefore waits for all of
   its predecessors.
-- `failed` and `cancelled` never satisfy a dependency. A pending node behind
-  one is **blocked** (derived, shown, not stored as a state).
+- A `cancelled` node is **dropped** (failure_farming p2): final, and the nodes after it
+  go on without it. Its report step is dropped with it — not written, not waited
+  for, shown as *dropped*. Cancelling is how an agent or a person drops a step that
+  does not apply; a step a workflow marks `conditional` is completed as skipped instead.
+  The rule holds for a run from the first entry recorded under it: every new entry
+  carries `drops: "cancelled"` until the run's state has `drops`. A history recorded
+  before replays as it was (a cancelled node blocked), so stored records stay
+  consistent; the next entry on such a run (an instruction, a resume) puts it under the rule.
+- **Order** (general_workflow p3): the service refuses a `start` (from
+  `pending`, `failed` or `completed`) and a `complete` of a node while a
+  predecessor in the graph in force is neither `completed` nor dropped
+  (`cancelled`), for every node type and documentation step, in `wfe run` and
+  the API alike (code `order`, HTTP 422). The refusal names the open
+  predecessors with their states and says what to do: finish them, or change
+  the edges with `wfe run adjust … --reason` when this run's work really goes in
+  another order (the run view shows the revision), or drop a node with
+  `wfe run cancel`. Resuming a `waiting` node is not checked, and a
+  `workflow__talk` waiting on its agreement question does not hold the nodes
+  after it (its instructions keep the invitation open while the work goes on).
+  The check applies to new entries: a history recorded before it replays as it
+  was.
+- `failed` never satisfies a dependency. A pending node behind a failed one
+  (directly, or behind a pending node that is itself blocked) is **blocked**
+  (derived, shown, not stored as a state) until the failed node is resumed,
+  the edges are adjusted, or it is cancelled. Until failure_farming p2 a
+  cancelled node blocked too, which contradicted the *Order* rule above and
+  stopped runs with nobody named (ch-0006); a run without `drops` still replays that way.
 - Resuming a `failed` node (`start`) needs a reason and is recorded as such;
   nothing retries by itself.
 - `complete` needs an outcome text and may name artifacts.
@@ -416,8 +475,9 @@ and the run is `completed` only when `_final-report` is.
   acceptance of the result. Whether an answer *is* agreement is the
   executor's reading of the person's words: taking it up and completing the
   step is the executor's claim.
-- **Failure.** A failed or cancelled authored node blocks its report, its
-  successors and the final report, so the run cannot complete. A partial
+- **Failure.** A failed authored node blocks its report, its
+  successors and the final report, so the run cannot complete. A cancelled
+  one drops its report; its successors and the final report go on. A partial
   report may be attached to the failed node (`attach --node`); it does not
   complete a step. Nothing writes a report or a final report for the
   executor.
@@ -432,6 +492,70 @@ and the run is `completed` only when `_final-report` is.
 - Error codes: `document-missing`, `document-path`, `document-empty`,
   `plan-not-agreed`.
 
+### Continuation (fixes/chat_stall p1)
+
+What continues a run is derived in one place: `owedInputs(record)` in
+`shared/run.ts` lists everything the record holds that the executor has not
+taken up, in this order. Each entry has a `kind`, an `id`, a `reason` in
+words (the text `dueReason()` and the status show), a time (`since`) and,
+when a job continues it, a receipt.
+
+| Kind | Owed while | Recorded by | Receipt of its job |
+| --- | --- | --- | --- |
+| `answer` | an answer to a question is recorded, the question is neither taken up nor withdrawn, **whether or not a node waits on it** | `question.answer` (API, CLI, conversation delivery, delegation relay, peer link) | `answer:<ws>/<run>/<q>/<index>` |
+| `delegation` | a relayed fact of an open delegation that wakes, not taken up (not held, room not closed) | the delegation relay | `delegation:<ws>/<run>/<d>/<n>` |
+| `instruction` | an instruction is not acknowledged and the run is not completed (standing: not `seen`, not held, the room open) | `instruction.receive` | `instruction:<ws>/<run>/<i>` |
+| `correction` | a correction is not addressed | `correction.receive` | `correction:<ws>/<run>/<k>` |
+| `review` | changes requested in a human review, not addressed | the review decision | `review:<ws>/<run>/<rv>` |
+| `release` | an approval made work ready and no attempt began since | the review cleanup | `review-approved:<ws>/<round uid>@<seq>` |
+| `start` | the run is not started and no attempt ever began | `run.create` | `start:<ws>/<run>` (only when the run has no job at all) |
+| `work` | nodes ready (nothing waiting), recorded as running, or examples not specialized | an attempt that left them | none: a reading, not scheduled (an attempt that left work is recovery's) |
+| `node` (doer p2) | a run whose method has `attempt.scope: node`: the node recorded as running, else the first ready node in graph order (replaces `work` for them) | the end of the attempt before it, a resume | `node:<ws>/<run>/<node>@<seq>`: `<seq>` is the last entry that changed the node or a predecessor, or resumed the run ([execution-methods.md](execution-methods.md) *Scope node*) |
+
+A **standing conductor's words** are its answers to questions no node waits
+on and its instructions. They follow the instruction rule: owed while not
+`seen` and not held and while the room stands `open` (a person's explicit
+resume also continues one that stands `suspended`). An attempt that begins
+marks them `seen`; once it ended they are consumed, taken up or not. An
+answer a node waits on is never a word: it continues that node as on any
+run. Event ids: `i3` for an instruction, `q1#0` for answer 0 of `q1`,
+`d1#4` for a delegation fact.
+
+**One scheduler entry.** `ExecStore.continue(ws, ref, {resume?})` reads the
+record and applies the guards once: the run's executor host is this one, it
+is not cancelled, not held, no stop is pending and no attempt is open. Then
+it takes the first owed input whose receipt has no job that ran: a receipt
+whose job is queued or claimed returns that job; a receipt whose job ended
+is spent and the next input is looked at. A standing conductor whose first
+unspent input is a word while nothing of it is ready or running is woken
+(one ponder node, receipt `wake:<ws>/<run>/w<n>`). Otherwise one job is
+queued with the input's receipt and reason (`resume: <reason>`). It returns
+the job, or why none was queued. Every caller that records an input calls
+it (the API, the CLI, the conversation's delivery and its told outcomes,
+the delegation relay, the peer link, the review host), as do the end of an
+attempt and `reconcile` (once per run).
+
+**One job per input.** An input an attempt was briefed with and left
+untaken is not queued again: its receipt is spent. The run reads `Stalled`
+and recovery owns it.
+
+**The invariant.** A run with owed input has an open attempt, a queued job,
+a hold, or a closed room. Otherwise its status reads `Stalled` and Observer
+names the executor responsible (`waiting.responsible: executor`; agobserver's
+`unowned`). An interrupted hold names `recovery`, unless it was handed to a
+person (`wfe run handoff`, failure_farming p2): then `person:<to>`, with what
+they must do ([observation.md](observation.md) *wfe run handoff*). A run
+stopped with nothing failed, held or asked names `none`; Observer tells the
+owners (`unowned-stop`). No input can be owed and unseen: `dueReason()` is the first
+entry's reason, `situation()` and the observation read the same list.
+
+**Refusals of a scoped attempt** (doer p2, [execution-methods.md](execution-methods.md) *Scope node*):
+`method-scope` — an attempt begun for one node recorded something about another (or cancelled a node a
+person answers); `handover-missing` — it completed its node without `--handover` (not under `attempt.session:
+continue`, doer p3). Both name the attempt's node and what to do instead. Every refusal of an operation that
+carries an open attempt's id is counted in the exec store (`refusals`: attempt, time, op, node, code; no
+text) and read by `wfe run adherence` ([execution-methods.md](execution-methods.md) *Adherence*).
+
 ### Status in short (project_migration p8 ex1)
 
 `shared/status.ts` `runStatus()` is the one reading every view and API
@@ -439,7 +563,9 @@ uses: a state, a label and a short reason (`text` = `label · reason`),
 the waits behind it each with its target and what continues it, the hold
 with its cause, and the full sentence as `detail`. It is recomputed from
 the record — and, where the reader has them, the execution host's job for
-the run, a child's current situation and node names — never stored.
+the run, a recovery on it, its checkpoints and integrations
+(`server/statusFacts.ts`), a child's current situation and node names —
+never stored.
 
 | Situation | Text (examples) |
 | --- | --- |
@@ -448,12 +574,14 @@ the run, a child's current situation and node names — never stored.
 | an external wait | `Waiting · <its reason>` (`(overdue)` past its deadline) |
 | the executor's move, a job queued | `Queued · Awaiting warden's decision` / `Deferred · By warden, until …` / `Queued · Starts when its execution node next claims` (improve_wfrun p4; `Queued · Waiting for its execution node` without coordination), `Starting · Its execution node took the job` once claimed |
 | the executor's move, no host facts | `Continuing · Answer to q1 arrived`, `… Result from jevlab study arrived` |
-| the executor's move, nothing queued (host facts) | `Stalled · …; nothing queued to continue it` |
+| the executor's move, nothing queued (host facts) | `Stalled · …; nothing queued to continue it`. Owed input comes before every wait: a conductor with words it was not briefed with while a delegation waits reads `Queued`, `Continuing` or `Stalled`, never `Waiting · <child>` (fixes/chat_stall p1) |
 | a person's stop | `Paused · <their recorded reason>` |
 | an interruption | `Interrupted · Talk node left running at exit` (from the hold's cause; older holds from their sentence) |
+| an interruption a recovery is on | `Recovering · warden/recover/run-206 is on it` (`… is queued for it`): a recovery run submitted about this run since its hold (`wfe submit --subject`, Observer) still has an open attempt or a queued job; the cause stays in `detail` (fixes/run-status-gaps) |
 | a lost process | `Unknown · Process lost; outcome unconfirmed` |
 | running | `Working · On <node>`; `Stopping · Stop requested by <who>` |
 | failed, done, cancelled | `Failed · <node> failed`, `Done · Every step completed` / `Result accepted`, `Cancelled · <reason>` |
+| done, its work not on its branch | `Done · Every step completed; its saved work is not published: checkpoint 6065 failed (…)` or `…; not integrated: conflict (…)`, tone `warn`: the last checkpoint after the last published one failed or stayed pending over 10 minutes, or the last integration conflicts, failed, needs attention or agreement, or stays queued over 10 minutes (`deliveryOf`, fixes/run-status-gaps) |
 
 Several waits read as the first (a person's, then a delegation, then an
 external result) with `(+n more)`; each stays in `waits`. A hold is the
@@ -481,9 +609,9 @@ run) and its graph grows turn by turn:
 | `state: open` | the room is open and facilitated: its events continue the run |
 | `state: suspended` | facilitation ended: nothing unsolicited comes to it, its own asks and delegations still do; at rest it wakes for nothing |
 | `state: closed` | the room is closed: nothing continues it (a child's fact waits, `due` is not reported). At rest its execution is finalized as `completed` (status *Closed · …*); with work still open (an ask, a review, a delegation) it keeps waiting and nothing is asserted done |
-| `held` | events a transition found waiting — unacknowledged instructions and delegation facts not taken up — when the run was established for an existing conversation or its room reopened. They continue nothing until `standing.release` (the person's resume); an attempt that runs for another reason may read them, and missing them is no interruption |
+| `held` | events a transition found waiting — unacknowledged instructions, answers to questions no node waits on (`q1#0`) and delegation facts not taken up — when the run was established for an existing conversation or its room reopened. They continue nothing until `standing.release` (the person's resume); an attempt that runs for another reason may read them, and missing them is no interruption |
 | `wakes` | each continuation from rest |
-| instruction `seen` | the attempt that began after the instruction arrived; once it ended the instruction is consumed, acknowledged or not, and wakes nothing again |
+| instruction `seen`, answer `seen` | the attempt that began after the word arrived (an instruction, or an answer to a question no node waits on: fixes/chat_stall p1); once it ended the word is consumed, acknowledged or taken up or not, and wakes nothing again. An answer a node waits on is never marked: it continues that node |
 | `replaces` | a cancelled conductor this one explicitly replaces; cancellation is never undone |
 
 Operations (all by WFE's conversation service, as the room changes; none
@@ -498,12 +626,60 @@ from an attempt):
 | `standing.close` | `open`/`suspended` → `closed` |
 | `standing.reopen {state}` | `closed` → `open`/`suspended`; what waits is held |
 | `standing.release {events?}` | clears held events (all, or those named) |
-| `run.adjust` with `source: {kind: wake, events}` | the **wake**: only while the run stands `open`, nothing is ready or running and no attempt is open, for events it waits to be continued for (instructions not acknowledged, seen or held). It adds exactly one node (a `ponder` WFE appends) and changes nothing else |
+| `run.adjust` with `source: {kind: wake, events}` | the **wake**: only while the run stands `open`, nothing is ready or running and no attempt is open, for events it waits to be continued for (its words: instructions not acknowledged and answers to questions no node waits on not taken up, neither seen nor held). The node's description names each: an instruction by id and message, an answer with the question it answers and its message. It adds exactly one node (a `ponder` WFE appends) and changes nothing else |
 
 Each is refused on a cancelled run, and from a state it does not apply to
 (`standing-state`); a wake that does not qualify is refused
 (`standing-busy`, `standing-event`, `standing-none`). An ordinary run's
 completion is unchanged: nothing here applies to a run without `standing`.
+
+### A node's brief (workflow_oriented p2)
+
+What an agent is given first is thin; a node's text arrives with the node.
+
+- **At the run's start** the brief holds the workflow as its graph in one screen: per node its id,
+  type, name, the first line of its description, *guide given at start (N KB)* where it has one, and
+  what follows it. The definition file stays in the run folder. The person's node catalog is given in
+  full only where the graph is open (the built-in consultation `workflow__talk`, or a `placeholder`
+  node); otherwise one line names `wfe run nodes`.
+- **`wfe run start <run> <node>`** records the start and answers with the node's brief: its name and
+  description, the template's expectation and the node's expectations, the knowledge it points at, its
+  guide in full (docs/contract.md *A node's guide*), its template's and fragment's origin, and what
+  follows it. Reopening a node gives it again. The `node.start` entry records the guide given
+  (`guide: {ref, sha256, bytes}`), with the attempt.
+- **`wfe run node <run> <node>`** prints the same brief and records nothing.
+- **A new session with a node already running** (a fresh attempt, a replaced session, a
+  reconstruction after compaction) gets that node's brief in the attempt's brief, since it will not
+  start the node again. A resumed session does not: it has it.
+- `wfe context run <run>` lists the node scope: each node's guide, the moments it was given (below), by
+  hash, and how soon after its start it was completed.
+
+### A node's brief before its work (workflow_oriented p3 ex1)
+
+In 17 of 18 runs read after phase 2 the nodes were started and completed within seconds, often a whole run's
+nodes in one burst at the end of the attempt, the start's answer discarded (`>/dev/null`, `| tail -2`): the
+node guides arrived after the work they were for. A sentence of the run guide did not change it; the brief now
+comes earlier and a completion that comes too soon is answered with it.
+
+- **Given when ready.** The attempt's brief gives the brief of every node ready at its beginning (in full when
+  there is one, named with guide sizes when several); a resumed session's continuation gives those never given.
+  `wfe run complete <node>` answers with the brief of each node its completion makes ready, the same way.
+  `wfe run start` keeps answering with it. Human review nodes and documentation steps are left out.
+- **Recorded by hash with its moment**: `node.given {given: [{node, moment, guide?}]}`, moment `ready`,
+  `complete-check`; the start's own `node.start.guide` is moment `start`. `givenMoments(record, node)`
+  (shared/run.ts) reads them.
+- **A completion that comes too soon** — `wfe run complete` of a node that has a guide or expectations,
+  started less than `WFE_NODE_MIN_SECONDS` (60) before, with no progress note since — is answered once, as
+  reminders are, with the node's brief and one question: complete it as it is (`--as-guided`, after reading)
+  or go back to the work. `--as-guided` is that answer only once the check has asked since the node's start: given
+  before, the check is made (summoner/review/run-080 passed it on every completion after its first check). The
+  giving is recorded (`complete-check`); the completion with `--as-guided` records
+  `asGuided: {seconds, given}`. Nothing else is refused; a node without guide and expectations is never asked.
+- **The consultation's material belongs to the consultation node.** Where a workflow has `workflow__talk`, its
+  instructions, the node catalog and the fragments come with that node's brief (when it becomes ready, at its
+  start), not at the run's start; the start names them in one line. A `placeholder` without a consultation
+  still gets the catalog at the start. An unnamed request's *the choice is the first thing to settle* stays at
+  the start (it is about the desire, not a node).
 
 ### Waiting
 
@@ -531,6 +707,49 @@ thing at a time; asking from an already waiting node is refused.
 An answer records the person as `from` and, when it came from a conversation
 or a delegation, that message as `source`. (Answers from the retired Zulip
 intake recorded the post as `source`, its receipt and `via: zulip`.)
+
+### Choice and hand-back (workflow_oriented p3)
+
+Whether this workflow serves the request or another does is recorded by the run's agent:
+`wfe run choice <run> --here --because <text>` or `--other <workflow>|<project>/<workflow> --because
+<text>` (`run.choice`; `choice` in `run.json`). `--because` names the workflows considered. A run with
+the built-in consultation (`workflow__talk`) cannot complete that node without a choice
+(`choice-missing`); any run may record one while a node runs.
+
+`--other` is a **hand-back**, never an end the agent declares. The service composes a question to the
+requester (a delegating run's agent, which the delegation relays; else the person; a non-delegated
+agent request: the person it was made on behalf of): what the named workflow serves, the agent's
+reasons, the node it reached, the node guides it was given (by hash, from `node.start`), and the
+commits on its run branch outside the run records. It waits from the running node (the consultation
+first): the run waits without a slot, and **no node starts while it is open** (`choice-open`). The
+question is not withdrawn and accepts only answers that begin with *there* or *here*; the run's agent
+is not continued for the answer — the service acts on it (`exec.continue`, every entrance that records
+an answer, and the reconcile):
+
+| Answer | What the service records |
+| --- | --- |
+| *there* | the request made again in the named workflow (same words, `original-input`, citations and attachments; requester and delegation kept; `predecessor` when it is the same project and not delegated; `input.handedBackFrom` on the new run); a delegating parent's `handed-back` event ([delegation.md](delegation.md)); then `run.hand-back` on this run: `handedBack` names the new run, the run is final as **`handed-back`** (not failed, completed or integrated; its branch kept; `cancelled` is set with the reason, so nothing executes it again) |
+| *here* | `run.hand-back` with the question taken up, `choice.kept` (who kept it), and the answer as the requester's instruction; the waiting node resumes |
+
+Nothing serves the request? That is not a hand-back: it is what `freework` is for, and an adjustment
+of this run.
+
+### A reading of choices (workflow_oriented p3)
+
+`wfe workflows choices [--since <date>] [--project <id>] [--workflow <id>]`, `GET api/workflows/choices`
+(`server/workflowChoices.ts`): from every run record, per workflow of each project, every row with the request's
+first line and the run — requests and how each ended; hand-backs (to where, *there* or *here*, how far the run
+had got); requests **redirected at once** (cancelled within 30 minutes of their creation and requested in another
+workflow of the project with the same words, by `input.sha256`); runs whose choice or consultation **named another
+workflow** and stayed (a heuristic over the consultation's outcome, notes and questions, shown to be read); requests
+with **no workflow**, by what they became; graphs **adjusted beyond recognition** (fewer than half of three or more
+given work nodes kept; not freework); per workflow, **nodes with a guide or expectations** completed, how many had
+their text given before the work (ready or start, not completed too soon) and how many went through the completion
+check (with what the agent did: completed as guided, or went back to the work); **work done before its node**
+(recorded afterwards, completed within the minute with no note and no check, or its text never given; p3 ex1). Two derived lists: `serves` texts to correct (handed back to
+or away from, or named and stayed, at least twice, with the sentences) and requests with no workflow kept in freework,
+beside the usage reading's candidates. In the browser: *Serves and choices* on a workflow's page, *Choices* on a
+project's page, and the two lists on `#/shared` beside *Candidates*. It shows and changes nothing.
 
 ### Additional instructions (p6)
 
@@ -636,7 +855,8 @@ Derived after every operation; the counts keep mixed facts visible.
 | `state` | When |
 | --- | --- |
 | `cancelled` | the run was cancelled (`cancel` without a node) |
-| `completed` | every node is `completed` |
+| `handed-back` | the requester answered *there* to a hand-back (workflow_oriented p3); the request went on in another workflow |
+| `completed` | every node is `completed` or `cancelled` (pending documentation steps do not count) |
 | `not-started` | every node is `pending` |
 | `in-progress` | some node is `running` or `waiting`, or some node is ready |
 | `stopped` | none of the above: nothing runs, waits or is ready, and some node is `failed` or `cancelled` |
@@ -730,6 +950,7 @@ action, and cannot judge whether a result needs a presentation.
 | `presentation-inside-work` | `wfe present register` | registered from a talk, work, confirmation or discussion-activity node |
 | `cleanup-unplanned` | `wfe present register` | no cleanup node is planned |
 | `document-missing` | completing a documentation step (`_plan`, `_report.<node>`, `_final-report`) | its document is not a nonempty file of the run folder, so the completion would record none (tidy p1: a `freework` run completed `_final-report` "Report written" after the command that wrote it had failed) |
+| `work-before-node` | completing a talk (the request's or the planning talk) | the run's catalog has templates, the graph has no work node planned or done, and the run's copy has changed paths written while no node of its own ran (or artifacts outside the run folder, or published outputs). Time alone never triggers it: a long planning-only talk is not evidence of work (use_braindump_more p4) |
 | `unrecorded-activity` | a question, a report, the run-completing completion | the run's catalog has templates and no work node is visible, but something suggests work was done: changed paths in the run's copy outside its records, artifacts outside the run folder or published outputs, or a talk that has run for more than 10 minutes |
 | `discussion-activity`, `discussion-open` | completion | a discussion activity completed with a plain completion; a conductor run ending with its discussion open (fix3) |
 | `conversation-unanswered` | the completion that puts a standing conductor to rest | the person's latest words in a room it conducts have no reply, result, question or announcement from it since; a progress note does not count (tidy p1: ponderer/conduct/run-048 said it would summarize, judged three results and rested silent) |
@@ -930,12 +1151,25 @@ then carry `explain: cause`, and the hold they derive keeps a structured
 | --- | --- |
 | `left-running` (`nodes`) | the attempt ended with these nodes recorded as running |
 | `left-ready` (`nodes`) | ready work and nothing waiting |
+| `review-unprepared` (`nodes`) | only human review nodes ready, none prepared: the person has nothing to start. The executor resumes the run once per review node with the steps (register a presentation from a running node if there is none, then `wfe review prepare`) before a recovery is asked; the move is the agent's, not the person's |
 | `nothing-recorded` (`nodes`) | the attempt ended with none of the run's work ever recorded (no node started, nothing asked, nothing delegated) |
+| `node-untouched` (`nodes`) | doer p2, scope `node`: the attempt was begun for this node and ended without starting it. The host resumes it once per node (`resume:node-untouched:<run>/<node>`). A scoped attempt that ends with its node completed, failed, cancelled or waiting exits normally: ready nodes are the next attempts', never `left-ready` |
 | `missed-event` (`events`: `{delegation, n, type}`) | a child's fact the attempt was launched for was not taken up |
-| `process` (`detail`) | the execution host saw the process end abnormally |
+| `process` (`detail`, and since failure_farming p3 `kind`, `worker`) | the execution host saw the process end abnormally. `kind` says what the end is known to be (`auth`: the agent's login was lost, read by WFE from the log; `timeout`: stopped at the time limit), from the `attempt.end` entry's `kind`; [observation.md](observation.md) *End kinds* |
 | `lost` | the process was gone; its outcome is unknown |
 
 Older holds have no `cause`; readers fall back to the sentence.
+
+**Nothing recorded: one resume first** (use_braindump_more p4). An attempt that
+exits with the hold `nothing-recorded` is resumed once per run by the execution
+host (receipt `resume:nothing-recorded:<run>`) before a recovery looks at it.
+The resume reason names the paths of the copy changed outside the run's records
+and the two repairs: record work already done with `wfe run record-done
+--template …` and its real outcome, without redoing it, or add the matching
+template as a node before work still ahead. WFE cannot see which activity made a
+change; particlelives/freework/run-005's first attempt edited the README and wrote
+its report without one WFE command, so no other boundary was reached. A second
+such end stays held for recovery.
 
 **Holds.** `stopped`, `interrupted` and `unknown` hold the run: nothing
 begins until a person records `run.resume` with an instruction (after looking
@@ -1073,6 +1307,7 @@ HTTP routes call them; neither needs the other running.
 | Ask, take up, withdraw | `ask`, `take-up`, `withdraw` | same | — |
 | Answer | `answer <run> <q>` | same | run view → focus card → the question's form |
 | Attach an artifact | `attach <run> <path>` | same | — (reports listed and readable) |
+| A trial of the project's services from the run's commit (service_needs p2, [services.md](services.md) *Trials*) | `service try [<service>…] [--data empty\|copy]`, `service show`, `service end` (a person: `--run <workspace>/<workflow>/<run>`) | `GET /api/services` (`trials`) | run view → the trial band at the top, *Open* |
 | Decide on the result | `decide <run> --decision …` | same | run view → Result and decision → Accept / Reject (a completed run without a decision: its focus card) |
 | Integrate the accepted result (p9) | `integrate <run> [--dry-run\|--status]` | `GET/POST runs/<wf>/<run>/integration` | run view → Execution and publication → Integration |
 | Delegations (p10, [delegation.md](delegation.md)) | `wfe delegate request\|list\|show\|take-up\|answer\|instruct\|dispose\|file\|sync` | `GET runs/<wf>/<run>/delegations` | run view → Delegations |
@@ -1129,6 +1364,15 @@ time or inode changed) and lists each run folder's top-level files by stat,
 without reading report bodies. It sends `run` change events with the run
 reference; views re-read that run. Every (re)connection re-reads everything.
 An open definition draft is not touched by run events.
+
+A project's run list (`wfe run list`, `GET runs`, the project page) shows the
+newest 500 runs by last change and says how many older ones it leaves out
+(`omitted` in `--json`, the `x-wfe-runs-omitted` header; `wfe run list --all`,
+`GET runs?all=1` list every run). The watch above covers the 500 run folders
+whose `run.json` changed last. Everything else reads every run: a run found by
+its bare name, a creation's receipt, the next run number and observation
+(failure_farming p3: warden's 1000+ runs left its `recover` runs, and a bare
+`run-246` resolved to `coordinate/run-246` without seeing `recover/run-246`).
 
 No-update duration and an open browser connection say nothing about the
 executor's health. Workflow progress and process health are separate.

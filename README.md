@@ -4,8 +4,10 @@ The core of agdev: a system where agents develop projects through workflow runs,
 you own. This repository holds the core; the projects an installation develops, and the reasons it
 has them, live elsewhere.
 
-- **WFE** (`workflow_editor/`): the service, CLI (`wfe`) and browser UI: projects, workflows, runs,
-  conversations, the execution queue and coordination.
+- **WFE** (`workflow_editor/`): the service and CLI (`wfe`): projects, workflows, runs,
+  conversations, the execution queue and coordination. The core is headless: it has no browser UI of
+  its own. The editor page is a separate project, `agdevgui`, that fills the optional project role
+  `editor-page` ([roles](workflow_editor/docs/summon.md#roles)).
   [README](workflow_editor/README.md); contracts in [its docs](workflow_editor/docs/).
 - **Executor** (`agautolab/`): claims queued work and launches the agent a workflow names in the run's
   own working copy. People and other installations reach work through WFE (conversations, run views,
@@ -33,23 +35,30 @@ has them, live elsewhere.
 3. Receive the summoner: `agdevctl bootstrap-projects`. With no plan yet, it applies the core's
    one reference, `install/bootstrap/summonplan.yaml`: the summoner
    ([iwaag/pj-summoner](https://github.com/iwaag/pj-summoner)) at an exact commit.
-4. In the WFE page, write what the machine is for in the system context, then say what you
-   want: write it down (for example "reproduce iwaag's development style and
-   start developing") and request `summoner/propose` with it. It reads catalogs of shared projects
-   such as [iwaag/mycatalog](https://github.com/iwaag/mycatalog) (warden, ponderer and
-   aghangout, public at `iwaag/pj-warden`, `iwaag/pj-ponderer`, `iwaag/pj-aghangout`), proposes a
-   summonplan with its reasons, asks you, and applies it once you agree
-   ([docs/install.md](docs/install.md), [workflow_editor/docs/summon.md](workflow_editor/docs/summon.md),
-   [workflow_editor/docs/mycatalog.md](workflow_editor/docs/mycatalog.md)). To import the style of any
-   GitHub user who publishes `<user>/mycatalog`, naming the user is enough: *Import a development
-   style* on the Catalog page, or `wfe summon style <user> --author <you>`. A plan of your own works too:
-   `agdevctl bootstrap-projects --plan <summonplan>`.
+4. Say what the machine is for, and request `summoner/propose` **from the CLI**: write it down (for
+   example "reproduce iwaag's development style and start developing") and run `wfe request propose
+   --workspace summoner --author <you> --request <file>`, or, to import the style of any GitHub user
+   who publishes `<user>/mycatalog`, `wfe summon style <user> --author <you>` (the commands, in
+   order: [docs/install.md](docs/install.md#from-github-on-a-new-linux-host), *The core starts
+   headless*). The summoner reads public catalogs such as
+   [iwaag/mycatalog](https://github.com/iwaag/mycatalog), where the editor page is the project
+   `agdevgui` holding the role `editor-page`; warden, ponderer and aghangout are there too (public at `iwaag/pj-warden`,
+   `iwaag/pj-ponderer`, `iwaag/pj-aghangout`). It proposes a summonplan with its reasons, asks you, and
+   applies it once you agree; agreeing to a plan that assigns `editor-page` to `agdevgui` deploys the
+   page ([workflow_editor/docs/summon.md](workflow_editor/docs/summon.md),
+   [workflow_editor/docs/mycatalog.md](workflow_editor/docs/mycatalog.md)). A plan of your own works
+   too: `agdevctl bootstrap-projects --plan <summonplan>`.
+5. Until a project holds `editor-page`, `/wfe/` (and the page's embed) answer 503 naming the role. The
+   API, the CLI and the local views (`/wfe/local-views/`) work meanwhile.
 
 ## What has been tried
 
-The path above ran end to end once from this repository alone on a new VM (Ubuntu 24.04, 4 vCPU,
+The install path ran end to end once from this repository alone on a new VM (Ubuntu 24.04, 4 vCPU,
 8 GiB): about 5 minutes to a healthy core, then the owner's braindump, the summoner's proposal and
-agreement brought the support projects and filled the six roles. Earlier, on one Linux VM (Ubuntu
+agreement brought the support projects and filled the roles of that time. Since the core became
+headless, on the author's installations the headless start with the `editor-page` slot empty was
+exercised on one Linux candidate, and the deployment of the role (project `agdevgui` filling
+`editor-page`, `/wfe/` serving it) on one Mac. Earlier, on one Linux VM (Ubuntu
 24.04, x86-64, 4 vCPU, 8 GiB RAM) the whole stack ran; a laptop (Ubuntu)
 ran a candidate; a Mac (macOS 26, Apple silicon) ran two installations side by side and rehearsed
 adopting a large installation's state. These are single runs by the author, not independent

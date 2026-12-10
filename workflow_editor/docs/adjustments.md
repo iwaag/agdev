@@ -12,7 +12,9 @@ execution settings and documentation choices. Historical entries keep their
 original actors and content. Removed node records leave the current graph;
 their events remain in history. Existing nodes keep their state until an agent
 starts, completes, fails or cancels them. Starting completed work reopens it.
-Dependency edges suggest an order and do not prohibit starting other work.
+Dependency edges are the order the service keeps (general_workflow p3, [runs.md](runs.md) *Order*):
+starting or completing a node before its predecessors is refused, and a revision of the edges, with
+its reason, is the way to do this run's work in another order.
 
 Revisions are immutable files under `definition/rN/`, with parent revision,
 hash, actor, reason and difference in the run history. A stale parent or
@@ -24,6 +26,16 @@ argument errors; no approval or prescribed workflow is used to repair them.
 node's completion atomically. Other nodes may be running. Questions,
 proposals (`--propose <name>`), plans and reports remain available when useful;
 none is required to authorize an adjustment.
+
+## Putting in a fragment (general_workflow p1)
+
+`wfe run adjust <run> --fragment <id> --at <node> [--reason <text>]` is an ordinary adjustment
+whose new definition is the one in force with the node `<node>` (one that has not started, usually
+the placeholder of `freework`) replaced by the nodes of a fragment from the run's catalog snapshot:
+edges into `<node>` reach the fragment's entry, edges out of it leave its exit, and taken node ids
+get a suffix. The reason defaults to which fragment, at which revision, went where. Further changes
+(more work nodes, a dropped present) are ordinary adjustments after it.
+[shared-workflows.md](shared-workflows.md).
 
 ## Specializing examples (improve_wfnode p1)
 

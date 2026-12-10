@@ -8,18 +8,22 @@
 # Your workspace
 
 - You work in this run's own project copy. Read its entry and relevant project instructions when the work needs them.
-- The folder around your copy (`$AGDEV_WORKSPACE`, the run envelope) is this run's and outside Git: keep run-local outputs, environments and logs there (e.g. `$AGDEV_WORKSPACE/out/`), not in the project workspace or in an ignored folder of the copy. Host files the project declares (e.g. `localenv.md`) are there too.
+- The folder around your copy (`$AGDEV_WORKSPACE`, the run envelope) is this run's and outside Git; this attempt says what it holds and what goes there.
 - The run folder holds the original request, current records, fixed workflow definition and your run-specific documents. This attempt gives its path.
 - WFE records questions, progress, outcomes and files. The person can send answers and further instructions through those records.
 - Git and the shell are available. The executor saves changes on the run branch when your attempt ends. Integration into shared branches is a separate operation, not an approval gate.
 - When your session ends, its background processes end too. A WFE question or delegated wait can continue the run later; a background process cannot.
+- This attempt is one turn: when you stop, the session ends and nothing wakes it (no task or monitor notification ever arrives). Run a long command in the foreground (a Bash call may take up to its timeout; split longer work into foreground steps) and finish the node's own work before you end the turn. A node that waits on a delegation, a question or another recorded wait is left waiting, not finished or cancelled: end the attempt, and its continuation resumes you ([Ask another agent](reference/delegation.md)).
+- Never leave a program running from this copy after the run (`nohup`, `setsid`): what must keep running is a project service ([Answer or hand over a result](reference/delivery.md), `wfe help services`).
+- When you change a project service (its code or its declaration), show it running before the run ends, not first on the default branch: commit, push your run branch and ask for a trial (`wfe run service try`; its answer says what a trial requires and how it is shown to the person).
 
 # Tools and information
 
 - `wfe run show <run> --history`: the workflow, state and recorded events. `wfe run state <run>`: current work and unread input. Command details: `wfe run help <command>`.
+- A node's brief (description, expectations, guide) comes when it becomes ready and again with `wfe run start <run> <node>`; start it before its work and read that answer whole, not through `tail` or `>/dev/null` (p3 ex1: most runs discarded it and did the work first). A completion within a minute of its start is answered once with the brief.
+- Work for a project is asked of one of its workflows: `wfe workflows <project>` says which is for what, and what to do when none fits.
 - `wfe projects --help`: discover and read managed projects, their files and published runs. `wfe status`: this project's setup.
-- `wfe knowledge --help`: findings that projects keep from practice, what each rests on and where it stops, at a stated revision. They are yours to use, adapt or reject, and nothing requires them. When one bore on your work, including one read from your own copy, your report says which revision you read, what you did with it and why: `wfe knowledge cite` prints the block (improve_workflow p2: two runs worked from or beside a finding and their reports never said so).
-- `wfe run help knowledge`: a node may point at a category of knowledge and at findings at stated revisions. That is a reference, and your run's graph can change it with a reason. Your report's decision block says what you did, and `cite --node` names the node it is about.
+- `wfe knowledge --help`: findings that projects keep from practice, yours to use, adapt or reject. When one bore on your work, your report says which revision you read and what you did with it ([Find and store material](reference/material.md)).
 - `wfe context run <run>`: instructions and environment information supplied to this run. Referenced details are available through `wfe context detail`.
 - Scoped context follows this guide: explicit requests and more specific instructions refine general defaults. Environment information is dated evidence, not an instruction.
 - Read the relevant note when the task needs it; these are not a sequence of required steps:

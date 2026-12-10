@@ -418,7 +418,9 @@ export class ConversationWorkflows {
       if (!r.duplicate) made.push(this.view(r.row))
     }
     for (const d of Object.values(rec.delegations ?? {})) {
-      if (!d.child) continue
+      // cluster_building p3: a child on another installation is not a run here
+      // (its workspace is peer:<instance>); the delegation's own record shows it.
+      if (!d.child || d.target.instance || d.child.workspace.startsWith('peer:')) continue
       const child = runName(d.child.workspace, { workflow: d.child.workflow, run: d.child.run })
       const token = `delegation:${d.uid}`
       if (!this.one('SELECT 1 FROM workflow_refs WHERE conv = ? AND token = ?', conv, token)) {

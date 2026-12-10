@@ -12,6 +12,9 @@ Everything specific to it comes from one input file and is generated under its r
 nothing here names a host. On Linux, run agents inside a VM dedicated to the installation:
 the VM is their isolation boundary.
 
+Before adding a node, decide whether it is an installation or a worker of an existing one:
+[nodes.md](nodes.md). A worker is installed with `agdevctl worker …` ([Workers](#workers)).
+
 Requirements: a host name that browsers, the host and its service accounts resolve, Docker,
 and Python 3.11+ for `agdevctl`. Linux x86-64: `install/prepare-host` (root) installs Docker,
 system packages and the pinned Node, uv and Claude Code at versioned, root-owned paths.
@@ -22,7 +25,7 @@ macOS: see [macOS](#macos-launchd); the tools are the user's own and `[tools]` n
 | Thing | Place | Owner |
 | --- | --- | --- |
 | Inputs | `instance.toml` (see `install/instance.example.toml`) | root |
-| Display name, parent, Boast links (generated into `area/site.json`) | `[display]` in `instance.toml` | root |
+| Display name, parent, Boast links, Catalog links (generated into `area/site.json`) | `[display]` in `instance.toml` | root |
 | Instance id, generated Compose env, service env files, the installed `agdevctl` and clock gate | `<root>/config/`, `<root>/config/install/` | root |
 | Secrets | `<root>/config/secrets/` (mode 0700), `compose.env` (0600) | root |
 | Operating area: registry, stores, area configuration | `<root>/data/area/` | core account, group-writable |
@@ -39,6 +42,7 @@ macOS: see [macOS](#macos-launchd); the tools are the user's own and `[tools]` n
 | Source bundles (the core's) | `<root>/bundles/`; a removal keeps them | root |
 | Who fills the core's roles, from the applied summonplan | `<root>/data/area/roles.json` (`wfe summon status`); the catalog (`<owner>/mycatalog`) on Gitea holds the plan | core account |
 | Mirrors of summoned sources, the apply journal | `<root>/data/area/.local/summon/` | core account |
+| Pages the web origin serves: role releases, local views | `<root>/data/area/{hangout,editor-page,local-views}/` | core account |
 | Gitea data | Docker volumes named `agdev-<slug>_*`, listed by `agdevctl inventory`; none for an attached service | Docker |
 
 Accounts. WFE, the executor and its agents share one account, because the `wfe` CLI that
@@ -98,6 +102,7 @@ In `instance.toml`, change:
 | `root` | `/srv/agdev` (the folder above) |
 | `public_host` | the name above, e.g. `<hostname>.local` |
 | `[owner]` `name`, `full_name`, `email` | the Gitea account `provision-gitea` creates for you; it owns the repositories (the email is only Gitea's) |
+| `[owner]` `person` (optional) | the installation's one person, as pages and records name them (`conversations.json` `person`); default `name` |
 | `[execution]` `timezone` | yours, e.g. `Asia/Tokyo` |
 | `[display]` `name` | what the pages call this installation |
 
@@ -122,12 +127,24 @@ sudo -u agdev-exec -H env PATH=/opt/agdev-tools/claude-2.1.302/bin:/opt/agdev-to
 $A bootstrap-projects --dry-run && $A bootstrap-projects      # the summoner arrives
 ```
 
-From here everything is in the browser. The WFE page is `http://<public_host>:8082/wfe/`, the
-conversation page `http://<public_host>:8082/hangout/`, and Gitea `http://<public_host>:8080/` (the
-owner's password is in `/srv/agdev/config/secrets/gitea_owner_password`). On the WFE page: write
-what this machine is for in the system context (*Context overview* → *Context for all projects*), then request
-`summoner/propose` with your wish (project **summoner** → *Request a run*), as below. The `wfe` CLI,
-if you want it, is `sudo -u agdev-exec /srv/agdev/data/area/bin/wfe`.
+The core starts headless: it has no browser page of its own (purify_agdev p2). The CLI is
+`W="sudo -u agdev-exec /srv/agdev/data/area/bin/wfe"`; the API answers at
+`http://<public_host>:8082/wfe/api/` (and on the service port, `/api/`). Gitea is
+`http://<public_host>:8080/` (the owner's password is in `/srv/agdev/config/secrets/gitea_owner_password`).
+`/wfe/` answers 503 naming the `editor-page` role and `/hangout/` the `conversation-page` role until
+projects fill them. From the CLI: write what this machine is for in the system context, then request
+`summoner/propose` with your wish, which can include the pages (the editor page: project `agdevgui`,
+`editor-page`; the conversation page: `aghangout`, `conversation-page`):
+
+```sh
+$W context set system <block> --base new --by <you> < what-this-machine-is-for.md
+$W request propose --workspace summoner --author <you> --request my-wish.md
+$W run show <run>              # the proposal and its question; answer with $W run answer …, as it says
+$W summon status               # after you agree: the roles and what each deployed page serves
+```
+
+Once the plan's `editor-page` holder is applied, the WFE page is `http://<public_host>:8082/wfe/` and
+everything below can be done there as well (*Context overview*, project **summoner** → *Request a run*).
 
 To take a newer public core later: `git pull` in the clone, push it to `<owner>/agdev` on this
 Gitea (`git push http://<owner>@<public_host>:8080/<owner>/agdev.git main`, the owner's password),
@@ -172,7 +189,7 @@ $A bootstrap-projects             # the summoner is acquired, registered and obt
 
 Then say what you want. Write it down, for example "reproduce iwaag's development style
 and start developing", and request the summoner's `propose` workflow with it, in the WFE page
-(project **summoner** → *Request a run* → `propose`) or:
+(project **summoner** → *Request a run* → `propose`, once an editor page is deployed) or:
 
 ```sh
 wfe request propose --workspace summoner --author <you> --request <file>
@@ -222,8 +239,19 @@ service, release, drain and last update. `stop [service…]`, `start [service…
 no core services, so no generic start can revive a containerized core beside the units.
 Do not run Docker prune commands on a shared host; `remove` names this installation's resources exactly.
 
-The web origin proxies `/wfe/` to the native WFE through the container's host gateway
-(`agdev-core`), and maps `area/hangout` read-only for `/hangout/`.
+The web origin (`install/web/nginx.conf.template`) is the one address people use:
+
+| Request | Served from |
+| --- | --- |
+| `/wfe/api/…` | the native WFE's `/api/…` through the container's host gateway (`agdev-core`): query strings, `Host`, `x-wfe-route: agdev`, unbuffered event streams, a 1 h read timeout and 100 MB uploads. The service port answers `/api/…` directly too. |
+| `/wfe/`, its assets, `/wfe/RELEASE.json` | `area/editor-page/current/`: the release of the project filling the `editor-page` role (workflow_editor [docs/summon.md](../workflow_editor/docs/summon.md#roles)). Links are hash routes (`/wfe/#/ws/…`). Nothing deployed: 503 naming the role and `wfe summon status`; the API and the local views still answer. |
+| `/wfe/embed/graph.js` | the same release's embed module (`text/javascript`, `Cache-Control: no-cache`); a missing file is an error, never the page |
+| `/wfe/local-views/<view>/…` | `area/local-views/<view>/`: this installation's own static pages, deployed by their owner (agdev-a: the catalog map, from its catalog's `views/catalog-map/`); a missing file is a 404 |
+| `/hangout/` | `area/hangout/current/` (the `conversation-page` role) |
+
+`area/hangout`, `area/editor-page` and `area/local-views` are mapped read-only as folders, so a release
+switch on the host (a new `current` link) is served at once. `area-init` and every installation of the
+Compose resources (setup, activation, a lifecycle update) create them with the core account as owner.
 
 The executor unit has `KillMode=process`: restarting it leaves running agents alone and the
 next executor adopts them (`wfe exec adopt`). `stop` on the executor therefore does not stop agents;
@@ -280,6 +308,23 @@ existing installation's, or shared). Its inputs are explicit:
 `up`, `start`, `stop` and `remove` act only on this installation's Compose project, which then
 holds only the web origin: an attached Gitea is never started, stopped or removed, and naming
 it is refused. The core's `[source]` is independent of both.
+
+### Git LFS, for ourway's save service
+
+The core does not use Git LFS. The shared save/load foundation of the `ourway` project
+(`save-load/` there) does: its service keeps the large files of saved documents as LFS objects on
+the cluster's Gitea. A cluster that uses it needs LFS served by its Gitea:
+
+- Gitea's Docker image starts with `LFS_START_SERVER = false`. Add
+  `GITEA__server__LFS_START_SERVER=true` to the Gitea container's environment and recreate the
+  container; Gitea writes `LFS_JWT_SECRET` into `app.ini` at that start. An owned Gitea
+  (`install/compose.yaml`) does not set it yet; an attached one is changed by whoever runs it.
+- Check: `curl <gitea>/api/v1/settings/repository` answers `"lfs_disabled": false`.
+- The objects live under `[lfs] PATH` (`/data/git/lfs` in the image), in the same volume as the
+  repositories: a backup of that volume holds them, and its free space is the limit for saved
+  documents.
+
+Done on the author's Gitea (1.27.1) on 2026-11-26 (save_load p1).
 
 ## The owner's alerts
 
@@ -383,8 +428,9 @@ replaceable runtime, performs it. It refuses a request for another instance id, 
    source only after its attempt ends; otherwise the update ends `failed` naming the commit, and nothing
    is built or switched. It then builds and checks that release under the build account, at low priority,
    with no Docker access and no area environment. A failure changes nothing in use and is recorded.
-2. `draining`: holds `area/.local/exec/drain`, so the executor starts no new attempt,
-   and waits for all open attempts of any run of this installation.
+2. `draining`: holds `area/.local/exec/drain`, so the executor starts no new attempt (and the
+   coordinator answers remote workers' claims with nothing), and waits for all open attempts of any
+   run of this installation, on every worker.
 3. `stopping`: copies the execution store, records its integrity and whether the store
    code changed between the releases; stops watchdog, Observer, executor, WFE; switches
    the release, CLI, installed lifecycle tool, Compose resources and units together.
@@ -404,20 +450,188 @@ rollback: a failed health check leaves the release selected, with evidence in
 `lifecycle/updates/<id>.json` and a store copy in `lifecycle/backups/<id>/`. A person or the
 development host repairs with `agdevctl` (or `agdev-remote repair`), or by deploying another commit.
 
+## Workers
+
+A worker lends this installation (its coordinator) processes, disk and hardware
+([nodes.md](nodes.md), [workers.md](../workflow_editor/docs/workers.md)). It is not an installation: one
+root under the worker host's own user, releases built from the coordinator's source, and one service
+running the executor, and a timer that follows the coordinator's release: on Linux a systemd user unit and
+timer, on macOS two LaunchAgents ([below](#a-mac-as-a-worker-host)). The host
+needs git, Python 3.11+, Node ≥ 24 with npm, uv, the agents' harnesses (Claude Code, logged in) and,
+on Linux, systemd lingering for its user (on macOS, the user's GUI session); `install` checks them first.
+
+On the coordinator (an attached Gitea needs `[gitea] password_file`, the owner's password or an env file
+with a `*_PASSWORD` line, to make the worker's Gitea token; or pass `--gitea-token-file`):
+
+```sh
+agdevctl --config <instance.toml> worker add <id> --label "<what people read>"   # token, Gitea token, workers.json, join file
+agdevctl --config <instance.toml> worker list                                    # state and release of each worker
+agdevctl --config <instance.toml> worker join <id>                               # the join file again (existing tokens)
+agdevctl --config <instance.toml> worker remove <id>                             # refused while it holds an attempt
+```
+
+`add` writes `<area>/workers/<id>.join.json` (mode 0600: the worker's two tokens, the coordinator's URL,
+its source and active release). On the worker host, as its user, put `agdevctl` (from the coordinator's
+`config/install/` or the source), the join file and `<root>/worker.toml` there:
+
+```toml
+# <root>/worker.toml: the worker's counterpart of instance.toml. Its folder is the root unless root names one.
+unit = "agdev-worker"                  # the systemd user unit (macOS: the LaunchAgent label is com.agdev.worker.<unit>)
+label = "the GPU PC"                   # optional: overrides the coordinator's label
+follow = true                          # optional: false turns the follower off (updates by hand only)
+path = []                              # optional: more PATH entries for the executor and its agents
+agents_local = ""                      # optional: more lines of the executor's agents.local.toml
+
+[tools]                                # bin folders (default: what PATH finds); claude is the program
+node = "/usr/local/bin"
+uv = "~/.local/bin"
+claude = "~/.local/bin/claude"
+
+[display]                              # optional: the desktop agents may draw on
+display = ":0"
+xauthority = "/run/user/1000/gdm/Xauthority"
+
+[shares]                               # shared:// areas on this host
+agshare = "/mnt/agshare"
+
+[facts]                                # more facts every attempt's brief names
+godot = "/home/me/.local/bin/godot (4.7.2)"
+
+[env]                                  # more environment of the executor ([env] of wfexec.toml)
+```
+
+```sh
+python3 agdevctl worker-host install --input <root>/worker.toml --join <id>.join.json   # then delete the join file
+<root>/bin/agdevctl worker-host status  --input <root>/worker.toml
+<root>/bin/agdevctl worker-host update  --input <root>/worker.toml [--commit <sha>] [--now]   # default: the coordinator's release
+<root>/bin/agdevctl worker-host switch  --input <root>/worker.toml [--commit <sha>] [--now]   # back to a built one (default: the previous); pins it
+<root>/bin/agdevctl worker-host uninstall --input <root>/worker.toml --confirm-worker <id> [--delete-root]
+```
+
+`install` checks the host before it writes anything, and stops naming each missing item with the
+command that provides it: Node ≥ 24 and npm (in `[tools] node`), uv, git, Python ≥ 3.11, lingering
+for the user, the agent harness present and logged in (`claude auth status`), each `[shares]` entry
+answering and mounted (an empty folder where a mount was meant fails; a non-empty plain folder is a
+warning; a network mount that does not answer within 40 s fails, as a dead NFS server hangs every
+access to it), the coordinator reachable with the join file's worker token, and the coordinator's
+source readable on its Gitea with the worker's Gitea token. `status` runs the same checks on an
+installed worker (in its JSON, `checks`) and exits non-zero when one fails.
+
+The root holds `service/releases/<commit>/` with `service/current`, as an installation's `service/`
+does, but a worker's release (`WFE_RELEASE_KIND=worker` of `scripts/wfe-release.sh`) is
+`workflow_editor` with its runtime dependencies (no web build) and `system/agautolab` (no Observer).
+Beside it: `worker.json`, `worker.token`, `gitea.json`, `gitea.token`, `shares.json`, `wfexec.toml`,
+`bin/wfe` (the coordinator's client), `bin/agdevctl` (the current release's), `copies/`, `overlays/`,
+`state/agautolab/agents.local.toml` (the release's `system/agautolab/.local`) and `.local/` (logs, the
+worker's bookkeeping, the source mirror, `install.json`). The unit has `KillMode=process`.
+
+An update builds the named release beside the current one, then switches once no attempt of the
+worker is **live**: from then on the worker claims nothing new (`drain` in
+`.local/worker/update.json`, which its `wfe exec claim` reads), so arriving work cannot postpone the
+switch. Live is an agent process that still runs, a claimed attempt still being prepared, or a claim
+in flight. An attempt whose process has ended and that still owes its end report, its checkpoint or
+an upload does not hold the switch: it stays in the worker's bookkeeping and the new release's
+reconcile does what is owed. The switch stops the executor (agents keep running), checks again,
+moves run copies of the older layout (`copies/…/<run>/tree`) to the envelope (`<run>/source`),
+switches `current`, rewrites the settings from `worker.toml` and restarts the executor. An update
+never ends an attempt; by hand it waits (`--wait`, default an hour) and gives up leaving the new
+release built and the worker draining. `--now` switches while attempts are live: their agents keep
+running and the new executor adopts them. The previous release stays for `switch`; three are kept.
+Every install, update and switch ends when the coordinator sees the worker `available` at that
+release.
+
+**The worker follows the coordinator by itself.** A systemd user timer (`<unit>-follow.timer`, every
+three minutes) runs `agdevctl worker-host follow`: it reads the coordinator's release
+(`/api/version`) and, when it is not the worker's, builds it beside the current one (`nice`, the
+worker goes on claiming meanwhile), then drains and switches as above. Nothing is asked of the
+operator and the coordinator never reaches into the worker. A build that fails leaves the worker on
+its release, claiming, and is tried again only at the coordinator's next release (or by `update`);
+its log is `.local/worker/build-<commit>.log`. `switch` pins the release it chose: the follower leaves
+it until the next `update`. `follow = false` in `worker.toml` turns the follower off.
+
+The worker reports its release with its heartbeat: `GET /api/workers` gives each worker's
+`release`, `coordinatorRelease`, `releaseDiffers` and `update` (its follower's state: `building`,
+`waiting` with the live attempts, `failed` with the reason, `pinned`, and `since`). Home's *Execution
+nodes* card marks a node whose release is not the coordinator's and says which of these it is in. The
+coordinator's watchdog tells the owner once (an owner alert) when a remote worker has been behind for
+three hours, and once when it catches up. A release built before worker releases existed cannot be
+a worker's, and a release before followers existed (`c216028` and older) is followed once by hand.
+
+### A Mac as a worker host
+
+`worker-host install | update | switch | follow | status | agents | uninstall` work the same on macOS, run as the
+Mac's user (no sudo), with launchd in place of systemd:
+
+| | Linux | macOS |
+|---|---|---|
+| executor | `~/.config/systemd/user/<unit>.service` | `~/Library/LaunchAgents/com.agdev.worker.<unit>.plist` (`RunAtLoad`, `KeepAlive`) |
+| follower | `<unit>-follow.timer` + `.service` | `com.agdev.worker.<unit>.follow.plist` (`StartInterval` 180 s) |
+| agents survive an executor restart | `KillMode=process` | `AbandonProcessGroup` |
+| runs while | the user is lingering | the user is **logged in at the console** |
+| logs | `journalctl --user -u <unit>` | `<root>/.local/exec/logs/<unit>.log` and `<unit>-follow.log` |
+
+**The agents' logins live in the GUI session.** Both agents are loaded into the user's GUI (Aqua)
+session, `gui/<uid>`, never into a background domain, because Claude Code keeps its login in the *login
+keychain* (item `Claude Code-credentials`). Over plain SSH that keychain is locked: `claude auth status`
+there says `loggedIn: false` although the item exists, and `claude -p` fails. In a LaunchAgent of the GUI
+session it reads it, and so do the agents the executor starts (they are its children). Consequences:
+
+- The user must be logged in at the Mac's console and stay so (no logout; a reboot needs the login again,
+  then the LaunchAgents start by themselves; automatic login for that user makes that unattended).
+  `install` checks `gui/<uid>` (check `GUI session`) and, if missing, stops before writing anything.
+  A screen lock or fast user switching does not end the session.
+- `install` and `status` check `claude auth status` **as the worker will run it**: a one-shot LaunchAgent in
+  `gui/<uid>`, so running them over SSH reports the truth (the same command typed in the SSH shell would not).
+- codex and agy keep their login in files (`~/.codex/auth.json`, agy's own store) and need nothing special.
+- No lingering check; there is none on macOS.
+
+**The agents run with the release's Python.** macOS (Local Network privacy) lets a LaunchAgent's process
+reach the LAN by its *interpreter*, and the permission cannot be granted to Homebrew's `python3`. So the
+executor, the follower and `<root>/bin/agdevctl` all run with the current release's venv Python (a
+uv-managed CPython), never with Apple's, Homebrew's or whatever `python3` is on PATH: the follower's
+plist runs `<release>/.venv/bin/python <release>/system/install/agdevctl worker-host follow`, and
+`<root>/bin/agdevctl` is a small launcher onto the same pair (it is rewritten at every switch), so it
+works from an SSH shell without caring about the system Python. Over SSH every Python reaches the LAN,
+so only a check made *inside* the LaunchAgent context tells: `install` and `status` run a one-shot
+LaunchAgent in `gui/<uid>` with that interpreter and fetch the coordinator's `api/version` (check
+`LaunchAgent reaches the coordinator`; a first install, which has no release yet, uses uv's managed Python
+and checks again after the build, and fails if the follower could not see the coordinator).
+
+A host whose agents were written by an older `agdevctl` (follower on `/usr/bin/env python3`, so it logs
+`the coordinator's release cannot be read (... No route to host)` and never follows) cannot catch up by
+itself. Move it once, over SSH, with the host's own Python (that reaches the LAN there):
+`python3 <root>/bin/agdevctl worker-host update --input <root>/worker.toml` (builds and switches to the
+coordinator's release), then `python3 <root>/bin/agdevctl worker-host agents --input <root>/worker.toml`
+(rewrites the launcher and both LaunchAgents from that release, reloads them, and runs the LaunchAgent-side
+check). `worker-host agents` can be run again whenever the agents need to be rewritten. The release
+must carry this change; an older release lacks the `agents` action.
+
+Prerequisites on the Mac (Homebrew puts them in `/opt/homebrew/bin`, which an SSH shell's PATH lacks:
+name the folders in `worker.toml`): `brew install node uv python@3.12 git`, `[tools] node = "/opt/homebrew/bin"`,
+`uv = "/opt/homebrew/bin"`, `claude = "~/.local/bin/claude"`; the first `install` needs Python 3.11+ for `agdevctl` itself
+(`/opt/homebrew/bin/python3 agdevctl worker-host install ...`, not Apple's 3.9); afterwards `<root>/bin/agdevctl` needs no choice of Python. `[shares]` mount points
+are checked with `mount`; `[display]` is a Linux X11 setting and is not used.
+
+The install is run over SSH like on Linux: `launchctl bootstrap gui/<uid>` works from SSH while the user's
+GUI session exists. A first `install` sees the coordinator and Gitea as on Linux (`worker add` there).
+
 ## Managing a child installation over the agdev link
 
 An installation can be the operational parent of another and update it without shell access to it
 (contract and recovery: `workflow_editor/docs/management.md`).
 
-1. **Prerequisites (operator, once per host):** the installation is installed and healthy; the link realm,
-   channel and one bot per installation exist (`workflow_editor/docs/peers.md`, *Setting up a link*); each
-   bot's credential file is on its host, readable by the core account, outside Git; the child's `[source]`
-   names the repository the parent publishes to, readable without the parent's credentials.
-2. **Inputs:** copy `install/link-setup.example.json` to a host file outside Git. On the child list the parent
-   with `"parentage": "parent", "grant": ["observe", "update"]`; on the parent the child with
-   `"parentage": "child", "manage": ["observe", "update"]`.
-3. **Enroll:** `wfe peer setup --inputs <file>` as the core account on both hosts; repeat (or
-   `wfe peer check`) until `complete … mutual` on both. Repeating changes nothing.
+1. **Prerequisites (operator, once per host):** both installations installed and healthy, each reaching the
+   other's web origin (`http://<public_host>:<web port>/wfe/api`); the child's `[source]` names the repository
+   the parent publishes to, readable without the parent's credentials.
+2. **Peers** (as the core account; `wfe peer set` creates `peers.json` when there is none). On the child:
+   `wfe peer set <parent id> --label <name> --endpoint <parent's WFE API> --parentage parent --grant
+   observe,update --accept <project>/<workflow>…`. On the parent: `wfe peer set <child id> --label <name>
+   --endpoint <child's WFE API> --parentage child --manage observe,update --request <project>/<workflow>…`.
+3. **Credentials:** each receiver issues two to the other, a work credential and a management one
+   (`wfe peer credential issue <holder> --scope work|manage --out <file>`); the file is carried to the holder
+   by an operational route and installed there (`wfe peer credential install <issuer> --from <file>`), then
+   removed. Four files in all; tokens are never printed.
+   Then `wfe peer hello` and `wfe peer check` on both until `mutual` on both. Repeating changes nothing.
 4. **Observe:** `wfe manage status <child>` on the parent: *FRESH* (sample and receipt times), *STALE* or *unknown*.
 5. **Update:** publish the exact commit to `main` of the child's source, then on the parent
    `wfe manage update <child> <full hash> --reason TEXT --by WHO`; follow it with `wfe manage show <op>` until
@@ -428,6 +642,59 @@ An installation can be the operational parent of another and update it without s
 
 The child's lifecycle builds only commits on `[management] branch` (default `main`); `[management]
 peer_updates = false` refuses peer requests.
+
+**A child's catalog.** A child is **standalone** by default (double_layer_network p5, [nodes.md](nodes.md#two-forms-of-a-second-installation-double_layer_network-p5)):
+`agdev-child` and `agdevctl bootstrap-projects` give it its own catalog and plan and make it no member; what it
+needs of the parent's catalog it imports (`wfe catalog braindump import --from <parent catalog URL> <path>…`,
+`wfe summon style --from <URL> --whole --dry-run` then `wfe summon example|workflow-example --whole …`).
+`agdev-child`'s `import` phase does it from a list in the child's inputs (double_layer_network p6):
+
+```toml
+[child]
+form = "standalone"          # or "member": nothing is imported (the routine makes no member; below)
+login = "model-login-b"      # the core account's model login (credential inventory entry)
+person = "iwaag"             # the child's one person ([owner] person); default: the parent's (expo p1 ex3)
+# owner                      # the child's Gitea owner; default: the parent's [owner] (name, full name, e-mail) (update_from_parent p1)
+home_token = "gitea-b-home"  # an inventory entry here: the owner's token on this Gitea, write scope; `link` puts it
+                             # into the child's inventory so that its followed copies write to their home
+alerts = true                # `link` gives the child this installation's [alerts] route (the bot token is copied),
+                             # so a follow conflict on the child reaches the owner (update_from_parent p2)
+
+[worker]
+login = "model-login-bw"     # the check worker's: one login per account, never one copied to two
+
+[import]
+catalog = "http://<parent>:3000/<owner>/mycatalog.git"   # default: the parent's own catalog
+commit = "<full hash>"       # one commit for everything below (default: its head)
+templates = "all"            # or a list of template ids
+workflows = ["freework", "make-workflow", "expo"]   # shared workflows; "fragment:<id>" for a fragment alone
+braindumps = ["expo"]        # each with every braindump below it (below = false for the path alone)
+follow = ["wedo-*", "study-*"]   # the child's repositories (by name) whose upstream is this Gitea become followed
+                             # copies of it (wfe summon follow; update_from_parent p1)
+
+[[import.projects]]          # support projects: entries of the child's plan, applied (wfe summon apply)
+project = "warden"
+source = "http://<parent>:3000/<owner>/pj-warden.git"
+commit = "<full hash>"
+roles = { recovery = "recover", coordination = "coordinate" }
+follow = "merge"             # the project's root merges this installation's main by itself (wfe summon follow
+                             # --merge; update_from_parent p2)
+```
+
+The order is p5's: the child's seeded node templates into its catalog (`wfe nodes import`), the templates (a
+seeded one the source holds differently becomes the child's next revision), the shared workflows with what they
+require, the braindumps, the plan's entries, `bootstrap-projects`, then following (`[import] follow`, then the projects with `follow = "merge"`). A second run changes nothing. Two things only
+a person does stop the routine or are left to them: a model login for an account that has none (the routine
+names the command per account and saves each login to its entry afterwards), and accepting a manifest on the
+child.
+
+The **member** form (cluster_building p1; kept, used by no installation now): the cluster has one catalog, the parent's. On the child,
+as the core account: `wfe catalog init --author <owner> --plan <child plan>` (its own small catalog,
+for its plan), `wfe catalog cluster use http://<parent>:3000/<owner>/mycatalog.git --page
+http://<parent>/wfe/#/catalog`, then a plan whose entries ground on `cluster:` braindumps
+(`workflow_editor/docs/mycatalog.md`, *The cluster's catalog*) and `wfe summon apply --yes`. The parent's
+Gitea must be readable from the child (anonymously, or with a token in the child's
+`config/credentials.json` for that origin).
 
 ## Developing against a candidate installation
 
@@ -493,7 +760,8 @@ refuses another instance's request. It catches a wrong destination. It is not au
 
 `[display]` in `instance.toml` is the source of truth for what Home and the browser title show
 (`workflow_editor/docs/site.md`): `name`, and optionally `[display.parent]` and
-`[display.boast_links.<project>]`. Host-specific values stay in that file, outside the source.
+`[display.boast_links.<project>]`, and `[[display.catalog_links]]` (`name`, `url`) for pages of your own
+linked from the Catalog page (none by default). Host-specific values stay in that file, outside the source.
 
 ```toml
 [display]
@@ -570,10 +838,12 @@ instance id (22 workspaces, 108 GB, 2.4 M files, 1411 attempts), on its own exis
 - Continuity held through the ordinary entrances: a resting conductor answered from its old conversation, held and
   reviewed runs kept their state, intake cursors went on from where they were, run and job numbers continued,
   Observer opened incidents only for new interruptions, a hand-made chat front continued on the copied store, the run
-  backup continued the predecessor's generations, and the remote worker reconnected to the same URL unchanged.
+  backup continued the predecessor's generations (the run backup was removed in fixes/longtask_board p3), and the
+  remote worker reconnected to the same URL unchanged.
 - The Linux check of the same candidate found two defects the Mac could not: a test that called the host's
   `launchctl`, and the services' lock folder under root's `state` that nothing made.
-- Hand-made pieces remain hand-made: a chat front's and the run backup's LaunchAgents, and the authoring entry
+- Hand-made pieces remain hand-made: a chat front's LaunchAgent (the run backup's went with the run backup in
+  fixes/longtask_board p3), and the authoring entry
   (`area/authoring`, written by `scripts/wfe-release.sh authoring`), which `agdevctl` does not write.
 
 ## Boundaries

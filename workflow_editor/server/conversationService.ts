@@ -71,6 +71,7 @@ import { fileRef, loadFilesConfig, newAttachmentId, newBundleId, publishBundle, 
 import { shareRoot } from './shares.ts'
 import type { BraindumpAttachmentRef, ChallengeAttachmentRef } from '../shared/intake.ts'
 import { recordCitations } from './citations.ts'
+import { deliveryOf } from '../shared/status.ts'
 
 const MAX_TEXT = 100_000
 const TOKEN = /^[A-Za-z0-9:._/#-]{8,200}$/
@@ -160,7 +161,7 @@ export type Category = typeof CATEGORIES[number]
 // the conversation first (meta null: a title with no record, from before
 // records were kept).
 export interface TitleSkip { reason: 'titled'; value: string | null; by: string | null; run: string | null; at: string | null; meta: number | null }
-export interface MetaRow { id: number; conv: string; field: 'category' | 'displayTitle' | 'defaultTo'; value: string | null; by: string; run: string | null; at: string; note: string }
+export interface MetaRow { id: number; conv: string; field: 'category' | 'displayTitle' | 'defaultTo' | 'assignment'; value: string | null; by: string; run: string | null; at: string; note: string }
 export interface OverviewRow { id: number; conv: string; author: string; run: string | null; purpose: string; outcome: string | null; unresolved: string; through: number; sources: string; note: string; at: string; token: string }
 // `after`: messages newer than the newest one the overview covers.
 export interface Overview { id: number; author: string; run: string | null; purpose: string; outcome: string | null; unresolved: string[]; through: number; sources: number[]; note: string; at: string; after: number }
@@ -175,7 +176,8 @@ export interface DiscussionStatus {
   owed: number // every obligation, questions included
   awaiting: { message: number; question: string | null; from: string; receiver: { kind: 'person' | 'run'; id: string; agent: string | null }; you: boolean }[]
   failed: { invitation: number; participant: string; error: string | null }[]
-  held: { run: string; situation: string }[] // runs of the conversation stopped or interrupted
+  held: { run: string; situation: string; recovery?: string | null }[] // runs of the conversation stopped or interrupted; recovery: the recovery run on it now (fixes/run-status-gaps)
+  undelivered?: { run: string; problem: string }[] // fixes/run-status-gaps: runs whose saved work has not reached its branch
   continuations: { requests: number[]; awaitedBy: string | null; why: string }[] // continuations held for an explicit resume (challenge p2)
 }
 const MAX_TITLE = 200
@@ -263,6 +265,24 @@ export class ConversationService {
       return { ...c, members: members.map(m => m.participant), mode: modeOf(members, facilitation), facilitation, open: this.invitations(c.id).filter(i => OPEN_STATES.includes(i.state)).length,
         activity: now ? { kind: now.kind, state: now.state, node: now.node, run: now.run, asked: now.awaits ? [now.awaits] : who } : null }
     })
+  }
+  // situation_aware_workflow p2 (server/personRequests.ts): the messages that mirror a run's question
+  // (`question:<run>:<q>`), each with whether its room is open (a reply naming it is delivered as the answer).
+  questionMessages(run: string, question: string): { conversation: string; message: number; open: boolean }[] {
+    return this.all<{ id: number; conv: string; state: string }>('SELECT m.id, m.conv, c.state FROM messages m JOIN conversations c ON c.id = m.conv WHERE m.run = ? AND m.question = ? ORDER BY m.id', run, question)
+      .map(r => ({ conversation: r.conv, message: r.id, open: r.state === 'open' }))
+  }
+  // The questions open rooms await from the person (each room's status `awaiting`, `you: true`).
+  async personQuestions(): Promise<{ conversation: string; title: string | null; message: number; text: string; from: string; at: string; run: string | null; question: string | null }[]> {
+    const out: { conversation: string; title: string | null; message: number; text: string; from: string; at: string; run: string | null; question: string | null }[] = []
+    for (const c of this.cs.list().filter(x => x.state === 'open')) {
+      for (const a of (await this.status(c.id)).awaiting.filter(x => x.you)) {
+        const m = this.cs.message(a.message)
+        if (!m) continue
+        out.push({ conversation: c.id, title: (c as { display_title?: string | null }).display_title ?? c.title ?? null, message: a.message, text: m.text, from: a.from, at: m.at, run: m.run ?? null, question: m.question ?? null })
+      }
+    }
+    return out
   }
   messages(conv: string, since = 0): MessageRow[] { return this.cs.messages(conv, since) }
   membership(conv: string): MembershipRow[] { return this.all<MembershipRow>('SELECT * FROM membership WHERE conv = ? ORDER BY id', conv) }
@@ -416,6 +436,18 @@ export class ConversationService {
       return this.cs.conversation(conv)!
     })
   }
+  // ultracheap_task p1 (docs/assignments.md): the task a room prepares and the profiles it assigns. Every run the
+  // room starts from then on (its conductor's, a member's turn) is given it, as a request with --task would be.
+  assign(conv: string, a: import('../shared/run.ts').RunAssignment | null, o: { by: string; run?: string | null; note?: string }): import('../shared/run.ts').RunAssignment | null {
+    this.need(conv)
+    this.db.prepare('INSERT INTO discussion_meta (conv, field, value, by, run, at, note) VALUES (?, \'assignment\', ?, ?, ?, ?, ?)').run(conv, a ? JSON.stringify(a) : null, o.by, o.run ?? null, now(), o.note?.trim() ?? '')
+    return this.assignmentOf(conv)
+  }
+  assignmentOf(conv: string): import('../shared/run.ts').RunAssignment | null {
+    const row = this.one<MetaRow>('SELECT * FROM discussion_meta WHERE conv = ? AND field = \'assignment\' ORDER BY id DESC LIMIT 1', conv)
+    if (!row?.value) return null
+    try { return JSON.parse(row.value) } catch { return null }
+  }
   private recordDefault(conv: string, participant: string | null, by: string, run: string | null, note: string) {
     this.db.prepare('UPDATE conversations SET default_to = ? WHERE id = ?').run(participant, conv)
     this.db.prepare('INSERT INTO discussion_meta (conv, field, value, by, run, at, note) VALUES (?, \'defaultTo\', ?, ?, ?, ?, ?)').run(conv, participant, by, run, now(), note)
@@ -439,6 +471,9 @@ export class ConversationService {
     if (!seen && active) throw new RequestError(409, `${conv} is already facilitated (since ${active.at}, by ${active.by})`, { code: 'facilitated' })
     if (!seen && c.state === 'closed') throw new RequestError(409, `${conv} is closed: reopen it first`, { code: 'closed' })
     if (!o.text.trim()) throw new RequestError(400, 'facilitation starts with a brief: what the conductor is asked to lead')
+    // cluster_building p3: what the brief attaches is checked before anything
+    // is recorded, so a refused cite or challenge leaves no led room without a brief.
+    if (!seen) { await this.cs.pinAll(o.challenges ?? []); await this.cs.pinCites(o.cites ?? []) }
     if (!seen) this.tx(() => {
       const horizon = this.horizon(conv).message
       this.db.prepare('INSERT INTO facilitations (conv, workspace, workflow, state, brief, horizon, by, at, note, token) VALUES (?, ?, ?, \'active\', NULL, ?, ?, ?, \'\', ?)').run(conv, cfg.facilitator.workspace, cfg.facilitator.workflow, horizon, o.author, now(), token)
@@ -728,7 +763,13 @@ export class ConversationService {
     const run = this.cs.conversation(conv)?.conductor
     if (!run) return null
     if (!this.exec) return { run, record: null }
-    try { const { workspace, ref } = parseRunName(run); return { run, record: (await readRun(await this.exec.workspace(workspace), ref)).record as RunRecord | null } } catch { return { run, record: null } }
+    try {
+      const { workspace, ref } = parseRunName(run)
+      const ws = await this.exec.workspace(workspace)
+      // fixes/longtask_board p3: a deleted conductor continues nothing; the room's next request starts a new one.
+      if ((await (await import('./runspace.ts')).runSpace(ws, ref)).copyOf?.deleted) return { run, record: null }
+      return { run, record: (await readRun(ws, ref)).record as RunRecord | null }
+    } catch { return { run, record: null } }
   }
   // The run that continues the room's progression: its conductor while it
   // stands (working, waiting, at rest, or finalized while the room was
@@ -738,7 +779,7 @@ export class ConversationService {
   async standingConductor(conv: string): Promise<string | null> {
     const c = await this.conductorRecord(conv)
     if (!c?.record || c.record.cancelled) return null
-    return c.record.standing || !['completed', 'cancelled'].includes(situation(c.record)) ? c.run : null
+    return c.record.standing || !['completed', 'cancelled', 'handed-back'].includes(situation(c.record)) ? c.run : null
   }
   private conductorLock(conv: string) { return join(this.area, '.local', 'conversations', `conductor-${conv}`) }
 
@@ -759,7 +800,7 @@ export class ConversationService {
     const want: StandingState = c.state === 'closed' ? 'closed' : this.facilitation(conv) ? 'open' : 'suspended'
     let input: OpInput
     if (!st) {
-      if (!o.establish || ['completed', 'cancelled'].includes(situation(cur.record))) return null
+      if (!o.establish || ['completed', 'cancelled', 'handed-back'].includes(situation(cur.record))) return null
       input = { op: 'standing.establish', conversation: conv, state: want, reason: '' }
     } else if (st.state === want) return null
     else if (st.state === 'closed') input = { op: 'standing.reopen', reason: '', state: want as 'open' | 'suspended' }
@@ -936,7 +977,8 @@ export class ConversationService {
     // The challenges the messages it is about carried (challenge p1), as
     // they were when sent.
     const attachments = await this.cs.pinnedTexts(this.cs.attachmentsOf(named))
-    const r = await this.exec!.request({ workspace: i.workspace, workflow: i.workflow, text: i.question, author: i.by, receipt: this.receipt(i), via: 'conversation', source, ...(attachments.length ? { attachments } : {}), ...(standing ? { standing } : {}) })
+    const assignment = this.assignmentOf(i.conv)
+    const r = await this.exec!.request({ workspace: i.workspace, workflow: i.workflow, text: i.question, author: i.by, receipt: this.receipt(i), via: 'conversation', source, ...(attachments.length ? { attachments } : {}), ...(standing ? { standing } : {}), ...(assignment ? { assignment: { ...assignment, via: `conversation ${i.conv}` } } : {}) })
     const run = runName(i.workspace, r.ref)
     this.tx(() => {
       this.db.prepare('UPDATE invitations SET state = \'started\', run = ?, error = NULL, tries = tries + 1, horizon = CASE WHEN horizon = 0 THEN ? ELSE horizon END, updated = ? WHERE id = ?').run(run, horizon, now(), id)
@@ -950,7 +992,8 @@ export class ConversationService {
 
   // Delivers a request to the run it names: the person's words as the answer
   // to its open WFE question (which resumes the node waiting on it), else as
-  // an instruction (which continues a waiting run). The receipt makes a retry
+  // an instruction. Either shape continues the run by the one rule
+  // (ExecStore.continue, fixes/chat_stall p1). The receipt makes a retry
   // the same record. When that run has ended meanwhile, a reply to its
   // question starts a new run like any other request (false); an explicit
   // instruction fails instead — it is never redirected.
@@ -965,7 +1008,7 @@ export class ConversationService {
       await this.syncStanding(i.conv)
       rec = (await readRun(ws, ref)).record as RunRecord | null
     }
-    if (!rec || ['completed', 'cancelled'].includes(situation(rec))) {
+    if (!rec || ['completed', 'cancelled', 'handed-back'].includes(situation(rec))) {
       if (d.instruct) throw new Error(`${i.run} has ${rec ? `ended (${situation(rec)})` : 'no record'}: an instruction is never redirected; ask the participant for new work instead`)
       // p18: the conductor is never replaced behind the person's back.
       if (rec?.standing || (rec?.cancelled && this.cs.conversation(i.conv)?.conductor === i.run)) throw new Error(`the conductor ${i.run} ${rec.cancelled ? `was cancelled (${rec.cancelled.reason})` : `stands ${rec.standing?.state}`}: it is not replaced silently; replace it explicitly (wfe conversation conductor ${i.conv} --replace --reason …), then retry`)
@@ -980,18 +1023,18 @@ export class ConversationService {
     const source: ConversationSource = { kind: 'conversation', conversation: i.conv, message: m.id, author: m.author, at: m.at, invitation: i.id, ...(attached.length ? { attachments: attached } : {}) }
     const receipt = this.receipt(i)
     const q = d.question ? rec.questions[d.question] : undefined
-    let how: string
+    let what: string
     if (q && !q.withdrawn && !q.takenUp) {
-      await runOp(ws, ref, { op: 'question.answer', question: q.id, text: i.question, from: i.by, source, receipt }, { by: i.by, via: 'conversation' })
-      const job = await this.exec!.afterAnswer(ws, ref, q.id)
-      how = `the answer to ${q.id}${job ? `; job ${job.id}` : ''}`
+      const r = await runOp(ws, ref, { op: 'question.answer', question: q.id, text: i.question, from: i.by, source, receipt }, { by: i.by, via: 'conversation' })
+      what = `the answer to ${q.id} (${q.id}#${(r.record.questions[q.id]?.answers.length ?? 1) - 1})`
     } else {
       const r = await runOp(ws, ref, { op: 'instruction.receive', text: i.question, from: i.by, source, receipt }, { by: i.by, via: 'conversation' })
-      const ins = r.record.history.find(h => h.receipt === receipt)?.change.instruction?.[1] ?? Object.keys(r.record.instructions ?? {}).at(-1)
-      const job = ins ? await this.exec!.afterInstruction(ws, ref, ins) : null
-      const woke = job?.receipt.startsWith('wake:') ? `; woke it (${job.reason.replace(/^resume: /, '')})` : ''
-      how = `instruction ${ins}${job ? `; job ${job.id}` : ''}${woke}`
+      what = `instruction ${r.record.history.find(h => h.receipt === receipt)?.change.instruction?.[1] ?? Object.keys(r.record.instructions ?? {}).at(-1)}`
     }
+    // fixes/chat_stall p1: either shape continues the run, by the one rule;
+    // what it did — the job, or what held it — is said in the request's event.
+    const c = await this.exec!.continue(ws, ref)
+    const how = `${what}; ${c.job ? `job ${c.job.id}${c.job.receipt.startsWith('wake:') ? `, woke it (${c.job.reason.replace(/^resume: /, '')})` : ` (${c.job.reason.replace(/^resume: /, '')})`}` : `nothing queued: ${c.why}`}`
     this.tx(() => {
       this.db.prepare('UPDATE invitations SET state = \'started\', error = NULL, tries = tries + 1, horizon = CASE WHEN horizon = 0 THEN ? ELSE horizon END, updated = ? WHERE id = ?').run(this.horizon(i.conv).message, now(), i.id)
       this.event(i.conv, i.id, 'started', { run: i.run, note: d.instruct ? `delivered to ${i.run} as ${how}` : `delivered to ${i.run}, which asked #${d.message}, as ${how}` })
@@ -1004,7 +1047,7 @@ export class ConversationService {
     try {
       const { workspace, ref } = parseRunName(run)
       const rec = (await readRun(await this.exec.workspace(workspace), ref)).record as RunRecord | null
-      return !!rec && !['completed', 'cancelled'].includes(situation(rec))
+      return !!rec && !['completed', 'cancelled', 'handed-back'].includes(situation(rec))
     } catch { return false }
   }
 
@@ -1072,7 +1115,7 @@ export class ConversationService {
     }
     const inv = this.one<InvitationRow>('SELECT * FROM invitations WHERE conv = ? AND token = ?', conv, token)!
     // A run that has already ended settles at once.
-    if (inv.state === 'started' && ['completed', 'cancelled'].includes(situation(rec))) await this.settleEnded(inv, situation(rec))
+    if (inv.state === 'started' && ['completed', 'cancelled', 'handed-back'].includes(situation(rec))) await this.settleEnded(inv, situation(rec))
     return { invitation: this.invitation(inv.id)!, duplicate: !!before }
   }
 
@@ -1262,8 +1305,8 @@ export class ConversationService {
       const source: ConversationSource | undefined = m ? { kind: 'conversation', conversation: i.conv, message: m.id, author: m.author, at: m.at } : undefined
       const r = await runOp(ws, ref, { op: 'instruction.receive', text: lines(head), from: `discussion ${i.conv}`, ...(source ? { source } : {}), receipt }, { by: 'discussion', via: 'discussion' })
       const ins = r.record.history.find(h => h.receipt === receipt)?.change.instruction?.[1] ?? Object.keys(r.record.instructions ?? {}).at(-1)
-      const job = !ins ? null : fr?.standing ? await this.exec.afterStanding(ws, ref, { resume: !!o.resume }) : await this.exec.afterInstruction(ws, ref, ins)
-      note = `told ${i.awaited_by} (instruction ${ins}${job ? `, job ${job.id}` : ', nothing to continue'})`
+      const c = await this.exec.continue(ws, ref, { resume: !!o.resume })
+      note = `told ${i.awaited_by} (instruction ${ins}${c.job ? `, job ${c.job.id}` : `, nothing queued: ${c.why}`})`
     } catch (e) {
       // A run that cannot take it (cancelled) is told nothing more; the
       // outcomes stay visible in the discussion.
@@ -1300,7 +1343,7 @@ export class ConversationService {
       const ws = await this.exec.workspace(workspace)
       released = cur.record.standing.held
       await runOp(ws, ref, { op: 'standing.release', reason: `resumed by ${o.by}`, receipt: `release:${conv}:${cur.record.seq}` } as OpInput & { receipt: string }, { by: o.by, via: 'conversation' })
-      const job = await this.exec.afterStanding(ws, ref, { resume: true }) ?? await this.exec.afterDelegation(ws, ref)
+      const job = (await this.exec.continue(ws, ref, { resume: true })).job
       notes.push(`${cur.run}: released ${released.join(', ')}${job ? `; job ${job.id} (${job.reason})` : ''}`)
     }
     if (o.request === undefined && !held.length && !released.length) return { resumed: [], notes }
@@ -1615,7 +1658,7 @@ export class ConversationService {
       try {
         const { workspace, ref } = parseRunName(run)
         const { record, graph } = await usableRun(await this.exec.workspace(workspace), ref)
-        if (['completed', 'cancelled'].includes(situation(record))) continue
+        if (['completed', 'cancelled', 'handed-back'].includes(situation(record))) continue
         for (const q of Object.values(record.questions)) {
           if (q.answers.length || q.takenUp || q.withdrawn) continue
           if (this.one<MessageRow>('SELECT id FROM messages WHERE conv = ? AND run = ? AND question = ?', conv, run, q.id)) continue
@@ -1667,7 +1710,7 @@ export class ConversationService {
       }
       return runState.get(run) ?? null
     }
-    const ended = (r: RunRecord | null) => !!r && ['completed', 'cancelled'].includes(situation(r))
+    const ended = (r: RunRecord | null) => !!r && ['completed', 'cancelled', 'handed-back'].includes(situation(r))
     // p18: a standing conductor receives its outcomes itself, also at rest.
     const receiver = async (run: string | null) => {
       if (closed) return 'recorded only: the conversation is closed (reopen to continue)'
@@ -1754,7 +1797,7 @@ export class ConversationService {
         const { workspace, ref } = parseRunName(m.run!)
         const ws = await this.exec.workspace(workspace)
         const { record, graph } = await usableRun(ws, ref)
-        if (record.control.attempt || ['completed', 'cancelled'].includes(situation(record))) continue
+        if (record.control.attempt || ['completed', 'cancelled', 'handed-back'].includes(situation(record))) continue
         let node = m.node ?? null
         if (!node) {
           // A participant's turn (p3: participants of two discuss runs
@@ -1785,7 +1828,7 @@ export class ConversationService {
         if (q?.takenUp || q?.withdrawn) {
           const ans = q.takenUp ? q.answers[q.takenUp.answer] : null
           this.tx(() => this.updateActivity(a, { state: q.takenUp ? 'completed' : 'withdrawn', outcome: q.takenUp ? `answered by ${ans?.from ?? '?'}${ans?.source && 'message' in ans.source ? ` (#${(ans.source as { message: number }).message})` : ''}: ${ans?.text.slice(0, 200) ?? ''}` : `withdrawn: ${q.withdrawn!.reason}` }, 'discussion', q.takenUp ? `${a.question} taken up` : `${a.question} withdrawn`))
-        } else if (rec && ['completed', 'cancelled'].includes(situation(rec))) this.tx(() => this.updateActivity(a, { state: 'withdrawn', outcome: `${a.run} ended (${situation(rec)}) with ${a.question} unanswered` }, 'discussion', 'its run ended'))
+        } else if (rec && ['completed', 'cancelled', 'handed-back'].includes(situation(rec))) this.tx(() => this.updateActivity(a, { state: 'withdrawn', outcome: `${a.run} ended (${situation(rec)}) with ${a.question} unanswered` }, 'discussion', 'its run ended'))
       } catch { /* read again next time */ }
     }
     return notes
@@ -1989,10 +2032,38 @@ export class ConversationService {
         : { kind: 'run' as const, id: req?.kind === 'run' && req.agent === to ? req.run : to, agent: to }
       return { message: n, question: m.question, from: m.participant ?? m.author, receiver, you: receiver.kind === 'person' && receiver.id === cfg.person }
     }))
+    // fixes/run-status-gaps: a held run with a recovery on it; a run whose
+    // saved work does not reach its branch (read from the execution host).
+    const recoveryOn = async (run: string): Promise<string | null> => {
+      if (!this.exec) return null
+      try {
+        const { workspace, ref } = parseRunName(run)
+        const hold = ((await readRun(await this.exec.workspace(workspace), ref)).record as RunRecord | null)?.control.hold
+        return hold && hold.kind !== 'stopped' ? this.exec.recoveryOf(workspace, ref, hold.since)?.run ?? null : null
+      } catch { return null }
+    }
+    const undelivered: { run: string; problem: string }[] = []
+    if (this.exec) {
+      const runs = new Set<string>()
+      for (const i of this.invitations(conv)) if (i.run) runs.add(i.run)
+      for (const l of this.cs.links(conv)) runs.add(l.run)
+      if (c.conductor) runs.add(c.conductor)
+      for (const run of runs) {
+        try {
+          const { workspace, ref } = parseRunName(run)
+          const d = deliveryOf(this.exec.runRows(workspace, ref))
+          if (!d) continue
+          const rec = (await readRun(await this.exec.workspace(workspace), ref)).record as RunRecord | null
+          if (rec && !rec.cancelled && rec.decisions.at(-1)?.decision !== 'rejected') undelivered.push({ run, problem: d.problem })
+        } catch { /* a run not readable here says nothing */ }
+      }
+    }
+    const heldRuns = obligations.filter(b => b.kind === 'run' && ['stopped', 'interrupted', 'unknown'].includes(b.situation ?? ''))
     return {
       room: c.state, working: obligations.filter(b => b.kind !== 'question').length, owed: obligations.length, awaiting,
       failed: this.invitations(conv).filter(i => i.state === 'failed').map(i => ({ invitation: i.id, participant: i.participant, error: i.error })),
-      held: obligations.filter(b => b.kind === 'run' && ['stopped', 'interrupted', 'unknown'].includes(b.situation ?? '')).map(b => ({ run: b.ref, situation: b.situation! })),
+      held: await Promise.all(heldRuns.map(async b => ({ run: b.ref, situation: b.situation!, recovery: b.situation === 'stopped' ? null : await recoveryOn(b.ref) }))),
+      undelivered,
       continuations: obligations.filter(b => b.kind === 'continuation').map(b => ({ requests: b.ref.replace(/^request /, '').split(', ').map(Number), awaitedBy: b.owes.replace(/^the outcomes awaited by (.*), told to nobody yet$/, '$1'), why: b.receiver.replace(/^held: /, '') })),
     }
   }

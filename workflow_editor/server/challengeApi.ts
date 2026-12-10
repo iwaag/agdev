@@ -17,9 +17,9 @@ export const MAX_REQUEST = Math.ceil(MAX_WRITE * 4 / 3) + 1024 * 1024
 
 const MIME: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.avif': 'image/avif',
-  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/mp4',
   '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.m4a': 'audio/mp4', '.flac': 'audio/flac', '.aac': 'audio/aac', '.opus': 'audio/ogg',
-  '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.csv': 'text/csv; charset=utf-8', '.log': 'text/plain; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.yaml': 'text/plain; charset=utf-8', '.yml': 'text/plain; charset=utf-8', '.toml': 'text/plain; charset=utf-8', '.csv': 'text/csv; charset=utf-8', '.log': 'text/plain; charset=utf-8',
   '.json': 'application/json', '.pdf': 'application/pdf', '.zip': 'application/zip',
   // Never rendered as a page of this origin.
   '.html': 'text/plain; charset=utf-8', '.htm': 'text/plain; charset=utf-8', '.xhtml': 'text/plain; charset=utf-8', '.js': 'text/plain; charset=utf-8', '.mjs': 'text/plain; charset=utf-8',
@@ -33,7 +33,7 @@ function send(res: ServerResponse, status: number, body: unknown) {
 // A file's bytes, as the browser should treat untrusted content: its type by
 // name, never sniffed, sandboxed (an SVG's or PDF's scripts do not run with
 // this origin), inline unless a download is asked for.
-function sendFile(res: ServerResponse, method: string, name: string, bytes: Buffer, headers: Record<string, string>, download: boolean) {
+export function sendFile(res: ServerResponse, method: string, name: string, bytes: Buffer, headers: Record<string, string>, download: boolean) {
   const base = name.split('/').pop() ?? 'file'
   const ascii = base.replace(/[^\x20-\x7e]|["\\]/g, '_')
   res.writeHead(200, {
@@ -81,7 +81,7 @@ export function writeFields(input: Record<string, unknown>) {
     if (typeof s.conversation !== 'string' || !Number.isInteger(s.message)) throw new RequestError(400, 'source is {conversation, message}')
     source = { kind: 'conversation', conversation: s.conversation, message: s.message as number }
   }
-  return { request: text('request'), title: text('title'), body: text('body'), base: text('base'), note: text('note'), trial: text('trial'), state: text('state'), projects: names('projects'), drop: names('drop'), files, source }
+  return { request: text('request'), title: text('title'), body: text('body'), base: text('base'), note: text('note'), trial: text('trial'), state: text('state'), projects: names('projects'), tags: names('tags'), signatures: names('signatures'), drop: names('drop'), files, source }
 }
 
 export async function challengeRoute(store: ChallengeStore, area: string, req: IncomingMessage, res: ServerResponse, parts: string[], url: URL): Promise<void> {
@@ -100,16 +100,16 @@ export async function challengeRoute(store: ChallengeStore, area: string, req: I
   if (!id && method === 'GET') {
     await store.sync()
     const state = url.searchParams.get('state') ?? 'all'
-    if (state.length > 60) throw new RequestError(400, 'state is all, a state kind (open, resolved, withdrawn, custom, unspecified) or one state as written')
+    if (state.length > 60) throw new RequestError(400, 'state is all, active (neither resolved nor withdrawn), a state kind (open, resolved, withdrawn, custom, unspecified) or one state as written')
     const num = (k: string) => { const v = url.searchParams.get(k); return v === null ? undefined : Number(v) }
-    const list = store.list({ text: url.searchParams.get('text') ?? undefined, project: url.searchParams.get('project') ?? undefined, state, limit: num('limit'), offset: num('offset') })
+    const list = store.list({ text: url.searchParams.get('text') ?? undefined, project: url.searchParams.get('project') ?? undefined, tag: url.searchParams.get('tag') ?? undefined, signature: url.searchParams.get('signature') ?? undefined, state, limit: num('limit'), offset: num('offset') })
     const status = await store.status()
     return send(res, 200, { person: person(), disabled: status.disabled, status, ...list, operations: store.operations({ open: true }) })
   }
   if (!id && method === 'POST') {
     const input = await readBody(req)
     const f = writeFields(input)
-    const r = await store.create({ ...actor(input), request: need(f.request, 'request'), title: need(f.title, 'title'), body: f.body ?? '', projects: f.projects, state: f.state, files: f.files, source: f.source, note: f.note })
+    const r = await store.create({ ...actor(input), request: need(f.request, 'request'), title: need(f.title, 'title'), body: f.body ?? '', projects: f.projects, tags: f.tags, signatures: f.signatures, state: f.state, files: f.files, source: f.source, note: f.note })
     return send(res, 200, r)
   }
   if (id === 'operations') {
@@ -139,7 +139,7 @@ export async function challengeRoute(store: ChallengeStore, area: string, req: I
   if (id && !sub && method === 'POST') {
     const input = await readBody(req)
     const f = writeFields(input)
-    const r = await store.edit(id, { ...actor(input), request: need(f.request, 'request'), base: f.base ?? null, title: f.title, body: f.body, projects: f.projects, state: f.state, trial: f.trial, files: f.files, drop: f.drop, source: f.source, note: f.note })
+    const r = await store.edit(id, { ...actor(input), request: need(f.request, 'request'), base: f.base ?? null, title: f.title, body: f.body, projects: f.projects, tags: f.tags, signatures: f.signatures, state: f.state, trial: f.trial, files: f.files, drop: f.drop, source: f.source, note: f.note })
     return send(res, 200, r)
   }
   if (id && sub === 'history' && method === 'GET') return send(res, 200, { id, trial: url.searchParams.get('trial'), history: await store.log(id, { trial: url.searchParams.get('trial') ?? undefined }) })

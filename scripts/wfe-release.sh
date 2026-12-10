@@ -14,8 +14,13 @@
 # <area> is the operating area (an installation's data/area): its registry.json is the
 # catalog, and it holds the installed system code beside the workspaces:
 #
-#   <area>/service/releases/<core commit>/   workflow_editor/ at that commit, built, RELEASE.json;
+#   <area>/service/releases/<core commit>/   workflow_editor/ at that commit, type-checked, RELEASE.json;
 #                                            system/ with the executor, Observer and install resources of the same commit
+#
+# A release has no browser build (purify_agdev p2): the service is the API, run from TypeScript
+# by Node's type stripping. The editor page and its embed are the editor-page role's releases,
+# deployed by that project to <area>/editor-page/; an installation's own static pages are
+# deployed to <area>/local-views/<view>/ by their owner. The web origin serves both.
 #   <area>/service/current -> releases/<commit>    what the service (launchd) and the launcher run
 #   <area>/bin/wfe                                 the launcher (autolab's executor and its agents use it)
 #   <area>/authoring/AGENTS.md, CLAUDE.md          the authoring entry for an IDE agent (p13), refreshed on activation
@@ -27,6 +32,11 @@
 # service (GET api/version) and the launcher (wfe version) to report the new
 # commit. If either does not within the timeout, activation fails and reports
 # the selected release for inspection; it never restores an older release.
+#
+# A worker's release (double_layer_network p1, docs/install.md *Workers*): WFE_RELEASE_KIND=worker
+# builds into <worker root>/service/releases/<commit>/ what a remote worker runs: workflow_editor/
+# with its runtime dependencies only (no type check) and system/ with the executor
+# and the install resources; no Observer. Its <area> is the worker's root (no registry.json).
 #
 # Environment: WFE_RELEASE_REPO (the Git repository, default the one holding this
 # script), WFE_RELEASE_STATE (where system/*/.local of a release point, default none),
@@ -45,7 +55,17 @@ LABEL=${WFE_SERVICE_LABEL:-com.agdev.wfe-service}
 URL=${WFE_SERVICE_URL:-http://127.0.0.1:8098}
 HEALTH=${WFE_HEALTH_SECONDS:-30}
 SERVICE="$AREA/service"
-[ -f "$AREA/registry.json" ] || { echo "$AREA has no registry.json: not an operating area" >&2; exit 2; }
+KIND=${WFE_RELEASE_KIND:-installation}
+case "$KIND" in installation|worker) ;; *) echo "WFE_RELEASE_KIND is installation or worker" >&2; exit 2 ;; esac
+if [ "$KIND" = worker ]; then
+  [ -f "$AREA/worker.json" ] || { echo "$AREA has no worker.json: not a worker's root" >&2; exit 2; }
+  case "$CMD" in build|status) ;; *) echo "a worker's release is only built here; agdevctl worker-host switches it" >&2; exit 2 ;; esac
+else
+  [ -f "$AREA/registry.json" ] || { echo "$AREA has no registry.json: not an operating area" >&2; exit 2; }
+fi
+SYSTEM_PARTS="agobserver agautolab"
+[ "$KIND" = worker ] && SYSTEM_PARTS="agautolab"
+
 
 resolve_commit() { git -C "$REPO" rev-parse --verify "${1:-HEAD}^{commit}"; }
 
@@ -59,7 +79,13 @@ build() {
   if [ -f "$REL/RELEASE.json" ]; then echo "release $SHA exists (built before)"; return 0; fi
   rm -rf "$REL.tmp" && mkdir -p "$REL.tmp"
   git -C "$REPO" archive "$SHA" workflow_editor | tar -x -C "$REL.tmp" --strip-components 1
-  ( cd "$REL.tmp" && npm ci --no-audit --no-fund && npm run build ) || { echo "build failed; nothing in use changed ($REL.tmp kept for inspection)" >&2; exit 1; }
+  if [ "$KIND" = worker ]; then
+    # The worker runs the CLI only (cli/wfe.ts on Node's type stripping): runtime dependencies, no web build.
+    ( cd "$REL.tmp" && npm ci --omit=dev --no-audit --no-fund ) || { echo "build failed; nothing in use changed ($REL.tmp kept for inspection)" >&2; exit 1; }
+  else
+    # The coordinator's release: its dependencies (TypeScript among them) and the core's type check as the gate.
+    ( cd "$REL.tmp" && npm ci --no-audit --no-fund && npm run check ) || { echo "build failed; nothing in use changed ($REL.tmp kept for inspection)" >&2; exit 1; }
+  fi
   build_system "$SHA" || { echo "system build failed; nothing in use changed ($REL.tmp kept for inspection)" >&2; exit 1; }
   mv "$REL.tmp" "$REL"
   finish_system "$REL" || { echo "installing the release's environments failed" >&2; mv "$REL" "$REL.tmp"; exit 1; }
@@ -69,7 +95,7 @@ build() {
   src=${AGDEV_SOURCE:-$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)}
   case "$src" in http://*@*|https://*@*) src= ;; http://*|https://*) ;; *) src= ;; esac
   # RELEASE.json last: its presence is what makes this a built release.
-  printf '{"agdevworld": "%s", "tree": "%s", "built": "%s", "pyagag": "%s", "runtime": "%s", "source": "%s", "tests": "none"}\n' "$SHA" "$(git -C "$REPO" rev-parse "$SHA:workflow_editor")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pyagag" "${AGDEV_RUNTIME:-}" "$src" > "$REL/RELEASE.json.new"
+  printf '{"agdevworld": "%s", "kind": "%s", "tree": "%s", "built": "%s", "pyagag": "%s", "runtime": "%s", "source": "%s", "tests": "none"}\n' "$SHA" "$KIND" "$(git -C "$REPO" rev-parse "$SHA:workflow_editor")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pyagag" "${AGDEV_RUNTIME:-}" "$src" > "$REL/RELEASE.json.new"
   mv "$REL/RELEASE.json.new" "$REL/RELEASE.json"
   echo "built: releases/$SHA"
 }
@@ -79,15 +105,16 @@ build() {
 # made again at the final path because a virtual environment records where it is.
 build_system() {
   mkdir -p "$REL.tmp/system"
-  git -C "$REPO" archive "$1" agautolab agobserver install scripts | tar -x -C "$REL.tmp/system"
-  for part in agobserver agautolab; do
+  # shellcheck disable=SC2086 # the parts are words
+  git -C "$REPO" archive "$1" $SYSTEM_PARTS install scripts | tar -x -C "$REL.tmp/system"
+  for part in $SYSTEM_PARTS; do
     ( cd "$REL.tmp/system/$part" && uv sync --frozen -q --no-dev ) || return 1
     rm -rf "$REL.tmp/system/$part/.venv"
   done
 }
 
 finish_system() {
-  for part in agobserver agautolab; do
+  for part in $SYSTEM_PARTS; do
     ( cd "$1/system/$part" && uv sync --frozen -q --no-dev ) || return 1
     if [ -n "${WFE_RELEASE_STATE:-}" ]; then ln -sfn "$WFE_RELEASE_STATE/$part" "$1/system/$part/.local"; fi
   done

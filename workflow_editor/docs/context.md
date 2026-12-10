@@ -10,8 +10,8 @@ a run's claim, the "next attempt" preview, the browser's editors and Context ove
 | Scope | Default (in the project's repositories) | Local (this WFE area, not in Git) |
 | --- | --- | --- |
 | System | the common execution contract (the execution host's, by hash at claim); for authoring, the authoring area's `AGENTS.md` and `docs/contract.md` (a reference); the owner's standing preferences, `preferences/<name>.md` of the catalog ([mycatalog.md](mycatalog.md#preferences)) | blocks in `<area>/.local/contexts/system/`: facts about this environment, e.g. cagent's cluster summary |
-| Project | `project.yaml` intent and goals; why the project is here (the catalog's plan entry, its braindumps and their reviews, [mycatalog.md](mycatalog.md#why-a-project-is-here-in-its-runs)); `project.yaml` `guides` | blocks in `<area>/.local/contexts/projects/<project>/project/` |
-| Workflow | the workflow's intent; its `execution.guides` | blocks in `<area>/.local/contexts/projects/<project>/workflows/<workflow>/` |
+| Project | `project.yaml` intent and goals; why the project is here (the catalog's plan entry, its braindumps and their reviews, [mycatalog.md](mycatalog.md#why-a-project-is-here-in-its-runs)); the braindumps the owner bound to the project, each with the owner's note ([mycatalog.md](mycatalog.md#binding-a-braindump-to-a-project-bind_braindump_to_projects-p1)); `project.yaml` `guides`; operating guidance given to the project (*Operating guidance* below) | blocks in `<area>/.local/contexts/projects/<project>/project/` |
+| Workflow | the workflow's intent; its `execution.guides`; operating guidance given to the workflow (*Operating guidance* below) | blocks in `<area>/.local/contexts/projects/<project>/workflows/<workflow>/` |
 | Run | none: a run is created, not pre-authored | the run's input — its request, answers and instructions (run.json, `wfe run`) |
 
 Run input keeps its own contract: `request.md` is the run's original
@@ -34,7 +34,7 @@ A bundle (`shared/context.ts`, `ag.wfe-context.v1`) lists sources, each with:
 
 | Field | Meaning |
 | --- | --- |
-| `key` | `system/contract`, `system/authoring`, `system/preference/<name>`, `system/block/<id>`, `project/intent`, `guide/<path or project:path>`, `project/block/<id>`, `workflow/intent`, `workflow/block/<id>`, `run/input`, `run/record` (p13 snapshots: `<scope>/override`) |
+| `key` | `system/contract`, `system/authoring`, `system/preference/<name>`, `system/node-policy` (authoring; [node-catalog.md](node-catalog.md#policy-use_braindump_more-p3)), `system/block/<id>`, `project/intent`, `project/grounds`, `project/bound/<braindump path>` (the cluster's: `project/bound/cluster/<path>`), `guide/<path or project:path>`, `project/guidance/<binding>`, `workflow/guidance/<binding>`, `project/block/<id>`, `workflow/intent`, `workflow/serves` (workflow_oriented p1: what the workflow serves, beside its intent, with where its details and the project's other workflows are read; present when the workflow says), `workflow/block/<id>`, `run/input`, `run/record` (p13 snapshots: `<scope>/override`) |
 | `scope`, `category` | system/project/workflow/run; default/override (a local block)/input |
 | `applies` | `execution`, `authoring`: the execution contract is for run executors only, the authoring entry for IDE sessions only; everything else applies to both |
 | `origin`, `provenance` | file, project and commit (a cross-project guide; the catalog, for a preference and for the grounds), the store's logical file (a block); every declaration naming it |
@@ -49,8 +49,17 @@ A bundle (`shared/context.ts`, `ag.wfe-context.v1`) lists sources, each with:
   both is one source with both declarations, delivered once. A guide that
   several workflows reference is not promoted to project scope by WFE; the
   project declares it.
-- **Where a run's defaults come from.** Its own copy of the project
-  (`project.yaml`, own guides) and its definition in force (frozen, or the
+- **Where a run's defaults come from.** The project as it was at the run's
+  base (fixes/run_selflock): `project.yaml` and the project's own guide files
+  are read at the commit the run's copy was made from (`run.storage`, the
+  repository that owns the path), and the source's origin names that commit.
+  What a run changes in them applies to runs created after its integration,
+  never to its own later attempts: a run cannot change or break what it is
+  launched with (audioanlys freework/run-005 made `project.yaml` unreadable
+  in its copy and could not be continued). A guide that is not at the base
+  (one an adjusted definition names, added by the run) is read from the
+  copy; so is everything when no base is recorded. A standing run's guides
+  come from its project's `main`. Beside them, its definition in force (frozen, or the
   active adjusted revision). Overrides come from the owning area's current
   settings. Authoring reads the selected project workspace and workflow file;
   a workflow without an identity yet gets system and project context only.
@@ -64,13 +73,154 @@ A bundle (`shared/context.ts`, `ag.wfe-context.v1`) lists sources, each with:
   catalog, or for a project the plan does not name, it is absent; a catalog
   that cannot be read makes it absent with the reason, never an error that
   stops an attempt.
+- **Bound braindumps** (bind_braindump_to_projects p1). Each `bound` item of
+  the project's plan entry is one source `project/bound/<braindump path>`,
+  kind `bound`, for execution and authoring, placed after the grounds: the
+  owner's note as a quotation, then the braindump whole. Unlike the grounds
+  it is to be followed: the text says that an instruction of the run that
+  says otherwise decides for that run, and that the note says which part of
+  a braindump covering several cases applies to this project. The review is
+  not included. A braindump that is also in the entry's `because` is not
+  repeated: the source points at the grounds. A bound braindump that is
+  missing, or a catalog that cannot be read, is `absent` with the reason and
+  stops no attempt. The key names the braindump's path, and run records keep
+  keys: a binding is written in the plan in Git, unlike a guidance record.
+  A **plan-wide binding** (p2: `bound` of the plan itself) is the same item
+  for every project of the plan: a project is given its entry's own bindings,
+  then each plan-wide one whose braindump the entry does not bind. The key
+  is the same either way; the plan-wide text says "bound … to every project
+  of plan <plan>" and "This project has no binding of its own for it." One
+  delivery: a guidance record of a braindump a binding gives a project
+  (its own or the plan's) gives that project and its workflows nothing.
+- **Operating guidance** (use_braindump_more p1): a catalog braindump that
+  says how one decision is to be made, given to the agents that make it.
+  See *Operating guidance* below.
 - **Order.** System, project, workflow; within a scope the defaults first,
   then its blocks: instructions before information, each by id.
 - **Absence and errors.** A scope without blocks contributes nothing; a
   removed block contributes nothing (its history stays). A block or a
   configured source that cannot be read is an `error` source; an attempt is
-  not prepared while one is (the job is dropped with the reason, as a missing
-  guide always was).
+  not prepared while one is. The job is not dropped (fixes/run_selflock): it
+  stays queued as *blocked* with the reason in its note, the claim looks
+  again once a minute, and it starts by itself when the source reads again.
+  `wfe exec status <run>` shows it, the observation carries it
+  (`queue.job.blocked`), and the observer tells the owners when it lasts
+  ([observation.md](observation.md)).
+
+## Scope node and weighing (workflow_oriented p2)
+
+- **Scope node.** Beside system, project, workflow and run, a node's guide is a source of its own
+  (`node/<node>/guide`), given when that node becomes ready and at its start (`wfe run start` answers with
+  it, docs/runs.md *A node's brief* and *before its work*), not in the start's prompt. `wfe context run <run>`
+  lists them with every moment each was given (`ready`, `start`, `complete-check`), by hash, and how soon after
+  its start the node was completed. A consultation node (`workflow__talk`) carries the node catalog.
+- **Grounds as a reference.** `project/grounds` gives the plan entry (state, roles, note) and each
+  braindump's first sentences, and names where they are read in full with their reviews:
+  `wfe context detail context:grounds/<project>` (or `wfe catalog why <project>`). Bound braindumps
+  and the owner's preferences stay as body: the owner put them there to be read.
+- **Weighing.** `wfe context weigh [<project>[/<workflow>]] [--detail]` (`GET api/context/weigh?target=`)
+  gives the bytes a run of a workflow is given at its start, by source — contract (the run guide as
+  the host composes it), system, project, workflow, headings, brief (node catalog, consultation,
+  graph, the rest about 2 KB) — from the published heads, without creating a run, and what is given
+  later (each node's guide). Over all projects: one table, heaviest first. A start whose project and
+  workflow guides together exceed the budget (8 KB, `WFE_GUIDE_BUDGET`) is marked; the budget is
+  shown, never enforced. The browser's Context overview shows the same numbers.
+
+## Operating guidance (use_braindump_more p1, p2)
+
+The owner writes how a decision should be made once, as an ordinary
+braindump in the catalog, for example on which machines suit a job or how a
+result is handed over for checking. The catalog's upkeep says which entries
+are such guidance and for whom, and this installation gives each one to the
+agents that make the decision. The mapping is local and not in Git
+(`<area>/guidance.json`, `server/guidance.ts`). It names private paths and
+quotes.
+
+```json
+{ "schema": "ag.wfe-guidance.v2",
+  "records": [ { "id": "g1", "braindump": "<path>", "version": 3, "state": "bound",
+                 "revision": "<the braindump commit it was decided at>", "passage": "<the owner's words>",
+                 "recipients": [ { "project": "warden", "workflow": "coordinate", "purpose": ["execution"],
+                                   "occasion": "choosing the execution node a queued job starts on" } ],
+                 "by": "summoner-agent", "run": "summoner/review/run-031", "at": "…", "history": [] } ] }
+```
+
+- **Who writes it.** The summoner's `review` reads each braindump it reviews
+  and assesses it: `wfe catalog guidance assess <path> --base <braindump
+  commit> --version <n>`. The assessment is one of three:
+  - *guidance*: the passage that says how a decision is made, and the
+    recipients;
+  - *none*, with the reason. An idea, a wish for a project, an open question
+    or a project's reason to exist is not guidance, and a privacy tag is no
+    evidence either way;
+  - *guidance with a question*: the clear recipients are applied, and the
+    recipients the reader is unsure of are `proposed` beside a concrete
+    question.
+
+  The owner sees the record on the braindump's card on the Catalog page and
+  can do four things there (also `wfe catalog guidance …`, `POST
+  api/catalog/guidance/owner`):
+  - answer the question: the follow-up asks the review again, and the
+    review reads the answer;
+  - give it to the proposed recipients;
+  - set the recipients by hand;
+  - say it is not guidance.
+
+  A file of the p1 form (`ag.wfe-guidance.v1`, `bindings[]`) is read as
+  records in state `bound` and written as v2 at its next change.
+- **States.** These are `bound` (delivered), `none` (read, not guidance),
+  `asked` (guidance whose recipients are all asked, so nothing is delivered
+  yet) and `withdrawn` (archived, removed, or the owner said no). Only
+  `bound` records deliver.
+- **Recipient.** A project, and optionally one of its workflows. `purpose`
+  is `execution` and/or `authoring`; without it, both apply. A
+  workflow's own recipient wins over a project-wide one of the same record.
+  For delegated work, name the workflow that makes the decision. A child
+  resolves its own project and workflow, so it receives guidance only when
+  it is named itself, and the parent only when the parent is named.
+  Recipients are named per project. A project that arrives later is
+  reached when the entry is next reviewed.
+- **What is delivered.** A source `<scope>/guidance/<record id>`, kind
+  `guidance`, with provenance from the catalog (repository, path, the commit
+  of the entry's last change) and the record's version. The text does four
+  things:
+  - it says that this is the owner's operating guidance;
+  - it names the recipient, the occasion, who assigned it and from which
+    revision;
+  - it leaves machine availability to the environment information;
+  - it gives the entry's full text at the present revision.
+
+  Only the entries a record binds contribute. Grounds stay `because`, and
+  standing preferences stay `preferences/`.
+- **Changes.**
+  - **Edit.** The text and the hash change, so the next attempt shows the
+    source as *changed* and a session is replaced. Until the review has read
+    the new revision, the recipients get the present text with a note that
+    they were assigned at an earlier revision. The follow-up counts a review
+    as done only when the review is current and the guidance was read at the
+    present revision.
+  - **Rename.** The record follows the new path in the same operation.
+  - **Archive and removal.** The record is `withdrawn` in the same operation,
+    so its source leaves the bundle, and the next attempt's comparison shows
+    it removed.
+  - **Late assessments.** An assessment whose `--base` or `--version` is no
+    longer current is refused. A late review can therefore not restore a
+    withdrawn record or overwrite the owner's correction.
+  - **Other means.** An entry missing from a catalog changed by other means,
+    or a catalog that cannot be read, is `absent`, with the reason. Its last
+    text is never served as current. A mapping file that is not valid is one
+    `absent` `project/guidance` source that names the problem.
+- **One delivery per braindump and project** (bind_braindump_to_projects p1).
+  When the plan binds a braindump to a project, a guidance record of that
+  braindump gives that project and its workflows no source: the owner's
+  binding is the delivery, and its text names the record in one line. The
+  record itself is not changed, and its other recipients still get it.
+- **Privacy.** Run records keep source keys and hashes (`attempt.begin`
+  `settings.context`, `sessions[].config`), so the key names the record,
+  never the entry. The path, title and text stay in the local snapshot and
+  `guidance.json`. For an entry tagged `private`, the text asks the agent not
+  to quote it into files or messages that may be published. The summoner's
+  run records name such an entry by path only.
 
 ## Local context blocks (p14)
 

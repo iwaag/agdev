@@ -68,11 +68,38 @@ export function tokenOf(text: string, file: string): string {
   throw new GiteaError(0, `the Gitea token file ${file} ${t ? 'has no token: write the bare token, or a line "token: <value>"' : 'is empty'}`)
 }
 
+// The origin (scheme://host[:port]) of a URL; null when it is not a URL.
+export const originOf = (url: string): string | null => { try { const u = new URL(url); return `${u.protocol}//${u.host}` } catch { return null } }
+
+// Tokens for other Gitea servers this installation's registry names (shared_remote p1): origin → token; with
+// `also`, that origin's too even before the registry names it (registration reads it first).
+// The installation's service sets it (server/remotes.ts); each token reaches Git only for its own origin.
+export type RemoteTokens = (also?: string) => Promise<Map<string, string>>
+
 export class Gitea {
   readonly setting: GiteaSetting
   private token?: string
+  // shared_remote p1: the tokens of other origins, and, for a remote Gitea, the installation's own Gitea
+  // (whose gitEnv carries every origin's header).
+  remoteTokens?: RemoteTokens
+  private home?: Gitea
   constructor(setting: GiteaSetting) { this.setting = setting }
   get url() { return this.setting.url }
+  // Whether this is another server's Gitea (a shared remote), not the installation's own.
+  get isRemote() { return !!this.home }
+
+  // Another Gitea on the LAN, by its origin (shared_remote p1): the installation's own when the origin is its
+  // own; otherwise one that authenticates with the token the credential inventory holds for that origin
+  // (anonymous when there is none). Owner is the repository owner the caller names.
+  remote(origin: string, owner = this.owner): Gitea {
+    const o = originOf(origin) ?? origin.replace(/\/+$/, '')
+    if (o === originOf(this.home?.url ?? this.url)) return this.home ?? this
+    const base = this.home ?? this
+    const g = new Gitea({ url: o, owner, tokenFile: '', file: `${o} (shared remote)` })
+    g.home = base
+    g.remoteTokens = base.remoteTokens
+    return g
+  }
   get owner() { return this.setting.owner }
   // The principal this instance authenticates as: a named one, or the service's.
   get principal() { return this.setting.principal ?? '(service)' }
@@ -85,6 +112,10 @@ export class Gitea {
   }
 
   private async auth(): Promise<string> {
+    if (this.token === undefined && this.home) {
+      // Without an inventory credential for that origin it is read anonymously (a write then fails there, saying so).
+      this.token = (await this.home.remoteTokens?.(this.url))?.get(this.url) ?? ''
+    }
     if (this.token === undefined) {
       let text: string
       try { text = await readFile(this.setting.tokenFile, 'utf8') } catch { throw new GiteaError(0, `the Gitea token file ${this.setting.tokenFile} cannot be read`) }
@@ -102,7 +133,8 @@ export class Gitea {
   }
 
   async call<T>(method: string, path: string, body?: unknown, okMissing = false): Promise<T | null> {
-    const headers: Record<string, string> = { authorization: `token ${await this.auth()}`, accept: 'application/json' }
+    const token = await this.auth()
+    const headers: Record<string, string> = { ...(token ? { authorization: `token ${token}` } : {}), accept: 'application/json' }
     if (body !== undefined) headers['content-type'] = 'application/json'
     let res: Response
     try {
@@ -170,7 +202,7 @@ export class Gitea {
   // A file of a branch or commit, or null when it does not exist there.
   async raw(owner: string, name: string, path: string, ref?: string): Promise<string | null> {
     const res = await fetch(`${this.url}/api/v1/repos/${enc(owner)}/${enc(name)}/raw/${path.split('/').map(enc).join('/')}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
-      { headers: { authorization: `token ${await this.auth()}` }, signal: AbortSignal.timeout(15_000) }).catch(e => { throw new GiteaError(0, `Gitea at ${this.url} cannot be reached (${(e as Error).message})`) })
+      { headers: await this.auth().then((t): Record<string, string> => (t ? { authorization: `token ${t}` } : {})), signal: AbortSignal.timeout(15_000) }).catch(e => { throw new GiteaError(0, `Gitea at ${this.url} cannot be reached (${(e as Error).message})`) })
     if (res.status === 404) return null
     if (!res.ok) throw new GiteaError(res.status, `Gitea raw ${owner}/${name}:${path}: ${res.status}`)
     return res.text()
@@ -195,14 +227,16 @@ export class Gitea {
     return { commit, files }
   }
 
-  // The environment that lets Git authenticate to this Gitea only.
+  // The environment that lets Git authenticate to this Gitea, and (shared_remote p1) to each other origin the
+  // registry names with the token the inventory holds for it: one header per origin, scoped to that origin.
   async gitEnv(): Promise<Record<string, string>> {
-    return {
-      GIT_CONFIG_COUNT: '1',
-      GIT_CONFIG_KEY_0: `http.${this.url}/.extraHeader`,
-      GIT_CONFIG_VALUE_0: `Authorization: token ${await this.auth()}`,
-      GIT_TERMINAL_PROMPT: '0',
-    }
+    if (this.home) return this.home.gitEnv()
+    const env: Record<string, string> = { GIT_TERMINAL_PROMPT: '0' }
+    const headers: [string, string][] = [[this.url, await this.auth()]]
+    for (const [origin, token] of (await this.remoteTokens?.().catch(() => null)) ?? []) if (origin !== originOf(this.url)) headers.push([origin, token])
+    headers.forEach(([url, token], i) => { env[`GIT_CONFIG_KEY_${i}`] = `http.${url}/.extraHeader`; env[`GIT_CONFIG_VALUE_${i}`] = `Authorization: token ${token}` })
+    env.GIT_CONFIG_COUNT = String(headers.length)
+    return env
   }
 
   cloneUrl(owner: string, name: string) { return `${this.url}/${owner}/${name}.git` }

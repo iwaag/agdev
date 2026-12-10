@@ -23,6 +23,7 @@ wfe context remove <scope> <block> --base <revision> --by <name> [--note <text>]
 wfe context history <scope> <block>
 wfe context detail <context:…> [--out <file>]
 wfe context run <run> [--rendered]
+wfe context weigh [<project>[/<workflow>]] [--detail]
 
 The context WFE gives an agent besides a run's records, by scope:
 
@@ -86,6 +87,12 @@ show      the resolved sources for an authoring session (--for execution: a
           new run of the workflow); --rendered prints the exact text
 run       what each attempt of a run was prepared with (its snapshot), was it
           delivered, the next attempt with the current settings, what differs
+weigh     the bytes a run of a workflow is given at its start, by source
+          (contract, system, project, workflow, brief), read from published heads
+          without creating a run, and what is given later (each node's guide, at
+          its start); over all projects one table, heaviest first. --detail lists
+          each source. A start whose project and workflow guides together exceed
+          the budget is marked !. Shown, never enforced (workflow_oriented p2)
 
 Where writes go: this area's store (the launcher's WFE_AREA), or with
 --service <url> / WFE_SERVICE the WFE service at <url> (e.g. the area's
@@ -275,6 +282,15 @@ export async function contextCommand(io: Io): Promise<number> {
     }
     case 'detail': {
       if (!arg) throw io.usage('detail <context:…>')
+      // workflow_oriented p2: a project's grounds in full (the start gives their first sentences).
+      const gm = /^context:grounds\/([a-z0-9][a-z0-9_.-]*)$/.exec(arg)
+      if (gm) {
+        const { groundsSource } = await import('../server/context.ts')
+        const g = await groundsSource(await io.access(), gm[1], ['execution', 'authoring'], { full: true })
+        if (g.delivery !== 'body') throw io.refused(`the grounds of ${gm[1]}: ${g.note ?? g.delivery}`)
+        io.out(g.text!.trimEnd(), { ref: arg, text: g.text, sha256: g.sha256 })
+        return 0
+      }
       const d = service ? await remote(service, 'GET', `api/context/detail?${qs({ ref: arg })}`) as { text: string; bytes: number; sha256: string; at: string; by: string } : await local().detail(arg)
       const out = io.opt('out')
       if (out) { await writeFile(out, d.text); io.out(`Wrote ${arg} (${d.bytes} bytes, ${d.sha256.slice(0, 12)}, by ${d.by} at ${d.at}) to ${out}.`, { ok: true, ...d, text: undefined }); return 0 }
@@ -296,10 +312,17 @@ export async function contextCommand(io: Io): Promise<number> {
         else if (a.unavailable) lines.push(`  unavailable: ${a.unavailable}`, ...(a.legacy ?? []).map(g => `  guide ${g.path} ${g.sha256.slice(0, 12)}`), ...(a.recorded?.sources ?? []).map(s => `  ${s.scope.padEnd(8)} ${s.category.padEnd(8)} ${s.delivery.padEnd(9)} ${s.key}${s.sha256 ? ` ${s.sha256.slice(0, 12)}` : ''} (recorded identity only)`))
       }
       lines.push('', `Next attempt with the current settings (fingerprint ${v.next.fingerprint.slice(7, 19)}; not yet applied to any attempt):`, ...sourceLines(v.next).map(l => `  ${l}`))
+      if (v.nodes.length) lines.push('', 'Node scope (each given when its node becomes ready, again at its start, and to a completion that comes too soon; not in the start\'s prompt):', ...v.nodes.map(n => `  node     default  ${n.delivery.padEnd(9)} ${n.key}${n.sha256 ? ` ${n.sha256.slice(0, 12)}` : ''} — ${n.guide}, ${n.bytes} bytes, of ${n.node}; given: ${n.given.length ? n.given.map(g => `${g.moment} ${g.at}${g.attempt ? ` (${g.attempt})` : ''}${n.sha256 && g.sha256 && g.sha256 !== n.sha256 ? ` as ${g.sha256.slice(0, 12)}` : ''}`).join(', ') : 'not yet'}${n.completed ? `; completed ${n.completed.at}${n.completed.seconds !== null ? `, ${n.completed.seconds} s after its start` : ''}${n.completed.asGuided ? ', through the completion check (--as-guided)' : ''}` : ''}${n.note ? ` — ${n.note}` : ''}`))
       lines.push('', v.changes.length ? `Differs from the last prepared attempt: ${v.changes.map(c => `${c.key}${c.title ? ` "${c.title}"` : ''} ${c.change}`).join(', ')}` : 'Same sources as the last prepared attempt.', `Session: ${v.session.next}`)
       io.out(lines.join('\n'), v)
       return 0
     }
+    case 'weigh': {
+      const { weigh, weighText } = await import('../server/contextWeigh.ts')
+      const w = await weigh(await io.access(), arg)
+      io.out(weighText(w, { detail: io.flag('detail') }), w)
+      return w.rows.length ? 0 : 1
+    }
   }
-  throw io.usage('wfe context show|list|get|set|check|refresh-failed|remove|history|detail|run (wfe context --help)')
+  throw io.usage('wfe context show|list|get|set|check|refresh-failed|remove|history|detail|run|weigh (wfe context --help)')
 }

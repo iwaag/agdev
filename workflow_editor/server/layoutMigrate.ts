@@ -4,7 +4,6 @@
 //   <ws>/  (the Git checkout, agdev state in .local/wfe/)
 //     →  <ws>/source/                         the checkout, unchanged inside
 //        <ws>/.agdev/runs/<wf>/<run>/source/  each run's tree/ renamed
-//        <ws>/.agdev/retention/               retained-commit stores
 //        <ws>/.agdev/character-dialogue/      the dialogue archive
 //        <ws>/<file>                          top-level files of .local/ (project-local resources)
 //
@@ -46,7 +45,6 @@ export interface MigrationPlan {
   path: string
   layout: string
   runs: string[] // <wf>/<run> with a tree/
-  retention: boolean
   dialogue: boolean
   localMoves: string[] // top-level files of .local/ that move to the workspace root
   localKept: string[] // project-owned folders that stay in source/.local/
@@ -106,7 +104,7 @@ export async function migrationPlan(ctx: MigrateContext, w: Registration, busy: 
   const P = w.path
   const l = await layoutOf(P)
   const j = JSON.parse(await readTextOrNull(journalFile(ctx.area, w.id)) ?? 'null') as MigrationJournal | null
-  const plan: MigrationPlan = { id: w.id, path: P, layout: l.kind, runs: [], retention: false, dialogue: false, localMoves: [], localKept: [], worktrees: [], dirty: 0, sessions: 0, presentations: 0, problems: [] }
+  const plan: MigrationPlan = { id: w.id, path: P, layout: l.kind, runs: [], dialogue: false, localMoves: [], localKept: [], worktrees: [], dirty: 0, sessions: 0, presentations: 0, problems: [] }
   if (l.kind === 'envelope' && !j) return plan
   if (l.kind !== 'legacy' && !(j && !j.finished)) { plan.problems.push(`not an old-layout checkout (${l.kind}${l.problem ? `: ${l.problem}` : ''})`); return plan }
   if (busy[w.id]) plan.problems.push(`open work: ${busy[w.id].join(', ')}; let it end first`)
@@ -114,7 +112,6 @@ export async function migrationPlan(ctx: MigrateContext, w: Registration, busy: 
   const local = join(src, '.local')
   const runsBase = (await isDir(join(local, 'wfe', 'runs'))) ? join(local, 'wfe', 'runs') : join(P, STATE_DIR, RUNS_DIR)
   for (const r of await runFolders(runsBase)) if (await exists(join(runsBase, r, 'tree'))) plan.runs.push(r)
-  plan.retention = await isDir(join(local, 'wfe', 'retention'))
   plan.dialogue = await isDir(join(local, 'character-dialogue'))
   for (const d of await readdir(local, { withFileTypes: true }).catch(() => [])) {
     if (AGDEV_LOCAL.has(d.name) || d.name === '.DS_Store') continue
@@ -177,10 +174,10 @@ export async function migrateWorkspace(ctx: MigrateContext, id: string, o: { by?
   // 2. agdev's state leaves the checkout
   if (!at('state')) {
     await mkdir(A, { recursive: true })
-    const moves: [string, string][] = [[join(S, '.local', 'wfe', 'runs'), join(A, RUNS_DIR)], [join(S, '.local', 'wfe', 'retention'), join(A, 'retention')], [join(S, '.local', 'character-dialogue'), join(A, 'character-dialogue')]]
+    const moves: [string, string][] = [[join(S, '.local', 'wfe', 'runs'), join(A, RUNS_DIR)], [join(S, '.local', 'character-dialogue'), join(A, 'character-dialogue')]]
     for (const [a, b] of moves) if (await exists(a) && !(await exists(b))) await rename(a, b)
     await rmdir(join(S, '.local', 'wfe')).catch(() => {})
-    await save('state', 'runs, retention and dialogue moved to .agdev/')
+    await save('state', 'runs and dialogue moved to .agdev/')
   }
   // 3. each run's tree/ becomes source/
   if (!at('runs')) {
@@ -188,7 +185,6 @@ export async function migrateWorkspace(ctx: MigrateContext, id: string, o: { by?
     for (const r of await runFolders(join(A, RUNS_DIR))) {
       const d = join(A, RUNS_DIR, r)
       if (await exists(join(d, 'tree')) && !(await exists(join(d, SOURCE_DIR)))) { await rename(join(d, 'tree'), join(d, SOURCE_DIR)); n++ }
-      if (await exists(join(d, 'tree.removing')) && !(await exists(join(d, 'source.removing')))) await rename(join(d, 'tree.removing'), join(d, 'source.removing'))
     }
     await save('runs', `${n} run checkouts renamed tree/ → source/`)
   }

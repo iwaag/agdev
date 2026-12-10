@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Remake the disposable child installation on a Proxmox VM, from this installation (double_layer_network p3).
+
+  agdev-child --input <child.toml> remake [--from clean] [--phases rollback,install,...] [--release <commit>]
+  agdev-child --input <child.toml> status                     the VM's snapshots, the child's id and health
+
+`remake` runs the phases in order and says the minutes of each:
+
+  rollback   the VM back to `clean` (Ubuntu prepared as docs/install.md *Before you start* asks), the only snapshot:
+             the child is remade, never kept as snapshots to return to (the owner, expo p1 ex2)
+  install    docs/install.md *From GitHub, on a new Linux host*, from this installation's source at its active
+             release (cloned from its Gitea instead of GitHub), or at --release <commit> (a commit that source has,
+             e.g. a candidate branch agdev-remote deploy pushed)
+  login      one model login per account (the core account and the check worker's): an account logged in already
+             is kept and its login saved to its inventory entry ([child] login, [worker] login); otherwise the
+             entry's copy is put there; an account with neither stops the routine, which names the command
+             that logs it in (a person at a browser). One login is never copied to two accounts: they share a
+             refresh token and log each other out (expo p1 ex1)
+  projects   `agdevctl bootstrap-projects` (the summoner arrives), as install.md's last step
+  link       the child linked to this installation (peers both ways, work and management credentials); the
+             previous child's peer entry is removed first, so this installation keeps one child; the child
+             becomes a candidate ([remote] candidate = true) and [targets.<name>] here names it
+  prove      this installation asks the child one request (a delegate node of a run here) and receives the
+             result; one worker joins the child (on the child's VM, under its own user) and performs one run
+  import     ([child] form = "standalone" with an [import] list; double_layer_network p6) what the child takes
+             from this installation's catalog at one commit, as p5 did by hand: node templates into the child's
+             catalog, then the listed templates and shared workflows as kept (--whole), the braindumps with what
+             is below them, and the listed support projects as entries of the child's plan, applied
+             (wfe summon apply); then the repositories [import] follow names (patterns such as "wedo-*") whose
+             upstream is this installation become followed copies (wfe summon follow; update_from_parent p1),
+             and the root of each [[import.projects]] entry with follow = "merge" merges this installation's main
+             by itself (wfe summon follow --merge; update_from_parent p2); an entry with shared = true is used in place
+             on its source repository (plan state: shared; never copied or followed; shared_remote p1).
+             Manifests are not taken: accepting one is a person's act on the child
+
+[child] form: "standalone" (default) — the child keeps its own catalog for everything and takes from this one
+by import only; "member" — it reads this installation's braindumps, templates and shared workflows live
+(`cluster`, "nodes": "cluster"; docs/nodes.md *Two forms of a second installation*), and [import] does not apply.
+
+Root commands reach the Proxmox host and the guest through Ansible ad-hoc calls run from [route] ansible_dir
+(its inventory, keys and become password). Run as this installation's user (macOS) or root (Linux), like
+agdevctl. Each remake is recorded in <root>/data/state/child/remake-<time>.json.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+PHASES = ["rollback", "install", "login", "projects", "link", "prove", "import"]
+HERE = Path(__file__).resolve().parent
+
+
+def say(message: str) -> None:
+    print(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+class Stop(SystemExit):
+    pass
+
+
+class Child:
+    def __init__(self, input_file: Path):
+        self.c = tomllib.loads(input_file.read_text())
+        self.route = self.c["route"]
+        self.ansible_dir = Path(os.path.expanduser(self.route["ansible_dir"]))
+        self.proxmox, self.guest = self.route["proxmox"], self.route["guest"]
+        self.vmid = int(self.c["vm"]["id"])
+        ch = self.c["child"]
+        self.slug, self.root, self.host = ch["slug"], ch["root"], ch["public_host"]
+        self.tz, self.display = ch.get("timezone", "UTC"), ch.get("display", f"agdev-{ch['slug']}")
+        self.login, self.target = ch.get("login"), ch.get("target", ch["slug"])
+        self.web = int(ch.get("web_port", 8082))
+        self.release: str | None = None
+        self.form = ch.get("form", "standalone")
+        if self.form not in ("standalone", "member"):
+            raise Stop(f'[child] form is "standalone" or "member", not {self.form!r}')
+        self.worker = self.c.get("worker", {})
+        self.imports = self.c.get("import", {})
+        p = self.c["parent"]
+        self.parent_config = Path(os.path.expanduser(p["config"]))
+        self.parent = tomllib.loads(self.parent_config.read_text())
+        self.parent_root = Path(self.parent["root"])
+        self.parent_area = self.parent_root / "data" / "area"
+        self.parent_id = json.loads((self.parent_area / "instance.json").read_text())["id"]
+        # The child is the same owner's installation (update_from_parent p1): its Gitea owner is the parent's
+        # [owner] (name, full name, e-mail), unless [child] owner names another.
+        po = self.parent.get("owner", {})
+        self.owner = ch.get("owner") or po.get("name") or "owner"
+        same = self.owner == po.get("name")
+        self.owner_full = (po.get("full_name") if same else None) or self.owner.capitalize()
+        self.owner_email = (po.get("email") if same else None) or f"{self.owner}@{self.host}"
+        # The child's write access to the parent's Gitea (update_from_parent p1): an inventory entry here, a
+        # token of the owner with ordinary write scope; put into the child's inventory by `link`.
+        self.home_token = ch.get("home_token")
+        # One person per installation (expo p1 ex3): the child's person is the parent's unless [child] person names one.
+        try:
+            parent_person = json.loads((self.parent_area / "conversations.json").read_text()).get("person")
+        except (OSError, ValueError):
+            parent_person = None
+        self.person = self.c["child"].get("person") or parent_person or self.owner
+        self.parent_endpoint = p.get("endpoint") or f"http://{self.parent['public_host']}:{self.parent['ports']['web']}/wfe/api"
+        self.parent_workspace = p.get("workspace", "misc")
+        self.scratch = Path(tempfile.mkdtemp(prefix="agdev-child-"))
+        os.chmod(self.scratch, 0o700)
+        self.record: dict = {"started": now(), "vm": self.vmid, "phases": {}}
+
+    # ---- the routes
+    def ansible(self, host: str, cmd: str, *, check=True, timeout=1800) -> str:
+        env = {**os.environ, "ANSIBLE_STDOUT_CALLBACK": "json", "ANSIBLE_LOAD_CALLBACK_PLUGINS": "1", "ANSIBLE_DEPRECATION_WARNINGS": "0",
+               "ANSIBLE_PYTHON_INTERPRETER": "auto_silent"}
+        done = subprocess.run(["ansible", host, "-b", "-m", "shell", "-a", cmd], cwd=self.ansible_dir, env=env, capture_output=True, text=True, timeout=timeout)
+        try:
+            out = json.loads(done.stdout[done.stdout.index("{"):])
+            result = out["plays"][0]["tasks"][0]["hosts"][host]
+        except (ValueError, KeyError, IndexError):
+            raise Stop(f"ansible {host}: unreadable answer (exit {done.returncode}): {(done.stdout + done.stderr)[-600:]}")
+        if result.get("unreachable"):
+            raise Stop(f"{host} is unreachable: {result.get('msg', '')[-400:]}")
+        if check and result.get("rc", 1) != 0:
+            raise Stop(f"on {host}: {cmd[:160]!r} exited {result.get('rc')}: {(result.get('stderr') or result.get('msg') or '')[-800:]}")
+        return result.get("stdout", "")
+
+    def module(self, host: str, module: str, args: str) -> None:
+        done = subprocess.run(["ansible", host, "-b", "-m", module, "-a", args], cwd=self.ansible_dir, capture_output=True, text=True,
+                              env={**os.environ, "ANSIBLE_PYTHON_INTERPRETER": "auto_silent"})
+        if done.returncode != 0:
+            raise Stop(f"ansible {module} on {host}: {(done.stdout + done.stderr)[-600:]}")
+
+    def put(self, local: Path, remote: str, owner: str = "root", mode: str = "0600") -> None:
+        self.module(self.guest, "copy", f"src={local} dest={remote} owner={owner} mode={mode}")
+
+    def get(self, remote: str, local: Path) -> None:
+        self.module(self.guest, "fetch", f"src={remote} dest={local} flat=yes")
+        os.chmod(local, 0o600)
+
+    def wfe_child(self, *args: str, check=True) -> str:
+        return self.ansible(self.guest, f"cd /tmp && sudo -u agdev-exec -H {self.root}/data/area/bin/wfe {' '.join(shlex.quote(a) for a in args)}", check=check)
+
+    def wfe_parent(self, *args: str, check=True) -> str:
+        done = subprocess.run([str(self.parent_area / "bin" / "wfe"), *args], capture_output=True, text=True)
+        if check and done.returncode != 0:
+            raise Stop(f"wfe {' '.join(args)} on this installation exited {done.returncode}: {(done.stderr or done.stdout)[-600:]}")
+        return done.stdout
+
+    def qm(self, *args: str, check=True) -> str:
+        return self.ansible(self.proxmox, "qm " + " ".join(shlex.quote(a) for a in args), check=check)
+
+    def wait_guest(self, seconds=600) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                self.ansible(self.guest, "true", timeout=60)
+                return
+            except (Stop, subprocess.TimeoutExpired) as error:
+                if time.monotonic() > deadline:
+                    raise Stop(f"the guest does not answer after {seconds}s: {error}")
+                time.sleep(10)
+
+    def child_id(self) -> str:
+        return self.ansible(self.guest, f"cat {self.root}/config/instance-id").strip()
+
+    # ---- phases
+    def snapshots(self) -> list[str]:
+        """The VM's snapshot names (a description may contain any word)."""
+        return re.findall(r"^\W*-> (\S+)", self.qm("listsnapshot", str(self.vmid)), re.M)
+
+    def rollback(self, snapshot: str) -> None:
+        if snapshot not in self.snapshots():
+            raise Stop(f"VM {self.vmid} has no snapshot {snapshot}")
+        self.qm("stop", str(self.vmid), check=False)
+        self.qm("rollback", str(self.vmid), snapshot)
+        if "running" not in self.qm("status", str(self.vmid)):
+            self.qm("start", str(self.vmid))
+        self.wait_guest()
+        say(f"VM {self.vmid} at {snapshot}, guest answering")
+
+    def install(self) -> None:
+        release = self.release or os.readlink(self.parent_area / "service" / "current").rsplit("/", 1)[-1]
+        gitea = json.loads((self.parent_area / "gitea.json").read_text()) if (self.parent_area / "gitea.json").exists() else {}
+        source = self.c["parent"].get("source") or f"{(gitea.get('url') or '').rstrip('/')}/{self.parent['owner']['name']}/agdev.git"
+        self.record["source"], self.record["release"] = source, release
+        script = self.scratch / "install.sh"
+        script.write_text(GUEST_INSTALL)
+        self.put(script, "/root/agdev-child-install.sh", mode="0700")
+        args = " ".join(shlex.quote(x) for x in (source, release, self.slug, self.root, self.host, self.owner, self.tz, self.display, self.person,
+                                                         self.owner_full, self.owner_email))
+        self.ansible(self.guest, f"rm -f /root/agdev-child-install.status; nohup bash /root/agdev-child-install.sh {args} > /root/agdev-child-install.log 2>&1 "
+                                 f"< /dev/null & echo started")
+        say(f"installing {release[:12]} from {source} on the guest (log /root/agdev-child-install.log there)")
+        seen, parts = 0, {}
+        while True:
+            time.sleep(30)
+            log = self.ansible(self.guest, "cat /root/agdev-child-install.log", timeout=120)
+            lines = log.splitlines()
+            for line in lines[seen:]:
+                m = re.match(r"@@part (\S+) (\d+)", line)
+                if m:
+                    parts[m.group(1)] = int(m.group(2))
+                    say(f"  install: {m.group(1)}")
+            seen = len(lines)
+            status = self.ansible(self.guest, "cat /root/agdev-child-install.status 2>/dev/null || true", timeout=120).strip()
+            if status:
+                names = list(parts)
+                self.record["install"] = {n: round((parts[names[k + 1]] - parts[n]) / 60, 1) for k, n in enumerate(names[:-1])}
+                if status != "0":
+                    raise Stop(f"the install stopped (exit {status}) during {names[-1] if names else '?'}:\n" + "\n".join(lines[-25:]))
+                say("install: " + ", ".join(f"{n} {m} min" for n, m in self.record["install"].items()))
+                return
+
+    def accounts(self) -> list[tuple[str, str, str | None]]:
+        """(user, home, inventory entry) of each account that runs a model: the core account, the check worker."""
+        out = [("agdev-exec", self.ansible(self.guest, "getent passwd agdev-exec | cut -d: -f6").strip(), self.login)]
+        if self.worker.get("user"):
+            out.append((self.worker["user"], f"/home/{self.worker['user']}", self.worker.get("login")))
+        return out
+
+    def claude_env(self) -> str:
+        toml = f"{self.root}/config/instance.toml"
+        claude = self.ansible(self.guest, f"grep -E '^claude *=' {toml} | sed 's/.*= *\"//; s/\"//'").strip()
+        node = self.ansible(self.guest, f"grep -E '^node *=' {toml} | sed 's/.*= *\"//; s/\"//'").strip()
+        return f"env PATH={claude}:{node}:/usr/bin:/bin"
+
+    def logged_in(self, user: str, env: str) -> bool:
+        status = self.ansible(self.guest, f"cd /tmp && sudo -u {user} -H {env} claude auth status", check=False)
+        try:
+            return json.loads(status[status.index("{"):]).get("loggedIn") is True
+        except ValueError:
+            return False
+
+    def restore_login(self) -> None:
+        """One model login per account; never one copied to two (they would share a refresh token)."""
+        env, wanted = self.claude_env(), []
+        # The check worker's account exists from here on, so a person can log both in at one stop.
+        if self.worker.get("user"):
+            u = self.worker["user"]
+            self.ansible(self.guest, f"id {u} >/dev/null 2>&1 || useradd -m -s /bin/bash {u}; loginctl enable-linger {u}")
+        entries = [e for _, _, e in self.accounts() if e]
+        if len(entries) != len(set(entries)):
+            raise Stop("[child] login and [worker] login name the same inventory entry; each account needs its own login")
+        for user, home, entry in self.accounts():
+            self.ansible(self.guest, f"install -d -o {user} -g {user} -m 0700 {home}/.claude")
+            if self.logged_in(user, env):
+                if entry:
+                    self.save_login(user, home, entry)
+                say(f"{user}: logged in already" + (f"; saved to {entry}" if entry else ""))
+                continue
+            path = self.login_file(entry)
+            if entry and path.is_file():
+                self.put(path, f"{home}/.claude/.credentials.json", owner=user)
+                if self.logged_in(user, env):
+                    say(f"{user}: model login restored from {entry}")
+                    continue
+            wanted.append((user, entry))
+        if wanted:
+            host = self.host
+            lines = [f"  ssh -t <login-user>@{host} sudo -u {u} -H {env} claude auth login" for u, _ in wanted]
+            raise Stop("these accounts have no working model login (a person logs each in once, at a browser):\n" + "\n".join(lines)
+                       + "\nthen run the remaining phases from login (" + ",".join(PHASES[PHASES.index("login"):]) + "): each login is saved to its inventory entry ("
+                       + ", ".join(e or "none named" for _, e in wanted) + ")")
+
+    def save_login(self, user: str, home: str, entry: str) -> None:
+        local = self.scratch / f"{entry}.json"
+        self.get(f"{home}/.claude/.credentials.json", local)
+        try:
+            if self.login_file(entry).is_file() and self.login_file(entry).read_bytes() == local.read_bytes():
+                return
+            cred = self.parent_root / "config" / "install" / "agdev-cred"
+            args = [sys.executable, str(cred), "import", entry, "--from", str(local), "--type", "model-login", "--service", "claude",
+                    "--target", f"the child installation ({self.host})", "--account", f"{user}'s claude.ai login (the disposable child)",
+                    "--purpose", "the model harness of the disposable child's agents under this account; restored on every remake (agdev-child)"]
+            if self.login_file(entry).is_file():
+                args.append("--replace")
+            done = subprocess.run(args, capture_output=True, text=True, env={**os.environ, "AGDEV_ROOT": str(self.parent_root)})
+            if done.returncode != 0:
+                raise Stop(f"agdev-cred import {entry}: {(done.stderr or done.stdout)[-400:]}")
+        finally:
+            local.unlink(missing_ok=True)
+
+    def projects(self) -> None:
+        toml = f"{self.root}/config/instance.toml"
+        A = f"{self.root}/config/install/agdevctl --config {toml}"
+        self.ansible(self.guest, f"{A} bootstrap-projects --dry-run && {A} bootstrap-projects", timeout=3600)
+        listed = self.wfe_child("list", check=False)
+        say("projects: " + " ".join(sorted(set(re.findall(r"^\s*(\S+)", listed, re.M)))[:12]))
+
+    def link(self) -> None:
+        child = self.child_id()
+        self.record["child"] = child
+        # This installation keeps one child: every other child entry goes (its observation with it).
+        peers = json.loads((self.parent_area / "peers.json").read_text()).get("peers", []) if (self.parent_area / "peers.json").exists() else []
+        before = [p["instance"] for p in peers]
+        for p in peers:
+            if p.get("parentage") == "child" and p["instance"] != child:
+                self.wfe_parent("peer", "unlink", p["instance"], "--remove", "--force")
+                say(f"removed the previous child {p['instance']} ({p.get('label', '')})")
+        offer = self.c["child"].get("offer", "summoner/freework")
+        self.wfe_child("peer", "set", self.parent_id, "--label", self.c["parent"].get("label", "parent"), "--endpoint", self.parent_endpoint,
+                       "--parentage", "parent", "--grant", "observe,update", "--accept", offer)
+        self.wfe_parent("peer", "set", child, "--label", self.display, "--endpoint", f"http://{self.host}:{self.web}/wfe/api",
+                        "--parentage", "child", "--manage", "observe,update", "--request", offer)
+        # Credentials, each issued by its receiver and carried by this routine (files only, never printed).
+        for scope in ("work", "manage"):
+            remote = f"/tmp/agdev-child-{scope}.token"
+            self.wfe_child("peer", "credential", "issue", self.parent_id, "--scope", scope, "--out", remote)
+            local = self.scratch / f"from-child-{scope}.token"
+            self.get(remote, local)
+            self.ansible(self.guest, f"rm -f {remote}")
+            self.wfe_parent("peer", "credential", "install", child, "--from", str(local))
+            local.unlink()
+            local = self.scratch / f"to-child-{scope}.token"
+            self.wfe_parent("peer", "credential", "issue", child, "--scope", scope, "--out", str(local))
+            self.put(local, remote, owner="agdev-exec")
+            local.unlink()
+            self.wfe_child("peer", "credential", "install", self.parent_id, "--from", remote)
+            self.ansible(self.guest, f"rm -f {remote}")
+        deadline = time.monotonic() + 300
+        while True:
+            self.wfe_parent("peer", "hello", check=False)
+            self.wfe_child("peer", "hello", check=False)
+            here, there = self.wfe_parent("peer", "check", child, check=False), self.wfe_child("peer", "check", self.parent_id, check=False)
+            if "mutual" in here and "mutual" in there:
+                break
+            if time.monotonic() > deadline:
+                raise Stop(f"the link is not mutual after 5 min:\nhere: {here[-600:]}\nthere: {there[-600:]}")
+            time.sleep(15)
+        after = [p["instance"] for p in json.loads((self.parent_area / "peers.json").read_text()).get("peers", [])]
+        self.record["peers"] = {"before": before, "after": after}
+        say(f"linked: {child} is this installation's child (peers before {before}, after {after})")
+        self.candidate(child)
+        self.home_credential()
+        self.alert_route()
+
+    def home_credential(self) -> None:
+        """[child] home_token: the owner's token on this installation's Gitea, into the child's inventory, so that the
+        child's followed copies write to their home (update_from_parent p1). No dedicated account, no per-repository
+        permission: the owner's own token with ordinary write scope."""
+        if not self.home_token:
+            say("home credential: none ([child] home_token unset); the child's followed copies cannot write to their home")
+            return
+        inv = json.loads((self.parent_root / "config" / "credentials.json").read_text())["credentials"]
+        e = inv.get(self.home_token)
+        if not e or e.get("status", "active") != "active" or e.get("storage", {}).get("kind") != "file":
+            raise Stop(f"[child] home_token {self.home_token!r} is not an active file entry of this installation's inventory")
+        gitea = json.loads((self.parent_area / "gitea.json").read_text())
+        # Beside the service's own Gitea token, the core account's (config/secrets is root's on Linux).
+        remote = f"{self.root}/data/state/gitea/{self.home_token}.token"
+        self.put(Path(e["storage"]["path"]), remote, owner="agdev-exec")
+        cred = f"{self.root}/config/install/agdev-cred"
+        self.ansible(self.guest, " && ".join([
+            f"AGDEV_ROOT={self.root} {cred} register {self.home_token} --file {remote} --type gitea-token --service gitea "
+            f"--target {shlex.quote(gitea['url'].rstrip('/'))} --account {shlex.quote(e.get('account', self.owner))} "
+            f"--purpose {shlex.quote('the owner on the parent installation Gitea: followed copies write to their home')} "
+            f"--owner {shlex.quote(self.display)} --consumer 'WFE (wfe summon follow, integration)'",
+            f"chown agdev-exec {self.root}/config/credentials.json"]))
+        say(f"home credential: {self.home_token} ({e.get('account')} on {gitea['url']}) in the child's inventory")
+
+    def alert_route(self) -> None:
+        """[child] alerts = true: the child's owner alerts go where this installation's go (the parent's [alerts]: the
+        owner's Slack DM), so that a followed copy that cannot merge on the child reaches the owner (update_from_parent
+        p2). The bot token is copied into the child's config/secrets; the child's settings and units are rewritten."""
+        a = self.parent.get("alerts") or {}
+        if not self.c["child"].get("alerts") or not a:
+            say("alerts: none on the child ([child] alerts unset, or this installation has no [alerts])")
+            return
+        toml, secret = f"{self.root}/config/instance.toml", f"{self.root}/config/secrets/alert_slack_token"
+        self.put(Path(a["token_file"]), secret, owner="root", mode="0600")
+        block = f'\n[alerts]   # the parent\'s route (agdev-child, update_from_parent p2)\nroute = "{a["route"]}"\ntoken_file = "{secret}"\nchannel = "{a["channel"]}"\n'
+        self.ansible(self.guest, f"grep -q '^\\[alerts\\]' {toml} || printf %s {shlex.quote(block)} >> {toml}")
+        self.ansible(self.guest, f"{self.root}/config/install/agdevctl --config {toml} services-config --restart", timeout=600)
+        say(f"alerts: the child's route is {a['route']} {a['channel']} (the parent's)")
+
+    def candidate(self, child: str) -> None:
+        """[remote] candidate = true on the child; [targets.<name>] here, its key installed there."""
+        toml = f"{self.root}/config/instance.toml"
+        self.ansible(self.guest, f"grep -q '^\\[remote\\]' {toml} || printf '\\n[remote]\\ncandidate = true   # disposable: agdev-remote deploy (double_layer_network p3)\\n' >> {toml}")
+        # A candidate builds from its development host's source (install.md *Source*): agdev-remote deploy pushes
+        # candidate/<commit> there and asks the child's lifecycle for that commit.
+        source = self.c["parent"].get("source") or self.parent.get("source", {}).get("url")
+        if source:
+            self.ansible(self.guest, f"grep -q '^\\[source\\]' {toml} || printf '\\n[source]\\nurl = \"{source}\"   # the parent (agdev-child)\\n' >> {toml}; "
+                                     f"systemctl restart agdev-lifecycle-{self.slug}")
+        host_key = self.ansible(self.guest, "cat /etc/ssh/ssh_host_ed25519_key.pub").strip().split(" ")[:2]
+        text = self.parent_config.read_text()
+        block = (f"[targets.{self.target}]   # the disposable child (agdev-child; double_layer_network p3)\n"
+                 f"role = \"candidate\"\nhost = \"{self.host}\"\ninstance = \"{child}\"\nhost_key = \"{' '.join(host_key)}\"\n"
+                 f"web = \"http://{self.host}:{self.web}/wfe/\"\n")
+        pattern = re.compile(rf"^\[targets\.{re.escape(self.target)}\][^\n]*\n(?:(?!\[)[^\n]*\n)*", re.M)
+        text = pattern.sub(block, text) if pattern.search(text) else text.rstrip("\n") + "\n\n" + block
+        self.parent_config.write_text(text)
+        agdevctl = self.parent_root / "config" / "install" / "agdevctl"
+        out = subprocess.run([sys.executable, str(agdevctl), "--config", str(self.parent_config), "target", self.target], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise Stop(f"agdevctl target {self.target}: {out.stderr[-400:]}")
+        pub = self.scratch / "target.pub"
+        key = next((line.strip() for line in reversed((out.stdout + out.stderr).splitlines()) if line.strip().startswith("ssh-ed25519 ")), None)
+        if not key:
+            raise Stop(f"agdevctl target {self.target} printed no public key: {(out.stdout + out.stderr)[-300:]}")
+        pub.write_text(key + "\n")
+        self.put(pub, "/tmp/agdev-child-target.pub", mode="0644")
+        self.ansible(self.guest, f"{self.root}/config/install/agdevctl --config {toml} remote-access --key-file /tmp/agdev-child-target.pub; rm -f /tmp/agdev-child-target.pub")
+        say(f"candidate: [targets.{self.target}] names {child}; agdev-remote deploy works on it")
+
+    def prove(self) -> None:
+        child = self.child_id()
+        offer = self.c["child"].get("offer", "summoner/freework")
+        project, workflow = offer.split("/")
+        # Layer 1: a request of this installation's, answered by the child.
+        request = self.scratch / "delegate.md"
+        request.write_text(
+            f"Installation-link check of the remade child (agdev-child, Omni Agent). Make the work one delegate node to the other "
+            f"installation: `type: delegate`, `instance: {child}`, `project: {project}`, `workflow: {workflow}`, `accepts: parent`. "
+            f"Its request: \"Report this installation's instance id, its release (`wfe version`) and `hostname`. {FOLLOW}\" "
+            f"Dispatch it (wfe delegate request), wait for the result in the foreground (wfe delegate show, every minute; never in the "
+            f"harness background), dispose it satisfied when it names those three facts, and put them in your report.\n")
+        out = self.wfe_parent("request", "freework", "--workspace", self.parent_workspace, "--request", str(request), "--requester", "Omni Agent",
+                              "--entrusted-by", "note:agdev-child-prove", "--receipt", f"agdev-child-{child}-{self.record['started']}")
+        parent_run = re.search(r"run (freework/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)", out).group(1)
+        self.record["parentRun"] = f"{self.parent_workspace} {parent_run}"
+        say(f"requested {parent_run} here (a delegate node to {child} {offer})")
+        # Layer 2: a worker of the child, on the child's VM under its own user (a check-only exception to one role per node).
+        wid, user = self.worker.get("id", "bw"), self.worker.get("user", "agdev-wk")
+        toml = f"{self.root}/config/instance.toml"
+        A = f"{self.root}/config/install/agdevctl --config {toml}"
+        self.ansible(self.guest, f"id {user} >/dev/null 2>&1 || useradd -m -s /bin/bash {user}; loginctl enable-linger {user}")
+        if not self.logged_in(user, self.claude_env()):
+            raise Stop(f"{user} has no working model login: run the login phase first")
+        self.ansible(self.guest, f"{A} worker remove {wid} --force >/dev/null 2>&1 || true; {A} worker add {wid} --label {shlex.quote(self.worker.get('label', wid))} "
+                                 f">/dev/null; install -o {user} -g {user} -m 0600 {self.root}/data/area/workers/{wid}.join.json /home/{user}/{wid}.join.json")
+        tools = {k: self.ansible(self.guest, f"grep -E '^{k} *=' {toml} | sed 's/.*= *\"//; s/\"//'").strip() for k in ("node", "uv", "claude")}
+        worker_toml = self.scratch / "worker.toml"
+        worker_toml.write_text(f"# The child's check worker (agdev-child). Inputs of agdevctl worker-host.\nunit = \"agdev-worker\"\nlabel = {json.dumps(self.worker.get('label', wid))}\n\n"
+                               f"[tools]\nnode = \"{tools['node']}\"\nuv = \"{tools['uv']}\"\nclaude = \"{tools['claude']}/claude\"\n")
+        self.ansible(self.guest, f"install -d -o {user} -g {user} /home/{user}/agdev-worker")
+        self.put(worker_toml, f"/home/{user}/agdev-worker/worker.toml", owner=user, mode="0644")
+        self.ansible(self.guest, f"cp {self.root}/config/install/agdevctl /home/{user}/agdevctl && chown {user}: /home/{user}/agdevctl; "
+                                 f"cd /home/{user} && sudo -u {user} -H env XDG_RUNTIME_DIR=/run/user/$(id -u {user}) python3 agdevctl worker-host install "
+                                 f"--input /home/{user}/agdev-worker/worker.toml --join {wid}.join.json && rm -f {wid}.join.json agdevctl", timeout=3600)
+        say(f"worker {wid} joined the child as {user}")
+        work = self.scratch / "work.md"
+        work.write_text("Worker check of the remade child (agdev-child, Omni Agent). Do the work as one node: run `hostname`, `whoami` and "
+                        "`readlink ~/agdev-worker/service/current`, and put the outputs in your report. " + FOLLOW + "\n")
+        self.put(work, "/tmp/agdev-child-work.md", owner="agdev-exec", mode="0644")
+        out = self.wfe_child("request", "freework", "--workspace", project, "--request", "/tmp/agdev-child-work.md", "--requester", "Omni Agent",
+                             "--entrusted-by", "note:agdev-child-prove", "--node", wid, "--receipt", f"agdev-child-worker-{child}-{self.record['started']}")
+        child_run = re.search(r"run (freework/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)", out).group(1)
+        self.record["childRun"] = f"{project} {child_run}"
+        say(f"requested {child_run} on the child, node {wid}")
+        deadline = time.monotonic() + 3600
+        done = {}
+        while len(done) < 2:
+            if time.monotonic() > deadline:
+                raise Stop(f"not ended within an hour: {done}")
+            time.sleep(30)
+            for key, show in (("parent", lambda: self.wfe_parent("run", "show", parent_run, "--workspace", self.parent_workspace, check=False)),
+                              ("child", lambda: self.wfe_child("run", "show", child_run, "--workspace", project, check=False))):
+                if key in done:
+                    continue
+                head = (show().splitlines() or [""])[0]
+                if not re.search(r"— (in-progress|not-started)", head):
+                    done[key] = head
+                    say(f"  {key}: {head}")
+        self.record["proved"] = done
+        if not all("completed" in v for v in done.values()):
+            raise Stop(f"a proof run did not complete: {done}")
+
+    def login_file(self, entry: str | None) -> Path:
+        """The inventory's copy (agdev-cred import keeps it in config/secrets/<id>)."""
+        return self.parent_root / "config" / "secrets" / (entry or "-")
+
+    # ---- import (double_layer_network p6): what p5 did by hand, from [import]
+    def import_(self) -> None:
+        if self.form == "member":
+            say("form member: nothing is imported; the routine does not make the child a member either "
+                "(wfe catalog cluster use, wfe nodes provider cluster on the child, by hand: docs/nodes.md)")
+            return
+        imp = self.imports
+        if not imp:
+            say("no [import] list: the child keeps what the installer seeded")
+            return
+        url = imp.get("catalog") or self.parent_catalog_url()
+        commit = imp.get("commit") or subprocess.run(["git", "ls-remote", url, "HEAD"], capture_output=True, text=True).stdout.split()[0]
+        by = imp.get("author", "Omni Agent")
+        self.record["import"] = {"catalog": url, "commit": commit}
+        # An older wfe does not know --whole and --dry-run of summon style and would ask the child's summoner for a
+        # proposal instead (seen in p6): refuse before calling it.
+        if "--whole" not in self.ansible(self.guest, f"cd /tmp && sudo -u agdev-exec -H {self.root}/data/area/bin/wfe summon help 2>&1", check=False):
+            raise Stop("the child's wfe does not know summon style --whole (its release predates double_layer_network p5); install a newer one")
+        # 1. The child's node templates move into its own catalog ("nodes": "catalog"); adoption needs that.
+        if '"nodes": "catalog"' not in self.ansible(self.guest, f"cat {self.root}/data/area/catalog.json"):
+            gen = json.loads(self.ansible(self.guest, f"cat {self.root}/data/area/node-catalog.json")).get("generation", 1)
+            self.wfe_child("nodes", "import", "--expect-generation", str(gen), "--by", by)
+        # 2. Templates, then shared workflows, as kept at that commit; a template the installer seeded and the
+        #    source holds differently is taken as the child's next revision (p5: present, cleanup).
+        def style() -> dict:
+            out = self.wfe_child("summon", "style", "--from", url, "--whole", "--dry-run", "--author", by, "--json")
+            got = json.loads(out[out.index("{"):])
+            if got.get("reading") != "whole" and "examples" not in got:
+                raise Stop(f"summon style --whole --dry-run answered something else: {out[:400]}")
+            return got
+        s = style()
+        want = imp.get("templates", "all")
+        templates = [e for e in s.get("examples", []) if want == "all" or e["template"] in want]
+        missing = [x for x in (want if want != "all" else []) if x not in {e["template"] for e in s.get("examples", [])}]
+        if missing:
+            raise Stop(f"the source catalog at {commit[:10]} has no template {missing}")
+        taken = []
+        for e in templates:
+            if e["state"] in ("same", "adopted"):
+                continue
+            if e["state"] == "unadoptable":
+                raise Stop(f"template {e['template']}: {e.get('words', 'unadoptable')}")
+            extra = ["--revise", str(e["local"]["revision"])] if isinstance(e.get("local"), dict) and e["local"].get("revision") else []
+            self.wfe_child("summon", "example", "--from", url, "--whole", e["template"], "--at", commit, *extra, "--author", by)
+            taken.append(f"{e['template']} r{e['revision']}" + (f" (as the child's next revision of {e['local']['revision']})" if extra else ""))
+        say("templates: " + (", ".join(taken) or "all the same already"))
+        wanted = imp.get("workflows", [])
+        if wanted:
+            s, taken = style(), []
+            have = {(w["kind"], w["id"]): w for w in s["workflows"]["examples"]}
+            for name in wanted:
+                kind, wid = name.split(":", 1) if ":" in name else ("workflow", name)
+                w = have.get((kind, wid))
+                if not w:
+                    raise Stop(f"the source catalog at {commit[:10]} has no {kind} {wid}")
+                if w["state"] in ("same", "adopted"):
+                    continue
+                if w["state"] == "unadoptable":
+                    raise Stop(f"{kind} {wid}: {w.get('words', 'unadoptable')}")
+                extra = ["--kind", "fragment"] if kind == "fragment" else []
+                if isinstance(w.get("local"), dict) and w["local"].get("revision"):
+                    extra += ["--revise", str(w["local"]["revision"])]
+                self.wfe_child("summon", "workflow-example", "--from", url, "--whole", wid, "--at", commit, *extra, "--author", by)
+                taken.append(f"{wid} r{w['revision']}")
+            say("shared workflows: " + (", ".join(taken) or "all the same already"))
+        # 3. Braindumps, each with what is below it.
+        if imp.get("braindumps"):
+            args = ["catalog", "braindump", "import", "--from", url, *imp["braindumps"], "--at", commit, "--author", by]
+            if imp.get("below", True):
+                args.append("--below")
+            out = self.wfe_child(*args, check=False).strip()
+            # A second run: the braindumps are the child's already (they differ only by the import record); kept.
+            if not out.startswith("Imported") and "are here already" not in out:
+                raise Stop(f"braindump import failed: {out[:600]}")
+            say("braindumps: " + (out.splitlines()[0] if out.startswith("Imported") else "here already; kept"))
+        # 4. Support projects: entries of the child's plan at their commits, grounds the child's catalog head.
+        projects = imp.get("projects", [])
+        if projects:
+            shown = self.wfe_child("catalog", "plan", "show", self.slug, "--json", check=False)
+            shown = json.loads(shown[shown.index("{"):])
+            text = self.plan_with(shown["text"], projects, shown.get("head") or "")
+            local = self.scratch / "plan.yaml"
+            local.write_text(text)
+            self.put(local, "/tmp/agdev-child-plan.yaml", owner="agdev-exec", mode="0644")
+            self.wfe_child("catalog", "plan", "check", "/tmp/agdev-child-plan.yaml")
+            self.wfe_child("catalog", "plan", "put", "/tmp/agdev-child-plan.yaml", "--author", by, "--message", f"Support projects imported from {url} (agdev-child)")
+            self.ansible(self.guest, "rm -f /tmp/agdev-child-plan.yaml")
+            toml = f"{self.root}/config/instance.toml"
+            self.ansible(self.guest, f"{self.root}/config/install/agdevctl --config {toml} bootstrap-projects", timeout=3600)
+            say("projects: " + ", ".join(f"{p['project']}@{p['commit'][:7]}" for p in projects))
+        # 5. Followed copies (update_from_parent p1): the child's repositories named by [import] follow (name patterns)
+        # whose upstream is this installation follow it from now on; their home stays here.
+        patterns = imp.get("follow", [])
+        if patterns:
+            import fnmatch
+            reg = json.loads(self.ansible(self.guest, f"cat {self.root}/data/area/registry.json"))
+            base = json.loads((self.parent_area / "gitea.json").read_text())["url"].rstrip("/")
+            followed = []
+            for r in reg.get("repositories", []):
+                name, up = r["gitea"]["name"], r.get("upstream") or {}
+                if any(fnmatch.fnmatch(name, p) for p in patterns) and str(up.get("url", "")).startswith(base + "/"):
+                    self.wfe_child("summon", "follow", f"{r['gitea']['owner']}/{name}")
+                    followed.append(name)
+            say("followed copies: " + (", ".join(followed) or f"none matched {patterns}"))
+        # 6. Support projects with follow = "merge" (update_from_parent p2): the project's root repository keeps its
+        # own history (the child's runs) and merges this installation's main by itself when the merge is clean.
+        merging = [p for p in projects if p.get("follow") == "merge" and not p.get("shared")]
+        if merging:
+            reg = json.loads(self.ansible(self.guest, f"cat {self.root}/data/area/registry.json"))
+            roots = {x["id"]: x["root"] for x in reg.get("projects", [])}
+            repos = {f"gitea:{r['gitea']['id']}": r for r in reg.get("repositories", [])}   # registry.json keys a repository by its Gitea id
+            done = []
+            for p in merging:
+                r = repos.get(roots.get(p["project"], ""))
+                if not r:
+                    raise Stop(f"project {p['project']} has no root repository on the child; it cannot follow")
+                self.wfe_child("summon", "follow", f"{r['gitea']['owner']}/{r['gitea']['name']}", "--from", p["source"], "--merge")
+                done.append(p["project"])
+            say("projects merging this installation's main: " + ", ".join(done))
+        say("not imported: manifests (a person accepts each on the child) and the work of the child's own projects")
+
+    def parent_catalog_url(self) -> str:
+        cat = json.loads((self.parent_area / "catalog.json").read_text())["repository"]
+        gitea = json.loads((self.parent_area / "gitea.json").read_text())
+        return f"{gitea['url'].rstrip('/')}/{cat['owner']}/{cat['name']}.git"
+
+    @staticmethod
+    def plan_with(text: str, projects: list[dict], head: str) -> str:
+        """The child's plan with the listed projects as summoned entries (each replacing an entry of the same id)."""
+        ids = {p["project"] for p in projects}
+        lines, out, skip = text.splitlines(), [], False
+        for line in lines:
+            m = re.match(r"^  - project: *(\S+)", line)
+            if m:
+                skip = m.group(1) in ids
+            elif skip and not line.startswith("    "):
+                skip = False
+            if skip:
+                continue
+            if head and re.match(r"^grounds:", line):
+                line = f"grounds: {head}"
+            out.append(line)
+        if head and not any(l.startswith("grounds:") for l in out):
+            at = next(i for i, l in enumerate(out) if l.startswith("entries:"))
+            out.insert(at, f"grounds: {head}")
+        q = json.dumps
+        for p in projects:
+            out += [f"  - project: {p['project']}", f"    source: {q(p['source'])}", f"    commit: {p['commit']}",
+                    f"    because: [{', '.join(q(b) for b in p.get('because', []))}]"]
+            if p.get("roles"):
+                out.append("    roles: {" + ", ".join(f"{k}: {v if isinstance(v, str) else str(v).lower()}" for k, v in p["roles"].items()) + "}")
+            out += [f"    state: {'shared' if p.get('shared') else 'summoned'}", f"    note: {q(p.get('note', 'Imported by agdev-child from the parent at an exact commit.'))}"]
+        return "\n".join(out) + "\n"
+
+
+
+# A fresh child has no warden (no recovery role): a run whose agent leaves a node of the workflow behind stays
+# interrupted (seen in the first remake: the talk node skipped on a request that looked like a lookup).
+FOLLOW = ("Go through this workflow's nodes as its brief says, in order (the talk node first, then the graph, the work, the final "
+          "report), so the run ends completed; a short request is no reason to skip one.")
+
+GUEST_INSTALL = r'''#!/bin/bash
+# docs/install.md "From GitHub, on a new Linux host", as written, from the parent's source (agdev-child).
+set -euo pipefail
+SRC=$1 COMMIT=$2 SLUG=$3 ROOT=$4 HOST=$5 OWNER=$6 TZ_=$7 NAME=$8 PERSON=$9 OWNER_FULL=${10} OWNER_EMAIL=${11}
+trap 'echo $? > /root/agdev-child-install.status' EXIT
+part() { echo "@@part $1 $(date +%s)"; }
+U=$(getent passwd 1000 | cut -d: -f1)
+part clone
+rm -rf /home/$U/agdev
+sudo -u $U git clone -q "$SRC" /home/$U/agdev
+cd /home/$U/agdev && sudo -u $U git checkout -q "$COMMIT"
+part prepare-host
+install/prepare-host
+part bundles
+mkdir -p "$ROOT/config"
+install/make-bundles --core . --core-ref "$COMMIT" --out "$ROOT/bundles"   # the commit asked for becomes main, not the source's main
+cp install/instance.example.toml "$ROOT/config/instance.toml"
+python3 - "$ROOT/config/instance.toml" "$SLUG" "$ROOT" "$HOST" "$OWNER" "$TZ_" "$NAME" "$PERSON" "$OWNER_FULL" "$OWNER_EMAIL" <<'PY'
+import re, sys
+path, slug, root, host, owner, tz, name, person, owner_full, owner_email = sys.argv[1:]
+t = open(path).read()
+def key(section, k, v):
+    global t
+    s = re.search(rf"^\[{re.escape(section)}\][^\n]*\n((?:(?!\[)[^\n]*\n)*)", t, re.M) if section else None
+    lo, hi = (s.start(1), s.end(1)) if s else (0, (re.search(r"^\[", t, re.M) or re.compile("$").search(t)).start())
+    body = t[lo:hi]
+    body, n = re.subn(rf'^{k} *=[^\n]*', f'{k} = "{v}"', body, count=1, flags=re.M)
+    if not n:
+        raise SystemExit(f"{section}.{k} not in the example")
+    t = t[:lo] + body + t[hi:]
+key("", "slug", slug); key("", "root", root); key("", "public_host", host)
+key("owner", "name", owner); key("owner", "full_name", owner_full); key("owner", "email", owner_email)
+key("execution", "timezone", tz); key("display", "name", name)
+# the installation's one person (conversations.json "person"), the parent's by default (expo p1 ex3)
+t = re.sub(r'^(\[owner\][^\n]*\n)', lambda m: m.group(1) + f'person = "{person}"\n', t, count=1, flags=re.M)
+open(path, "w").write(t)
+PY
+part init
+C="$ROOT/config/instance.toml"
+install/agdevctl --config "$C" init
+A="$ROOT/config/install/agdevctl --config $C"
+part infra
+$A up infra
+part gitea
+$A provision-gitea
+$A import-sources
+$A area-init
+part activate
+$A activate main
+part lifecycle
+$A install-lifecycle
+part status
+$A status
+part done
+'''
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--input", required=True, help="the child's inputs (child.toml)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    remake = sub.add_parser("remake")
+    remake.add_argument("--from", dest="snapshot", default="clean")
+    remake.add_argument("--phases", default=",".join(PHASES), help=f"comma-separated, in order (default all: {','.join(PHASES)})")
+    remake.add_argument("--release", help="the commit to install (default: this installation's active release)")
+    sub.add_parser("status")
+    args = parser.parse_args()
+    ch = Child(Path(os.path.expanduser(args.input)))
+    if args.command == "status":
+        print(ch.qm("listsnapshot", str(ch.vmid)))
+        print(ch.ansible(ch.guest, f"cat {ch.root}/config/instance-id 2>/dev/null || echo 'no installation'; "
+                                   f"curl -s -m 5 http://127.0.0.1:{ch.web}/wfe/api/version || true", check=False))
+        return 0
+    phases = [p for p in args.phases.split(",") if p]
+    unknown = [p for p in phases if p not in PHASES]
+    if unknown:
+        raise SystemExit(f"unknown phases {unknown}; known: {PHASES}")
+    record_dir = ch.parent_root / "data" / "state" / "child"
+    record_dir.mkdir(parents=True, exist_ok=True)
+    record_file = record_dir / f"remake-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+    ch.record["phasesAsked"], ch.record["from"] = phases, args.snapshot
+    ch.release = args.release
+    code = 0
+    try:
+        for phase in phases:
+            t = time.monotonic()
+            say(f"== {phase}")
+            {"rollback": lambda: ch.rollback(args.snapshot), "install": ch.install, "login": ch.restore_login, "projects": ch.projects,
+             "link": ch.link, "prove": ch.prove, "import": ch.import_}[phase]()
+            ch.record["phases"][phase] = round((time.monotonic() - t) / 60, 1)
+            say(f"{phase}: {ch.record['phases'][phase]} min")
+    except Stop as stop:
+        ch.record["stopped"] = {"phase": phase, "reason": str(stop)}
+        print(f"agdev-child: stopped in {phase}: {stop}", file=sys.stderr)
+        code = 1
+    finally:
+        ch.record["ended"] = now()
+        record_file.write_text(json.dumps(ch.record, indent=1) + "\n")
+        for f in ch.scratch.iterdir():
+            f.unlink()
+        ch.scratch.rmdir()
+        say(f"record: {record_file}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

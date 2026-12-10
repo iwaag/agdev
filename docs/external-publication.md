@@ -99,6 +99,22 @@ because = "rule:runs-suggest-publish"
 path = "devdocs/runs/freework/run-012"
 because = "answer:publisher/publish/run-031"
 
+[[node]]                                   # a catalog's node template as a public example (bd-to-wfnode p3)
+id = "prestudy"
+revision = 2                               # the template revision whose public text was reviewed
+because = "owner:iwaag"
+include = []                               # optional: "target", "knowledge" (left out otherwise)
+[node.wording]                             # optional: reviewed public wording for that revision
+description = "…"                          # name, description, expectation or expectations
+
+[[workflow]]                               # a catalog's shared workflow as a public example (general_workflow p5)
+id = "freework"                            # [[fragment]] the same, for workflows/fragments/<id>.yaml
+revision = 3                               # the revision whose public text was reviewed
+because = "owner:iwaag"
+[workflow.wording]                         # optional: reviewed public wording for that revision
+"nodes.talk.description" = "…"             # name, intent, nodes.<id>.name|description|note,
+                                           # parameters.<name>.description|default
+
 [runs]
 judged = "<source commit>"                 # how far the publisher judged the runs
 ```
@@ -302,6 +318,47 @@ is); `source.commit` is dropped (an internal commit), `adopted.by` becomes the d
 account. Nothing says that rules were left out. It takes no `[[file.edit]]` (code `contract`): no
 agent edits it, so it cannot be stale. `wfe catalog publication status` prints which rules are
 public and why the others are not.
+
+**A braindump's attachments follow its tag rules (attach_to_braindump p1).** In a catalog, a
+`never-publish` tag rule refuses (code `rule`) not only the `braindump.md` and `review.md` of a
+braindump tagged so, but each of its registered attachments (`metadata.yaml` `attachments`) that a
+`[[file]]` or a `[[tree]]` selects, alone or with the text. A selected `braindump.md` that links to
+one of its attachments the contract leaves out is a `notice` on stderr and in the `build` report
+(`notices`): reported, never refused.
+
+**A catalog's node templates are published as derived examples (bd-to-wfnode p3).** The internal
+`node-catalog.json` is never published: a `[[tree]]` or `[[file]]` that selects it, or writes below
+`node-examples/`, refuses `build` (code `contract`). Each `[[node]]` instead derives one file,
+`node-examples/<id>.json` (`ag.node-example.v1`: `template`, `revision`, `content`, and `cited` only for a
+grounding braindump the same candidate selects), from the template at the pinned revision. The content is the
+portable template (name, type, description, expectation, appearance, expectations, example), with the reviewed
+`wording` replacing fields and `target` or `knowledge` only when `include` names them. Authors, dates, origin,
+grounds' commits, adopters, retired ids and the list of other templates are never in it. A template whose revision
+is no longer the `[[node]]`'s `revision`, or that was retired, refuses the build: its public text is read again
+before it moves on. The searches cover the derived file, and a node example is also searched for references a
+reader cannot resolve (`repo:<owner>/<name>`, `shared://…`, labelled `internal-ref:<match>`; an `[[allow]]` can
+record why). Adding a `[[node]]` is a scope change (group *node examples*) even when other examples are already
+public; a new revision of an answered one is not (read the delta). A `[[local]]` at `node-examples/<id>.json`
+keeps it out. `facts` gives each example's public text, the file as last published and whether it is new,
+changed or unchanged; the Catalog page shows them under *Node examples*. Importing them is
+`wfe summon style` (`workflow_editor/docs/mycatalog.md`, *Importing a development style*).
+
+**Shared workflows and fragments are published the same way (general_workflow p5).** The internal
+`workflows/` is never selected itself: a `[[tree]]` or `[[file]]` that selects it, or writes below
+`workflow-examples/`, refuses `build` (code `contract`). Each `[[workflow]]` derives
+`workflow-examples/<id>.yaml`, each `[[fragment]]` `workflow-examples/fragments/<id>.yaml`
+(`ag.workflow-example.v1`: `kind`, `id`, `revision`, `requires`, `cited` only for a grounding braindump the
+same candidate selects, and `definition`: the stored file without `grounds`, with the reviewed `wording`).
+`requires` lists every node template and fragment it names (its nodes, and its positions' `replace` nodes),
+each at its present revision. The build stops, naming the reason, when: the present revision is not the
+selected one; a required template or fragment has no `[[node]]` or `[[fragment]]` at that revision; a top-level
+guide is of a project this candidate does not publish (`projects.yaml`, minus projects kept private); any text
+(intent, a node's, a position's `with` or `replace`, a parameter's description or default) holds a `repo:` or
+`shared://<share>/…` reference, a forbidden word, or the name of a project kept private. A bare mention of the
+scheme (`shared:// references`) names no share and is not refused. Adding one is a scope change of its own group
+(*workflow examples*); a new revision of an answered one is a delta. `facts` gives each one's public text and
+change; the Catalog page shows them under *Workflow examples*, and the page *Shared workflows* (`#/shared`)
+marks the rows *published rN* (or *published r2 · now r3*) with a section *Published* on the item's page.
 
 **The catalog as a target.** The publisher's target `mycatalog` is the owner's catalog, published
 from the folder `wfe catalog publication status` names; its owning agent is the summoner (workflow

@@ -19,6 +19,7 @@ import {
 import { listRuns } from './runs.ts'
 import { RequestError, Workspace } from './workspace.ts'
 import { parseProject } from './yamlDoc.ts'
+import { giteaOf } from './remotes.ts'
 import { layoutOf, sourceRootOf, SOURCE_DIR } from './layout.ts'
 import { beginEnvelope, clearPartialSource, finishEnvelope } from './provision.ts'
 
@@ -142,15 +143,16 @@ export async function registerGiteaProject(ctx: AgdevContext, owner: string, nam
 // Clones a registered project, with its submodules, into the project root (server/placement.ts) and
 // registers the clone as a workspace. Never reuses or overwrites a folder.
 export async function obtainWorkspace(ctx: AgdevContext, projectId: string, env: Record<string, string> = {}): Promise<AgdevResult> {
-  const g = needGitea(ctx)
   const reg = await loadRegistry(ctx.registryFile)
   const project = reg.projects.find(p => p.id === projectId)
   if (!project) throw new RequestError(404, `project "${projectId}" is not registered`)
   const entry = reg.repositories.find(r => r.key === project.root)!
+  // shared_remote p1: a root on a shared remote is cloned from there.
+  const g = giteaOf(needGitea(ctx), entry)
   const boundary = await loadBoundary(ctx.registryFile, ctx.area)
-  assertNotRetired(retiredById(boundary, entry.gitea.id), `Obtaining a workspace of "${projectId}"`)
+  if (!entry.gitea.origin) assertNotRetired(retiredById(boundary, entry.gitea.id), `Obtaining a workspace of "${projectId}"`)
   const repo = await wrapGitea(() => g.repoById(entry.gitea.id))
-  if (!repo) throw new RequestError(409, `the root repository of ${projectId} (Gitea id ${entry.gitea.id}, registered as ${entry.gitea.owner}/${entry.gitea.name}) no longer exists on Gitea`)
+  if (!repo) throw new RequestError(409, `the root repository of ${projectId} (Gitea id ${entry.gitea.id}, registered as ${entry.gitea.owner}/${entry.gitea.name}) no longer exists on ${g.url}`)
   const root = await projectRoot(ctx.area, `Obtaining a workspace of "${projectId}"`)
   // The folder: pj-<id>, else the next free pj-<id>-<n>. An envelope this
   // project's provisioning left unfinished is continued, never doubled.
@@ -192,6 +194,7 @@ export async function addSharedRepository(ctx: AgdevContext, ws: Workspace, key:
   const entry = reg.repositories.find(r => r.key === key)
   if (!entry) throw new RequestError(404, `${key} is not a registered repository`)
   if (entry.category === 'root') throw new RequestError(400, 'a project root cannot be added as a submodule')
+  if (entry.gitea.origin) throw new RequestError(409, `${entry.gitea.owner}/${entry.gitea.name} is on the shared remote ${entry.gitea.origin}; add it there, beside the project root, with git (a relative URL)`)
   assertNotRetired(retiredById(await loadBoundary(ctx.registryFile, ctx.area), entry.gitea.id), `Adding ${entry.gitea.owner}/${entry.gitea.name} to ${ws.reg.id}`)
   const path = normalizeRepoPath(rawPath)
   if (!path || path === '.') throw new RequestError(400, `"${rawPath}" is not a project-relative path`)
@@ -227,6 +230,30 @@ async function workspaceView(w: Registration, boundary: Boundary): Promise<Dashb
   return view
 }
 
+// Gitea's view of the registered repositories (name, default branch, description), by registry key.
+// Asking Gitea for each on every dashboard was 1.2 s of a 2.5 s answer that Home asks for every 20 s
+// (smoother_wfe p2). The last observation answers; one older than 15 s is renewed in the background,
+// one older than 5 minutes (or absent, or an error) is asked for now.
+const giteaSeen = new Map<string, { at: number; value: GiteaRepo | null }>()
+const giteaRenewing = new Set<string>()
+async function giteaObservations(local: Gitea, repositories: RepoEntry[]): Promise<Map<string, GiteaRepo | null | Error>> {
+  const out = new Map<string, GiteaRepo | null | Error>()
+  const now = Date.now()
+  // shared_remote p1: a repository on a shared remote is asked of that Gitea.
+  const ask = async (r: RepoEntry) => { const g = giteaOf(local, r); const value = await g.repoById(r.gitea.id); giteaSeen.set(`${local.url}\0${r.key}`, { at: Date.now(), value }); return value }
+  await Promise.all(repositories.map(async r => {
+    const k = `${local.url}\0${r.key}`
+    const held = giteaSeen.get(k)
+    if (held && now - held.at < 300_000) {
+      out.set(r.key, held.value)
+      if (now - held.at > 15_000 && !giteaRenewing.has(k)) { giteaRenewing.add(k); void ask(r).catch(() => giteaSeen.delete(k)).finally(() => giteaRenewing.delete(k)) }
+      return
+    }
+    try { out.set(r.key, await ask(r)) } catch (e) { out.set(r.key, e as Error) }
+  }))
+  return out
+}
+
 export async function dashboard(ctx: AgdevContext): Promise<DashboardResponse> {
   const at = new Date().toISOString()
   const reg: Registry = await loadRegistry(ctx.registryFile) // a broken registry is an error, never an empty list
@@ -245,9 +272,7 @@ export async function dashboard(ctx: AgdevContext): Promise<DashboardResponse> {
   if (g) {
     try { await g.login() } catch (e) { out.gitea = { state: 'unreachable', url: g.url, owner: g.owner, error: (e as Error).message } }
     if (out.gitea.state === 'ok') {
-      await Promise.all(reg.repositories.map(async r => {
-        try { observed.set(r.key, await g.repoById(r.gitea.id)) } catch (e) { observed.set(r.key, e as Error) }
-      }))
+      for (const [k, v] of await giteaObservations(g, reg.repositories)) observed.set(k, v)
     }
   }
   const nameOf = (r: RepoEntry) => { const o = observed.get(r.key); return o && !(o instanceof Error) ? { owner: o.owner, name: o.name } : r.gitea }
@@ -259,7 +284,7 @@ export async function dashboard(ctx: AgdevContext): Promise<DashboardResponse> {
     const rootObs = observed.get(p.root)
     const view: DashboardProject = {
       id: p.id,
-      root: { key: p.root, ...(rootObs && !(rootObs instanceof Error) ? { fullName: rootObs.fullName, htmlUrl: rootObs.htmlUrl } : { fullName: `${rootEntry.gitea.owner}/${rootEntry.gitea.name}`, error: rootObs instanceof Error ? rootObs.message : rootObs === null ? 'missing on Gitea' : out.gitea.state !== 'ok' ? 'Gitea not read' : undefined }) },
+      root: { key: p.root, ...(rootEntry.gitea.origin ? { remote: { url: giteaOf(g!, rootEntry).cloneUrl(rootEntry.gitea.owner, rootEntry.gitea.name), branch: rootObs && !(rootObs instanceof Error) ? rootObs.defaultBranch : 'main' } } : {}), ...(rootObs && !(rootObs instanceof Error) ? { fullName: rootObs.fullName, htmlUrl: rootObs.htmlUrl } : { fullName: `${rootEntry.gitea.owner}/${rootEntry.gitea.name}`, error: rootObs instanceof Error ? rootObs.message : rootObs === null ? 'missing on Gitea' : out.gitea.state !== 'ok' ? 'Gitea not read' : undefined }) },
       definition: { source: '', at },
       workspaces: await Promise.all(reg.workspaces.filter(w => w.project === p.id).map(wsView)),
     }
@@ -274,7 +299,7 @@ export async function dashboard(ctx: AgdevContext): Promise<DashboardResponse> {
         if (read.project) { view.name = read.project.name; view.intent = read.project.intent; view.devdocs = read.project.devdocs } else source.error = read.problem?.message
         modules = await readFile(await inside(sourceRootOf(ws.path), '.gitmodules'), 'utf8').catch(() => '')
       } else if (g && out.gitea.state === 'ok' && rootObs && !(rootObs instanceof Error)) {
-        const read = await g.readFiles(rootObs.owner, rootObs.name, rootObs.defaultBranch, ['project.yaml', '.gitmodules'], cacheDir(ctx))
+        const read = await giteaOf(g, rootEntry).readFiles(rootObs.owner, rootObs.name, rootObs.defaultBranch, ['project.yaml', '.gitmodules'], join(cacheDir(ctx), rootEntry.gitea.origin ? rootEntry.key.replace(/[^A-Za-z0-9._@-]+/g, '_') : ''))
         source = { source: `gitea ${rootObs.fullName}@${read.commit ? read.commit.slice(0, 10) : `${rootObs.defaultBranch} (no commits)`}`, at }
         const text = read.files['project.yaml']
         const parsed = text === null ? null : parseProject(text)
@@ -288,10 +313,10 @@ export async function dashboard(ctx: AgdevContext): Promise<DashboardResponse> {
     if (modules === null) {
       for (const r of reg.repositories) unknown.set(r.key, [...(unknown.get(r.key) ?? []), { project: p.id, error: source.error ?? 'not read' }])
     } else {
-      const base = { giteaUrl: g?.url ?? '', ...nameOf(rootEntry) }
+      const base = { giteaUrl: rootEntry.gitea.origin ?? g?.url ?? '', ...nameOf(rootEntry) }
       for (const m of gitmodules(modules)) {
         const target = repoOfUrl(m.url, base)
-        const hit = target && reg.repositories.find(r => { const n = nameOf(r); return n.owner === target.owner && n.name === target.name })
+        const hit = target && reg.repositories.find(r => { const n = nameOf(r); return n.owner === target.owner && n.name === target.name && (r.gitea.origin ?? '') === (rootEntry.gitea.origin ?? '') })
         if (hit) uses.set(hit.key, [...(uses.get(hit.key) ?? []), { project: p.id, path: normalizeRepoPath(m.path) ?? m.path, source: source.source, at }])
       }
     }
@@ -304,7 +329,7 @@ export async function dashboard(ctx: AgdevContext): Promise<DashboardResponse> {
       : o === null ? { state: 'missing', at }
         : o ? { state: o.owner === r.gitea.owner && o.name === r.gitea.name ? 'ok' : 'renamed', fullName: o.fullName, htmlUrl: o.htmlUrl, description: o.description, empty: o.empty, at }
           : { state: 'unknown', error: out.gitea.error ?? out.gitea.state, at }
-    out.repositories.push({ key: r.key, category: r.category, description: r.description || gitea.description || '', registered: { owner: r.gitea.owner, name: r.gitea.name }, gitea, usedBy: uses.get(r.key) ?? [], usageUnknown: unknown.get(r.key) ?? [] })
+    out.repositories.push({ key: r.key, category: r.category, description: r.description || gitea.description || '', registered: { owner: r.gitea.owner, name: r.gitea.name }, ...(r.gitea.origin && g ? { remote: { url: giteaOf(g, r).cloneUrl(r.gitea.owner, r.gitea.name), branch: o && !(o instanceof Error) ? o.defaultBranch : 'main' } } : {}), gitea, usedBy: uses.get(r.key) ?? [], usageUnknown: unknown.get(r.key) ?? [] })
   }
   out.unlinkedWorkspaces = await Promise.all(reg.workspaces.filter(w => !w.project || !reg.projects.some(p => p.id === w.project)).map(wsView))
   return out

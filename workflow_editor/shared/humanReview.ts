@@ -89,6 +89,12 @@ export interface ReviewRound {
   responsible: string // the agent the outcome goes back to
   reviewer: string | null // the person it waits for
   subjects: ReviewSubject[]
+  // workflow_oriented p3: the drafts this round presented, by hash (wfe review prepare --draft): a put of a
+  // shared workflow from make-workflow is accepted only for the text the person approved (server/sharedGuard.ts).
+  drafts?: { path: string; sha256: string; bytes: number; id?: string; kind?: 'workflow' | 'fragment' }[]
+  // workflow_oriented p3 ex2: the project the round names as where the presented workflow is tried
+  // (wfe review prepare --trial): a reference there is written by the service only for it.
+  trial?: string
   state: ReviewState
   starts: { n: number; at: string; by: string; via: string; seq: number }[]
   serving: SubjectServing[] // latest per subject
@@ -133,8 +139,8 @@ export function startedInstances(r: Pick<ReviewRound, 'serving' | 'cleanup'>): S
   const done = new Set((r.cleanup?.results ?? []).filter(c => c.status === 'stopped' || c.status === 'kept').map(c => c.instance))
   return r.serving.filter(x => x.status === 'available' && x.instance && x.mode === 'started' && !done.has(x.instance))
 }
-// The rounds that still name a presentation of a given run (for retention
-// and for assessments): open, approved with cleanup owed, or handed to the agent.
+// The rounds that still name a presentation of a given run (for a run's
+// deletion and for assessments): open, approved with cleanup owed, or handed to the agent.
 export function roundsUsing(s: { reviews?: Record<string, ReviewRound> }, owner: { project: string; createdAs?: string; workflow: string; run: string }, presentation?: string): ReviewRound[] {
   return Object.values(s.reviews ?? {}).filter(r => r.state !== 'complete' && r.state !== 'cancelled' && !(r.state === 'changes-requested' && r.cleanup?.state === 'done')
     && r.subjects.some(x => (x.project === owner.project || x.project === owner.createdAs) && x.workflow === owner.workflow && x.run === owner.run && (!presentation || x.presentation === presentation)))

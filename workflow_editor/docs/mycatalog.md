@@ -82,12 +82,16 @@ mycatalog/
   projects.yaml                               # ag.projects.v1: the projects this user shares
   braindumps/episodes/<path>/braindump.md     # free text
   braindumps/episodes/<path>/review.md        # free text, optional
-  braindumps/episodes/<path>/metadata.yaml    # ag.braindump-metadata.v1: optional tags
+  braindumps/episodes/<path>/metadata.yaml    # ag.braindump-metadata.v1: optional tags and attachments
+  braindumps/episodes/<path>/<file>           # an attachment metadata.yaml lists (a photo, a recording, a text), as its bytes
   braindumps/archive/<date>/<path>/…          # archived braindumps with their reviews; README.md lists them. Not read
   challenges/<id>/…                           # the owner's challenges (challenges.md in these docs)
   challenges.md                               # the index of what is not yet real: braindumps and challenges
   preferences/<name>.md                       # free text: how the owner wants work done; given to every run
   summonplans/<name>.yaml                     # ag.summonplan.v1; one per installation or style
+  node-catalog.json                           # ag.node-catalog.v1: the owner's workflow node templates and their grounds (optional, bd-to-wfnode p1)
+  workflows/<id>.yaml                         # ag.shared-workflow.v1: workflows of no project, every project's or referred to (general_workflow p1, shared-workflows.md)
+  workflows/fragments/<id>.yaml               # ag.shared-workflow.v1: parts of a graph put into runs at a position (standard-work)
   publication/                                # what the published part holds (optional)
   README.md
 ```
@@ -105,7 +109,8 @@ fail clearly instead of misreading.
 
 **Any `braindump.md` under `braindumps/episodes/`, at any depth, is a
 braindump. Its folder path below `braindumps/episodes/` is its identity. A
-`review.md` beside it is its review. Every other file there is the owner's
+`review.md` beside it is its review. A file its `metadata.yaml` lists under
+`attachments` is its attachment. Every other file there is the owner's
 and is not read.**
 
 - An episode is a thought, or thoughts the owner grouped as they like:
@@ -195,6 +200,77 @@ tags: [mybraindump, style]
   (one commit in the owner's name, its message naming the proposal and the proposer) or dismisses
   it. A proposal made before the braindump or its tags changed is **stale**: shown, never applied.
 
+### Attachments (attach_to_braindump p1)
+
+A braindump may hold **files beside its text**: a photo, a recording, a video, a text file. They
+are stored as their bytes in the braindump's own folder, so Gitea and an ordinary checkout show
+them, and the text links to them with a standard relative link.
+
+```text
+braindumps/episodes/calm-mornings/
+  braindump.md          # … the window at 6 am ([sketch.png](./sketch.png)) …
+  metadata.yaml         # attachments: [sketch.png, notes.txt]
+  sketch.png
+  notes.txt
+  scratch.txt           # not listed: the owner's, as before
+```
+
+```yaml
+schema: ag.braindump-metadata.v1
+tags: [desire]
+attachments: [sketch.png, notes.txt]
+```
+
+- **The list decides.** A file is an attachment when `metadata.yaml` `attachments` names it. Every
+  other file of the folder stays the owner's and is not read, as before; folders below it are
+  other braindumps, and each nested braindump lists its own files. The same layout can be written
+  directly in Git: add the file and its name to the list.
+- **A name** is one filename (NFC, trimmed): no `/` or `\`, not hidden (`.x`), no control
+  character, at most 200 bytes, and not a file the catalog keeps itself (`braindump.md`,
+  `review.md`, `metadata.yaml`, `README.md`, `.gitkeep`, compared without case). Japanese names
+  and spaces are fine. A name that breaks this is left out of the list with a note
+  (`metadata.problem`). Adding a file whose name is already an entry of the folder (a file or a
+  folder) is refused.
+- **Only regular files.** A listed name that is a symbolic link or a folder is not read; a listed
+  file that is not there (removed by a Git edit) is still shown, by its name, as missing.
+- **Tags and attachments are kept together.** Setting tags keeps the list; changing the list keeps
+  the tags and any other key of the file.
+- **Limits** (`shared/catalog.ts`): 64 files per braindump, 32 MiB per file.
+- **Publication.** An attachment is published only when `publication/github.toml` selects it, as
+  any file ([[file]], or a [[tree]] of the folder: *Add to the public list* takes the folder's own
+  files, attachments included). A `never-publish` tag rule covers the braindump's registered
+  attachments too: `wfe catalog publication check` and the publication tool refuse each one that
+  is selected, alone or by a tree. A selected braindump whose text links to one of its attachments
+  that is not selected is reported (`omitted` in the check, a `notice` from the tool), not refused:
+  the owner decides whether to include it.
+- **Writing them.** Files reach the catalog through the draft of the text (*Drafts*): each file
+  added to a draft is staged beside it, outside Git (`<draft>/files/<sha256>`), and recorded in the
+  draft's revision with its name, size and hash; taking one off is a new revision too, so a
+  reload, a removal and a retry keep the chosen set. A draft of a change (*Edit*) starts with the
+  braindump's own files and the list as it was read (`ofAttachments`). Registering writes the body,
+  `metadata.yaml` and the newly added files in **one commit** in the owner's name; a file taken off
+  an edit is removed from the folder. Under the catalog's lock the writer refuses a new file whose
+  name is already an entry of the folder (409 `attachment-taken`) and an edit whose braindump's
+  attachments changed since they were read (409 `changed`); a refused registration leaves the
+  draft as it was. The receipt names every file with its hash, and a retry checks them against the
+  recovered commit before the draft is marked registered. An edit that changes only the files is a
+  change too. Removing the draft removes its staged files.
+- **On the Catalog page.** *Attach files…* under the field (or dropping files on it) adds them to
+  the text being written, for a new braindump and for *Edit* alike. They are listed under the text
+  with a small preview: an image, the browser's audio or video controls, the first lines of a text;
+  any other file by its name with a download link. **Insert reference** writes a standard relative
+  link at the cursor (selected words become its label) and the text is saved as usual:
+  `sketch.png` gives `[sketch.png](./sketch.png)`; `メモ [1] (案).txt` gives
+  `[メモ \[1\] (案).txt](./%E3%83%A1%E3%83%A2%20%5B1%5D%20%28%E6%A1%88%29.txt)` (the target
+  percent-encoded, brackets in the label escaped), which the page and Gitea both follow. Adding a
+  file writes nothing in the text: the wording is the author's. An opened card lists its
+  attachments the same way, previews read when it is opened; a link in its text or review to one
+  of them opens the file at the revision the card shows (`?at=<commit>`), and Gitea follows the
+  same relative link in its own view.
+- `GET api/catalog/braindumps/<path>` and every listing carry `attachments`: `{name, path, kind,
+  present, size?, problem?}` (`kind`: image, audio, video, text or other, by extension). `wfe
+  catalog braindump show` prints them.
+
 ### Drafts (p6 ex1)
 
 A **draft** is the owner's text before it is a braindump: written freely, without choosing a path,
@@ -283,8 +359,10 @@ A **link** is one item of a `because`: this braindump is a ground of that projec
 suggested by the summoner and agreed by the owner; nothing else writes them but a person editing
 the plan (and `propose`, when it adds a project).
 
-1. Write braindumps. The page then shows, under *Braindumps and projects*: *N braindumps have no
-   suggested links yet:* **Suggest links** (or ask for it in the field).
+1. Write braindumps. The *Braindumps* list then starts with *N braindumps have no suggested links
+   yet:* **Suggest links (N)** (or ask for it in the field). The request covers the whole catalog,
+   also while a tag filter shows only some cards. Detail keeps **Suggest links again** there, with
+   the last suggestion's commit, run and counts, after every link has been answered.
 2. The summoner's workflow `ground` reads the whole catalog at one commit and, for every project
    of this installation's plan and of `projects.yaml`, suggests the braindumps that ground it,
    each with the sentences of the braindump that say so; links that exist and that it would drop,
@@ -293,18 +371,21 @@ the plan (and `propose`, when it adds a project).
    catalog links suggest`, kept outside Git (`<area>/.local/catalog-links.json`) with the commit
    it read; a newer suggestion replaces it. A quote that is not in the braindump at that commit
    refuses the suggestion.
-3. The diagram draws suggested links dashed. Under it, *Suggested links*: one line per link with
-   the quoted sentence, **OK** and **No**, and **OK to all**. One click is one commit in your
+3. The suggestion waits under **Waiting for you** as one item (*N suggested links*): one line per
+   link, *add* or *remove*, with the braindump, the project, the quoted sentence and the reason,
+   **OK** and **No**; with two or more additions, **OK to all N additions**. One click is one commit in your
    name, writing `because` in the plan and, where the project is listed there, in `projects.yaml`
    (the plan's `grounds` becomes the commit it was written on). A link whose braindump or project
    is gone by then is dropped, not written. *OK to all* is every suggested addition; a suggested
-   drop is answered on its own line.
+   removal is answered on its own line. The item leaves *Waiting for you* with its last answer.
+   An agreed link is seen as the project's chip on the braindump's card, in the project page's
+   *Why this project exists* and in Detail's projects table.
 4. The follow-up then asks for the review of the braindumps whose links changed (a review reads
    the projects its braindump grounds), then for the index.
 
 Links are suggested when you ask, not by themselves. "No project serves this" is one line on the
 braindump's card; a project without a ground stays in Detail's table. Creating a project for a
-wish is `propose` (reachable by the hand-over).
+wish is `propose` (reachable by the hand-over), or the summoner's `create`, with or without a braindump.
 
 ### Rules (p7)
 
@@ -441,6 +522,14 @@ proposal on, the tool refuses the project until the owner answers **No**. A prop
 does nothing until **OK**. Disclosure is never widened by a reading. Both stated for one project:
 private wins, and the line says so.
 
+**What was answered is not asked again.** A statement whose rule is in `rules.yaml` already (same
+project or content and the same `follows`; the same default licence), with the rule's sentence still
+in its braindump, is left out of a new suggestion and counted (`adopted`); an open statement that
+became a rule meanwhile is closed as agreed when the suggestion is next read. A rule whose sentence
+is gone from its braindump may be proposed again from a new one. What the owner declined (a
+statement, the licence, a link) stays declined in the next suggestion while the braindump it was
+read from has the same text.
+
 `wfe catalog disclosure [<project>]` prints per project *private*, *to be published*, *public*
 (with its repositories, from the workspace's publication journal), *public without a statement*
 or *not stated*, the statement that decides and the default licence; `--json` is what the
@@ -468,9 +557,11 @@ clear a catalog in order before writing it again; that is a command only.
 
 - **What moves.** `braindump.md` and `review.md` go from
   `braindumps/episodes/<path>/` to `braindumps/archive/<date>/<path>/` (the
-  service's local date). A second archive on the same day adds to the same
-  folder; a path already there gets a numbered folder (`<path>.2`), never an
-  overwrite. Other files of the episode folder are the owner's and stay.
+  service's local date), with `metadata.yaml` and the registered attachments it lists
+  (attach_to_braindump p1; as their bytes; the README links them). A second archive on the same day adds to the same
+  folder; a path already there, holding any of these files, gets a numbered folder (`<path>.2`), never an
+  overwrite. Other files of the episode folder are the owner's and stay. The dry run names
+  exactly the files the archive moves; a listed attachment that is missing is a warning.
 - **What it is afterwards.** No braindump: it grounds nothing, is not
   reviewed, not listed for the index, not offered for citing, and not
   validated. It stays readable in the repository's tree. `GET api/catalog` and
@@ -481,6 +572,10 @@ clear a catalog in order before writing it again; that is a command only.
   `projects.yaml`, keeping the files' comments and order. A list left empty
   is `because: []`, "no ground". No ground is written in its place; the
   agents of such a project are told that it has no ground here.
+- **A binding is removed with it** (bind_braindump_to_projects p1). The same commit takes the
+  braindump out of every `bound` of the plans; the README lists the project and the note of
+  each, and the commit message names the projects. Their agents are no longer given it. A binding
+  to every project of a plan (p2) is removed the same way and listed as "every project of the plan".
 - **The mapping is kept.** `braindumps/archive/<date>/README.md` lists each
   archived braindump with its title, its last commit, its review, and the
   projects that named it, per plan and in `projects.yaml`. `--note` is
@@ -500,14 +595,16 @@ clear a catalog in order before writing it again; that is a command only.
 
 `wfe catalog braindump remove` is for a braindump that should not be in the
 tree at all; it stays only in the history, and is refused while a plan names
-it.
+it, in a `because` or in a `bound`. Its review, metadata and registered attachments are removed
+with it; unlisted files and folders below it stay.
 
 ### Renaming (p6 ex2)
 
 `wfe catalog braindump move <path> <new path> --author <who>` (*Rename…* in Detail) is one commit:
-the files directly in the braindump's folder move (`braindump.md`, `review.md`, `metadata.yaml`,
-any other file there; folders below it are other braindumps and stay), and every `because` naming
-it in `summonplans/*.yaml` and `projects.yaml` names the new path. A new path that holds a file,
+the files directly in the braindump's folder move byte for byte (`braindump.md`, `review.md`, `metadata.yaml`,
+its attachments, any other file there; folders below it are other braindumps and stay), and every `because` naming
+it in `summonplans/*.yaml` and `projects.yaml` names the new path, as does every `bound` item of a
+plan (its note is kept). A new path that holds a file,
 or that an archived braindump held (unless `--reuse-archived`), is refused. What cited the old
 path shows it removed, as after an archive; the follow-up rewrites the index.
 
@@ -520,6 +617,11 @@ challenge`, `api/challenges` and the challenge pages are unchanged, and
 catalog init` writes it when the area has none). Every installation of one
 owner on a cluster names that owner's catalog; a second user would have their
 own, and sharing challenges between users is not built.
+
+Failure records — problems with how the work went, written mostly by agents
+as they meet them — are challenges tagged `failure`
+([challenges.md](challenges.md#failure-records)); they are kept beside the
+braindumps in the same catalog and carried into a conversation the same way.
 
 Two writers push to the repository: the catalog's (`server/catalog.ts`,
 braindumps, reviews, plans, the index) and the challenge writer
@@ -584,6 +686,9 @@ and one open request per review or index holds (asking again returns the open ru
   by the writers wherever they run on this host, acted on by the WFE service every 15 s. `GET
   api/catalog` carries it as `followUp`; the card links the run, which is an ordinary run of the
   summoner, seen and cancelled on its page.
+- **Done** means the review is newer than the braindump and its operating guidance was read at the
+  braindump's present revision (use_braindump_more p2); an owner's answer to a guidance question
+  asks for the review again.
 - **Off**: `"followUp": false` in `<area>/catalog.json`. Nothing is noted, nothing is asked; the
   buttons work as before. (`WFE_NO_CATALOG_FOLLOWUP=1` keeps a service's loop off.)
 
@@ -612,6 +717,56 @@ no manager field: the Git author is the writer.
 - **Publication** is the owner's choice, by the same file list as braindumps
   (`[[tree]]` for `preferences`). Nothing publishes them by default.
 
+A braindump that says how one particular decision is to be made (for example,
+which machines suit a job, or how its result is checked) is **operating guidance**. It is given
+to the agents that make that decision, and not to every run (use_braindump_more p1, p2,
+[context.md](context.md#operating-guidance-use_braindump_more-p1-p2)). Nothing has to be written
+for it beyond the braindump:
+
+- The summoner's review reads each braindump it reviews and says whether it is guidance. When it
+  is, the review names the passage, the deciding project and workflow, and when the decision is
+  made.
+- The braindump's card shows this under **Operating guidance**: the agents it is given to, for
+  which decision, the review's question if it had one, and the history. Answer the question there,
+  give it to the proposed agents, correct the recipients, or say *Not guidance*.
+- An edit is read again by the follow-up's review. A rename keeps the assignment, and an archive or
+  a removal withdraws it.
+- The assignment is local to the installation (`guidance.json`, not in Git).
+
+### Workflow node templates (bd-to-wfnode p1)
+
+The activities the owner expects as distinct workflow steps ([node-catalog.md](node-catalog.md))
+can live in the catalog, as `node-catalog.json` at its root, beside the braindumps that ground
+them. An installation opts in with `"nodes": "catalog"` in `catalog.json` (`wfe nodes import`
+moves the area's file and switches it). From then on:
+
+- **One authority.** The User nodes screen, `wfe nodes`, the editor's palette, run creation and
+  delegation read and write that file, every change one commit. Core owns the node types,
+  validation, instantiation and execution; a workflow owns each node made from a template.
+- **Grounds.** A template revision may name the braindump passages it was adopted from
+  (`grounds`). A manual edit after an adoption is a new revision with no grounds, shown as
+  *edited by hand*.
+- **Proposals from braindumps.** The summoner's review reads each braindump it reviews against
+  the templates (`wfe catalog nodes show <path>`). When the text expresses an expectation about an
+  identifiable workflow step, it proposes a revision of the matching template, a new template, a
+  link of the passage as the present revision's grounds, or a retirement, each with the supporting
+  passage (`wfe catalog nodes propose`). A braindump about a project usually has none.
+- **On the card.** The braindump's card shows **Workflow nodes**: each proposal with the type,
+  the designer's expectation, the executor's description, the passage and, for a revision, the
+  change from the present definition. *Adopt* commits the definition and its grounds together.
+  *Decline* leaves the catalog as it is. Adoption compares the braindump's revision and the
+  template's revision the proposal was made against. A stale proposal is shown and refused, and a
+  repeated adoption is applied once.
+- **Later changes of the braindump.** An edit leaves the adopted revisions and their grounds as
+  they are. It marks the relation *for review*, and the next review may propose a replacement or a
+  retirement. A rename moves the grounds to the new path, and an archive or a removal marks them
+  withdrawn.
+- **Where things live.**
+  - Proposals and their excerpts are kept locally (`<area>/.local/node-proposals.json`), never
+    in Git.
+  - Run snapshots and workflow files carry only the portable template content.
+  - The file is not in the published selection unless the owner lists it.
+
 Until user_catalog p3 these were two local system blocks (`developer`,
 `developer-preferences`). On an installation with a catalog the block store
 refuses to create blocks with those ids and points here.
@@ -631,11 +786,18 @@ schema: ag.summonplan.v1
 name: my-plan                       # = the file name
 intent: "one line on what this set of projects is for"
 grounds: <commit of the catalog the plan was written against>
+# cluster: <url of the cluster's catalog>   # with cluster: grounds (a child, below)
+bound:                              # optional: what the owner set on every project of the plan
+  - braindump: braindumps/episodes/project_dev_styles/braindump.md
+    note: "Unless a project has a binding of its own, the standard development style applies."
 entries:
   - project: warden                 # the managed project id
     source: http://gitea.example/<owner>/pj-warden.git   # any Git URL
     commit: <sha>                   # exact revision (40 hex)
     because: [braindumps/episodes/nondeterministic-recovery/braindump.md]
+    bound:                          # optional: what the owner set on the project for its agents to follow
+      - braindump: braindumps/episodes/project_dev_styles/braindump.md
+        note: "This project follows the standard development style."
     roles: {recovery: recover, coordination: coordinate}
     state: adopted
     note: optional free text
@@ -643,13 +805,16 @@ entries:
 
 | Field | Meaning | Checked |
 | --- | --- | --- |
-| `grounds` | The catalog commit whose braindumps the plan was derived from. Braindumps may change afterwards; the plan still says which wording it followed. | 40 hex; missing = warning |
+| `grounds` | The catalog commit whose braindumps the plan was derived from. Braindumps may change afterwards; the plan still says which wording it followed. With `cluster`, the cluster catalog's commit. | 40 hex; missing = warning |
+| `cluster` | Optional (cluster_building p1): the URL of the cluster's catalog the plan's `cluster:` grounds name. | required when a `because` names `cluster:…`; another URL than catalog.json's is a warning |
+| `bound` (of the plan) | Optional (bind_braindump_to_projects p2): braindumps the owner bound to **every project of the plan**, each `{braindump, note}` as an entry's `bound`. An entry's own binding of the same braindump replaces it for that project. See *Binding a braindump to a project*. | as an entry's `bound` |
 | `project` | The project id. | id pattern, unique in the plan |
 | `source` | Where the project comes from: any Git URL. | http(s)/ssh/git/file URL, `user@host:path` or an absolute path |
-| `commit` | The exact revision `wfe summon apply` acquires ([summon.md](summon.md)). | 40 hex; missing is an error for `summoned`, a warning for `adopted` |
-| `because` | The braindumps that ground the entry. `[]` is allowed and shown as "no ground". Do not invent a ground to fill the field. | each `braindumps/episodes/<path>/braindump.md`, present in the repository |
+| `commit` | The exact revision `wfe summon apply` acquires ([summon.md](summon.md)); for `created`, the project's first commit. | 40 hex; missing is an error for `summoned` and `created`, a warning for `adopted` |
+| `because` | The braindumps that ground the entry. `[]` is allowed and shown as "no ground". Do not invent a ground to fill the field. | each `braindumps/episodes/<path>/braindump.md`, present in the repository, or `cluster:braindumps/episodes/<path>/braindump.md`, present in the cluster's catalog (an installation that reads none refuses it) |
+| `bound` | Optional (bind_braindump_to_projects p1): braindumps the owner bound to the project in this installation, each `{braindump, note}`. `braindump` is written as a `because` item; `note` is the owner's own sentence on how the braindump applies to this project, and may be empty. See *Binding a braindump to a project*. | each braindump as for `because`; one bound twice in an entry is an error; a note of at most 1000 characters |
 | `roles` | Roles of the core this project fills (below). | known names, value shape, each role filled once |
-| `state` | `adopted`: already present, described after the fact, never fetched. `summoned`: to be obtained from `source` at `commit`. | one of the two |
+| `state` | `adopted`: already present, described after the fact, never fetched. `summoned`: to be obtained from `source` at `commit`. `created`: made in this installation (`wfe summon create`), never fetched; `source` is its root repository here. | one of the three |
 
 #### Roles
 
@@ -666,6 +831,8 @@ must provide for a role, and what happens while one is not filled, is in
 | `conversation-archive` | `true` | holds archived conversations | ponderer (`conversations.json` `archive`) |
 | `conversation-page` | `true` | serves the conversation page (`/hangout/`) | aghangout |
 | `dialogue-renderer` | `true` | renders character dialogue lines | aghangout (`conversations.json` `dialogue.renderer`) |
+| `editor-page` | `true` | serves the workflow editor page and its embeddable graph (`/wfe/`) | agdevgui (`<area>/editor-page`) |
+| `workbench-page` | `true` | serves the page where a person works in the tools of every project | ourway (its project service `workbench`) |
 
 ### `ag.projects.v1`
 
@@ -794,6 +961,55 @@ is not a catalog (no `mycatalog.yaml` with `ag.mycatalog.v1`). A catalog that
 already exists is attached, not recreated. Installations that share one Gitea
 user share one catalog.
 
+### The cluster's catalog (cluster_building p1)
+
+A cluster has **one** catalog: the parent installation's. A child installation reads it and never
+writes it. Its `catalog.json` gains
+
+```json
+"cluster": { "url": "http://<parent>:3000/<owner>/mycatalog.git", "branch": "main",
+             "page": "http://<parent>/wfe/#/catalog" }
+```
+
+(`wfe catalog cluster use <url> [--branch b] [--page url]`; `use --none` removes it). `page` is where
+a person writes a braindump for it: the parent's Catalog page.
+
+- The service keeps a second, read-only clone at `<area>/.local/catalog-cluster/`, fetched at most
+  every 60 s (anonymous, or an inventory token for that origin, as summoning reads a source).
+- The child keeps its own small catalog (`wfe catalog init` on its own Gitea) for its plan only. With
+  `cluster` set, a new braindump there is refused (409 `cluster-catalog`, naming the cluster's page).
+- A plan entry grounds on the cluster's braindumps with `because:
+  [cluster:braindumps/episodes/<path>/braindump.md]`; the plan then says `cluster: <url>` and its
+  `grounds` is the cluster catalog's commit. `project/grounds` in a run, `wfe catalog why` and the
+  Catalog page read those texts from the cluster clone.
+- `wfe catalog cluster status | braindumps | show <path>`, `GET api/catalog/cluster[/<path>]`, and on
+  the Catalog page the card *The cluster's braindumps* (marked `cluster`, read-only; the projects of
+  this installation's plan grounded on each).
+- A braindump of the cluster's catalog is cited as `cluster:<path>` (`wfe conversation post --cite
+  cluster:<path>`, `wfe request --cite cluster:<path>`, the conversation page's picker): pinned to the
+  cluster catalog's commit and given to runs like any cited braindump.
+- The parent does not enforce the cluster catalog's rules (`rules.yaml`) on a child.
+
+**What the children made, read on the parent (cluster_building p2).** On a collecting installation
+([cluster.md](cluster.md)) a member's advertised project whose `because` names `cluster:<path>` and
+whose advertised `cluster` URL is this installation's catalog is shown at that braindump. "This
+catalog" is decided by Gitea's identity, not the URL's spelling: the repository's `id` and
+`clone_url` read anonymously from the advertised URL's Gitea equal those of `catalog.json`'s
+repository on this installation's Gitea (cached 10 minutes). The parent copies nothing.
+
+- `api/catalog`: each braindump has `elsewhere` (the installation, its name, the project's state,
+  intent, head, the workflows that take requests, freshness and the links to the project, the
+  installation's conversations and Catalog page), and `clusterProjects` lists them all. The Catalog
+  page draws them beside the local projects, marked with the installation (amber when stale).
+- `wfe catalog braindump show <path>` says "made from it elsewhere in the cluster: …"; `wfe catalog
+  why <project>` prints the project as each installation advertises it. A summoner's review reads
+  these and does not call such a braindump unrealized.
+- **Disclosure** is read here for them too: `wfe catalog disclosure` lists them, marked `[on
+  <installation>; not published from here]`; `ground` may propose what a braindump states about
+  them, and a `never-publish` rule about one puts its id into the publication tool's name search at
+  once. The page offers no **Ask the publisher** for a project that lives elsewhere: publishing a
+  child's project from the parent is not supported.
+
 ### The layout before user_catalog p1
 
 Earlier the repository was called the *mind repository*: `mind.yaml`
@@ -830,7 +1046,73 @@ user's style, naming the catalog and the commit it read. The summoner proposes
 the listed projects that are not present, explains them, and asks; nothing
 is acquired, registered or wired before the person agrees in that run. A user's
 catalog on another host is read only when a braindump or request names it; the
-convention by user name is GitHub's.
+convention by user name is GitHub's (`--from <git url>`, or a URL in the page's field,
+reads such a catalog the same way).
+
+The repository is fetched once and read at that commit (bd-to-wfnode p3). The same
+reading lists its published **node examples** (`node-examples/<id>.json`) against your
+own templates: new, the same, a different template of the same id, adopted earlier,
+changed upstream since. You adopt each as shown, adapt its wording or id, or skip it,
+here and at once ([node-catalog.md](node-catalog.md#examples-from-another-catalog-bd-to-wfnode-p3)).
+The same reading lists its published **shared workflows and fragments**
+(`workflow-examples/`, general_workflow p5), each adopted with what it requires
+([shared-workflows.md](shared-workflows.md#importing-someones-workflows-p5)).
+Nothing from the examples goes to the summoner. A catalog without `projects.yaml` that
+publishes examples is a style too: it requests nothing. Publishing your own is a
+`[[node]]` in your catalog's contract (*The published part*, below); a shared workflow or a
+fragment is a `[[workflow]]` or `[[fragment]]` there (general_workflow p5,
+[shared-workflows.md](shared-workflows.md#published-examples-p5)).
+
+## Importing from your own catalog (double_layer_network p5)
+
+A second installation of the same owner is either a **member** of the cluster's catalog (*The cluster's
+catalog*, above: it reads the parent's catalog and writes nothing of its own but its plan) or
+**standalone**: its own catalog holds everything it needs, and what it takes from another catalog it
+**imports**. An import goes one way, is read once at a named commit, records where it came from, and
+leaves a copy that is the importer's to change; nothing follows the source afterwards, and a later
+import of the same thing shows what changed upstream. agdev-B is standalone since this phase; the member
+form is kept and used by no installation ([nodes.md](../../docs/nodes.md)).
+
+What can be imported, and how:
+
+| What | Command | Recorded |
+| --- | --- | --- |
+| Shared workflows, fragments, node templates | `wfe summon style --from <git url> --whole --dry-run`, then `wfe summon workflow-example --from <url> --whole <id> --at <commit>` (requirements first, as for published examples) or `wfe summon example --from <url> --whole <template> --at <commit>` | `origin: [{kind: external, repository, commit, id, revision}]` on the workflow, `external` on the template |
+| Braindumps | `wfe catalog braindump import --from <git url> <path>… [--at <commit>] [--below] [--replace] --author <who>` | `imported:` in the braindump's `metadata.yaml` |
+| Support projects | a plan entry naming the source and its commit (`wfe summon acquire`, *summon*) | the plan entry |
+
+**`--whole`** reads a catalog as its owner keeps it: `workflows/<id>.yaml`, `workflows/fragments/<id>.yaml` and
+`node-catalog.json` at one commit, not the published `workflow-examples/` and `node-examples/`. It is for a
+catalog its reader may read in full (your own, on your LAN); the grounds and origins stay home, their
+braindump passages are shown as `cited`, and each workflow's `requires` is worked out as the publisher would
+(every template and fragment it names, at that commit's revision). The states and the adoption are those of
+*Importing someone's workflows* ([shared-workflows.md](shared-workflows.md#importing-someones-workflows-p5)).
+No projects are read and nothing is requested of the summoner. An installation that reads the cluster's
+templates (`"nodes": "cluster"`) cannot adopt: it switches to its own first (`wfe nodes provider area`, then
+`wfe nodes import`).
+
+**Braindumps.** Each named path (with `--below`, every braindump under it too) is copied to the same path
+here: the files directly in its folder byte for byte — body, `metadata.yaml` with its tags, attachments,
+whatever else the owner keeps there — except `review.md`, which is the source installation's account of what
+became real there; this installation's summoner writes its own (the follow-up). `metadata.yaml` gains
+
+```yaml
+imported:
+  repository: http://<parent>:3000/<owner>/mycatalog.git
+  commit: <the commit read>
+  path: expo/testbed            # its path there
+  author: iwaag                 # who wrote it (the first commit of braindump.md there)
+  written: <date>
+  changed: {commit: <last change there>, author: <who>, at: <date>}
+  by: <who imported it>
+  at: <date>
+```
+
+All of one import is one commit with the trailer `Imported-From: <url>@<commit>`. A braindump tagged
+`private` at the source comes only when its own path is named, never through `--below`. A path that is here
+already is compared (the `imported` record aside): the same is nothing to do; a different one is shown, file by
+file, and nothing of the import is written unless `--replace` takes theirs. `--dry-run` shows what would come.
+A member (`cluster` set) is refused as for any new braindump.
 
 ## Citing a braindump
 
@@ -916,6 +1198,101 @@ project's agent therefore knows that it was summoned, for what, on whose
 words, and what of that was already said to be real. `wfe catalog why
 <project>` shows the relation.
 
+## Binding a braindump to a project (bind_braindump_to_projects p1)
+
+The owner can **set a braindump on a project**, with a short note in their own words:
+
+```
+wfe catalog bind audioanlys project_dev_styles --note "This project follows the standard development style." --author iwaag
+```
+
+or **Bind** under *Bound to* on the braindump's opened card (Detail). It is one commit in the
+author's name that adds `{braindump, note}` to `bound` of the project's entry in the installation's
+plan (`catalog.json` `plan`). Binding the same braindump again replaces the note; `wfe catalog
+unbind <project> <braindump>` (or **Unbind**) takes it out. Only a project that has an entry in the
+plan can be bound.
+
+- **What follows.** Every run and authoring session of the project is given the braindump
+  **whole**, under the note, as something to follow: a source `project/bound/<path>` of the
+  project scope ([context.md](context.md)), right after why the project is here. A conversation
+  partner, a conductor and a project asked in a conversation are runs of the project's workflows,
+  so they have it too. The text says: follow it in this project's work; an instruction of the run
+  that says otherwise decides for that run; the braindump is whole, so parts of it may be about
+  other cases, and the note says which applies here. The review is not included.
+- **Whole, not a section.** The braindump is the owner's only original. Nothing is cut out of it or
+  rewritten for a project; what differs per project is the note.
+- **In the plan, not in the project.** `project.yaml` belongs to the project and travels with it;
+  a binding is the owner's statement about the project in one installation. The same project can be
+  bound differently, or not at all, in another plan. `projects.yaml` has no `bound`.
+- **It takes effect** at the next attempt on the installation that wrote it, and within five
+  minutes on the others (they read the catalog at most that often).
+
+How it differs from the other ways a braindump reaches an agent:
+
+| | Says | Who decides the recipients | Where it is kept | Given as |
+| --- | --- | --- | --- | --- |
+| `because` (a ground) | why the project is here | the owner (links), per project | the plan and `projects.yaml` | purpose, with the review: `project/grounds` |
+| `bound` (a binding) | what the project's agents follow, with the owner's note | the owner, per project | the plan | to follow, whole: `project/bound/<path>` |
+| a citation | what one request stands on | whoever asks, per message or run | the message or run, pinned to a commit | the ground of that request |
+| a preference | how the owner wants work done everywhere | nobody: every run | `preferences/<name>.md` | `system/preference/<name>` |
+| operating guidance | how one decision of one workflow is made | the summoner's review, corrected by the owner | `guidance.json`, local, outside Git | for that occasion: `<scope>/guidance/<record>` |
+
+A braindump may be a ground and bound to the same project: its text is then given once, under
+*why the project is here*, and the binding says to read it there as what to follow. A braindump
+that is bound to a project and also assessed as operating guidance for that project or one of its
+workflows is given once, by the binding (*one delivery*); guidance to other projects is unchanged.
+
+`wfe catalog why <project>` lists what is bound to a project with the notes; `wfe catalog
+braindump show <path>` lists the projects a braindump is bound to. An archive unbinds, a rename
+follows, a removal is refused while bound (*Archiving*, *Renaming*). An agent binds only what the
+owner said, as its own `--author`.
+
+### Every project of the plan (p2)
+
+Some braindumps say what holds unless something else was said: *with no word on the style, follow
+the standard style*. That sentence reaches only a project that is given the braindump. So a
+braindump can be bound to **every project of the plan** at once:
+
+```
+wfe catalog bind --all project_dev_styles --note "Unless a project has a binding of its own, the standard development style applies." --author iwaag
+```
+
+or the first choice of the project selector under *Bound to*, *every project of the plan*. It is one
+commit that adds the item to `bound` of the plan itself (above `entries`); `wfe catalog unbind --all
+<braindump>` takes it out and leaves the projects' own bindings.
+
+- **What a project is given**: its entry's own bindings, then each plan-wide binding whose braindump
+  the entry does not bind itself. So there is one source per braindump and project, under the same
+  key `project/bound/<path>`: a project with its own binding reads its own note ("The owner bound
+  this braindump to <project> …"), every other project of the plan the plan's ("The owner bound this
+  braindump to every project of plan <plan> …", and "This project has no binding of its own for
+  it."). Moving a project between the two changes the source's text, not its identity.
+- **No exclusion.** A project that is to be treated differently is bound itself, with a note that
+  says what applies there.
+- **A project outside the plan** is given nothing, as before.
+- **One delivery** holds for the whole plan: a guidance record of a braindump bound to every project
+  gives no project of the plan anything.
+- **Where it shows.** `braindump show`: "bound to every project of the plan: “note”", then the
+  projects with a binding of their own. `why <project>`: the inherited item is marked "from the
+  plan". `status` and `plan show` list the plan-wide bindings first. On the page: the chip *bound →
+  every project*; in the **Bound** column an inherited binding is muted and marked *plan*. On the
+  catalog map: a project's own binding is an arrow, a plan-wide one a badge on the braindump.
+
+### What a binding asks of the summoner (p2)
+
+- **The follow-up.** A bind or an unbind that changed the plan asks for that braindump's review
+  (*The follow-up*), as an edit does. The request names where the braindump is bound, with the
+  notes, and says that those projects are already given it.
+- **The review** of a bound braindump has a line `Bound to: …` and says, from the bound projects'
+  runs since the binding, whether work followed it; where no such run exists it says *not checked*
+  (pj-summoner `agent/upkeep.md`).
+- **Guidance assessment.** A binding is the owner's own assignment. `wfe catalog guidance show
+  <path>` prints the bindings, and `wfe catalog guidance assess` drops recipients and proposed
+  recipients in a project a binding already gives the braindump to; its answer names them
+  ("Not taken: …"). A question whose proposed recipients were all dropped is not kept, and an
+  assessment left with no recipient and no question is recorded as `none` with the reason "given
+  by the owner's binding".
+
 ## Surfaces
 
 `<path>` is a braindump's identity, for example `summoning` or `agdev_philosophy/p3`.
@@ -925,13 +1302,16 @@ words, and what of that was already said to be real. `wfe catalog why
 | `wfe catalog init [--title] [--plan <name>] --author <a>` | | create or attach |
 | `wfe catalog status` | `GET api/catalog` | repository, head, plan, braindumps (title, excerpt, review author and date, published) and their projects, the index, the archive folders (`archived`), the challenges by state, projects with their grounds, issues |
 | `wfe catalog braindump list` | (in `GET api/catalog`) | |
-| `wfe catalog braindump show <path>` | `GET api/catalog/braindumps/<path>` | text, review, history, projects, plans, `citedBy` |
+| `wfe catalog braindump show <path>` | `GET api/catalog/braindumps/<path>` | text, review, history, projects, the projects it is bound to by a binding of their own (`boundTo`) and the binding to every project (`boundAll`), plans, `citedBy` |
 | `wfe conversation post … --cite <path>[@<commit>]`, `wfe request … --cite`, `wfe run create … --cite` | `cites` of `POST api/conversations/<id>/messages` and of `POST api/workspaces/<id>/runs` | cite a braindump (*Citing a braindump*) |
 | `wfe catalog braindump add <path> --file/--text --author` | `POST api/catalog/braindumps {id, text, author}` | 409 when it exists |
 | `wfe catalog braindump edit <path> --file/--text --author [--base <commit>]` | `PUT api/catalog/braindumps/<path> {text, author, base?}` | 409 when changed after `base` |
 | `wfe catalog braindump remove <path> --author [--force]` | `DELETE api/catalog/braindumps/<path> {author, force?}` | refused while a plan's `because` names it, unless forced; removes its review too |
 | `wfe catalog braindump archive (<path> \| --all) --author [--note <text>] [--dry-run]` | `POST api/catalog/braindumps/archive {path?, all?, author, note?, dryRun?}` | one commit: moved to `braindumps/archive/<date>/`, out of every `because`, listed in the folder's README; `--dry-run` prints the moves and each `because` that would change (*Archiving*) |
 | `wfe catalog braindump move <path> <new path> --author [--reuse-archived]` | `POST api/catalog/braindumps/move {from, to, author, reuseArchived?}` | p6 ex2: one commit, `because` rewritten; 409 `taken`, `archived-path` |
+| `wfe catalog guidance show [<path>]` | `GET api/catalog/guidance[/<path>]`; `guidance` (per braindump) in `GET api/catalog`, the record in `GET api/catalog/braindumps/<path>` | use_braindump_more p2: the operating guidance record(s), with `version` |
+| `wfe catalog guidance assess <path> --file <json> --base <commit> --version <n> --author [--run]` | `POST api/catalog/guidance/assess {path, base, version, assessment, author, run?}` | the review's reading: `{kind: guidance\|none, passage, recipients, question?, proposed?, reason?}`; 409 `stale` when the braindump or the record moved; 400 when the passage is not in the text or a recipient is not here |
+| `wfe catalog guidance set \| apply \| withdraw \| answer <path> --author` | `POST api/catalog/guidance/owner {path, op, version?, recipients?, answer?, author}` | the owner's corrections; an answer asks the review again |
 | | `GET api/catalog` `followUp` | p6 ex2: per braindump `{state: waiting \| reading \| not-done, reason?, href?, run?, dueAt?}` and the index's; `openProposals` per braindump |
 | `wfe catalog braindump list --tag <tag>` | (in `GET api/catalog`: `tags`, `metadata`, `proposals`) | braindumps with that tag |
 | `wfe catalog tags show <path>` | (in `GET api/catalog/braindumps/<path>`: `tags`, `metadata`, `proposals`) | |
@@ -944,6 +1324,9 @@ words, and what of that was already said to be real. `wfe catalog why
 | `wfe catalog draft preview <id> [--path]` / `register <id> [--path] --base [--reuse-archived]` | `POST api/catalog/drafts/<id>/preview\|register` | 409 `taken`, `archived-path`, `stale`, `changed` (p6 ex2, a draft `of` a braindump); 502 `unknown` keeps the receipt; no path: the service names it |
 | `wfe catalog draft new --of <path> --of-base <commit>` | `POST api/catalog/drafts {text, of, ofBase, author}` | p6 ex2: a change of a registered braindump |
 | | `POST api/catalog/drafts/<id>/put {text, base, author, path?, ofBase?, reuseArchived?}` | p6 ex2: the page's main button: save, then register |
+| | `POST api/catalog/drafts/<id>/files?name=&base=&author=` (the file's bytes as the body) | attach_to_braindump p1: a new revision with the file staged; 413 `attachment-limit`, 409 `attachment-taken`, `stale` |
+| | `GET\|HEAD api/catalog/drafts/<id>/files/<name>[?download=1]`, `DELETE … {base, author}` | the staged (or the braindump's) bytes for a preview; taking a file off is a new revision |
+| | `GET\|HEAD api/catalog/attachments/<path>/<name>[?at=<commit>][&download=1]` | a braindump's attachment at the revision a page shows (the head without `at`); typed by name, never sniffed, sandboxed |
 | `wfe catalog ask request (<draft> --base \| --file \| --text)` / `list` / `show <draft> <ask>` | `POST api/catalog/ask {draft, base, author}`, `GET api/catalog/ask` | p7: queues `summoner/ask` on the local worker; 409 without a summoner |
 | `wfe catalog ask answer <draft> <ask> --answer --kind [--actions] [--rewrite]` / `fail` | | p7: the run's answer; 400 names each action that cannot be taken |
 | `wfe catalog ask do \| decline <draft> <ask> <n>` / `dismiss <draft> <ask>` | `POST api/catalog/ask/<draft>/<ask>/do\|decline\|dismiss {action, author}` | p7: `ok: false` with the reason when the writer refused |
@@ -971,7 +1354,11 @@ words, and what of that was already said to be real. `wfe catalog why
 | | `POST api/catalog/publication/withdraw {project, id, reason, author}` | ends a hold; a written `[[local]]` stays |
 | `wfe catalog rules share <id> never\|default` | `POST api/catalog/rules/share {id, share, author}` | one commit of `rules.yaml` |
 | `wfe catalog publication use <folder>` | | the folder the catalog is published from |
-| `wfe catalog why <project>` | `GET api/catalog/why/<project>` | entry, braindumps, other plans |
+| `wfe catalog why <project>` | `GET api/catalog/why/<project>` | entry, braindumps, what it is given by bindings with the notes (`bound`, each `from: entry` or `plan`), other plans |
+| `wfe catalog bind <project> <path> [--note <text>] --author [--base <commit>]` | `PUT api/catalog/bound/<project>/<path> {note?, author, base?}` | one commit of the installation's plan; binding again replaces the note; 404 for a project outside the plan or an unknown braindump; 409 when the plan changed after `base` (*Binding a braindump to a project*) |
+| `wfe catalog unbind <project> <path> --author [--base <commit>]` | `DELETE api/catalog/bound/<project>/<path> {author, base?}` | one commit; 404 when it is not bound |
+| `wfe catalog bind --all <path> [--note <text>] --author [--base <commit>]` | `PUT api/catalog/bound-all/<path> {note?, author, base?}` | every project of the plan (p2): one commit adding the item to the plan's own `bound`; a project's own binding of the same braindump stays and is the one given there |
+| `wfe catalog unbind --all <path> --author [--base <commit>]` | `DELETE api/catalog/bound-all/<path> {author, base?}` | one commit; 404 when the plan does not bind it to every project; the projects' own bindings stay |
 | `wfe catalog plan show <name>` | `GET api/catalog/plans/<name>` | |
 | `wfe catalog plan put <file> --author` | `PUT api/catalog/plans {text, author}` | validated against the repository; errors refuse |
 | `wfe catalog plan check <file>` | | validate without writing |
@@ -997,17 +1384,36 @@ same page: Detail adds to what Simple shows.
 | --- | --- | --- |
 | Drafts (p6 ex1) | **Write a draft**; the drafts with state, tags, revision, who and when; the editor (saved as typed, its status, tags, **Ask for advice**, the advice with its revision, **Register…** with a preview, **Remove the draft**) | the draft folder, the draft's id |
 | Writing (p6 ex2, p7) | the field with **Put it in the catalog** and **Ask**; the summoner's answer with its actions (**Do it** / **No**), **Dismiss**; *Unfinished*; *Asked* | the path, the kind and revision an answer read, its run |
-| Braindumps and projects (p7) | the diagram with suggested links dashed; *N braindumps have no suggested links yet:* **Suggest links**; *Suggested links* with **OK** / **No** / **OK to all** | the suggestion's commit, run and counts, the projects without a ground, **Suggest links again** |
+| Links (p7, moved in clean_customization p2 ex1) | at the top of *Braindumps*: *N braindumps have no suggested links yet:* **Suggest links (N)**; under *Waiting for you*, one line per suggested link with its evidence, **OK** / **No**, and **OK to all N additions** | beside the request: the pending braindumps, the suggestion's commit, run and counts, the projects without a ground, **Suggest links again** |
 | Rules (p7) | on a card: *Kept private by your rule*, **Add to the public list**, *No project serves this* | the adopted rules with their sources, *its source changed*, **Retire**, what the check says of the public list |
 | Head | the catalog's title, **Write a draft** | the repository and head, the explanation, **Author of changes**, **Add a braindump directly** (one commit now, not a draft), the catalog's problems and issues (Simple says only how many there are) |
 | Summary | four counts, each a way to its part: braindumps, entries of the index, open challenges, preferences; **Write the index** when there is none | |
-| Braindumps | a grid of cards: title, two lines of excerpt, the grounded projects, one mark (reviewed, not reviewed, changed after its review). Folders are headings, after the braindumps that are in none. Tags as chips, and a row of the tags in use that filters the list. An opened card spans the grid: its tags with **Add tags**/**Edit tags** and the open tag proposals (a box per change, **Accept the ticked**, **Dismiss**), the text, the review, **Talk about this**, **Request work**. With no braindump: one sentence on what a braindump is, and **New braindump** | rows instead of cards; path, author, date, commit, the link to Gitea, published or internal, the cited count; **Edit**, **Archive** (its confirmation names the projects that lose this ground), **Remove**; the archive folders with their counts, linked to Gitea; the review's author and date, **Ask for a review**, **Edit review**; **Cited by** |
+| Braindumps | a grid of cards: title, two lines of excerpt, the grounded projects, one mark (reviewed, not reviewed, changed after its review). Folders are headings, after the braindumps that are in none. Tags as chips, and a row of the tags in use that filters the list. A card of a braindump bound to a project has the chip *bound → <project>* (*bound → every project* for a plan-wide binding); opened, it says **Bound to** with *every project of the plan* first, then each project and note (in Detail: **Bind** with *every project of the plan* or one project and a note, **Change the note**, **Unbind**). An opened card spans the grid: its tags with **Add tags**/**Edit tags** and the open tag proposals (a box per change, **Accept the ticked**, **Dismiss**), the text, the review, **Talk about this**, **Request work**. With no braindump: one sentence on what a braindump is, and **New braindump** | rows instead of cards; path, author, date, commit, the link to Gitea, published or internal, the cited count; **Edit**, **Archive** (its confirmation names the projects that lose this ground), **Remove**; the archive folders with their counts, linked to Gitea; the review's author and date, **Ask for a review**, **Edit review**; **Cited by** |
 | Not yet real | one line per entry of the index (a list item that links to a braindump or a challenge): its kind as an icon, its title, the rest on one line. An entry opens to its full text with **Talk about this** and **Request work**. One line with **Refresh** when the catalog changed after the index. An index with no such entry is shown whole | the index's whole text as written, its file, author, date and commit; **Refresh the index**, **Ask for the reviews that are due** |
-| Braindumps and projects | the diagram with the braindumps and the projects that have a ground; a project leads to its page. Not shown while there is no braindump | every project, with "no ground" and "not in plan"; a project leads to its row of the table |
 | Challenges | those neither resolved nor withdrawn: title and projects, each linking to its challenge page | the other states, id, trials, who and when, published or internal |
 | Preferences | each as a title and its first line; opened: the text | every text whole, its name, author, date, commit, the link to Gitea; **New preference**, **Edit**, **Remove** |
-| Projects and why they are here | | the table |
+| Projects and why they are here | | how many projects have a ground; the table, each project with its grounds ("no ground", "not in the plan") and, under **Bound**, the braindumps bound to it (the note in the chip's title; one inherited from the plan is muted and marked *plan*); **Check project status** reads whether each entry of the plan is applied here (`wfe summon status`) when asked: *Not checked* before, *Checking project status…* during, the indicators and the time of the check after |
 | Import a development style | | the card |
+
+The standard page draws no map of braindumps and projects (removed in clean_customization p2 ex1).
+An installation that wants one links its own page from the Catalog's top bar with
+`[[display.catalog_links]]` ([install.md](../../docs/install.md), [site.md](site.md)); the catalog's
+`view-examples/catalog-map/` is one such page.
+
+The page is drawn in the order its parts can be read (smoother_wfe p3). The head and
+*Reading the catalog list…* appear on entry, before the installation's identity is read (its links
+are filled in when it arrives). The list is drawn when `api/catalog` answers, and a braindump can be
+opened from then on; nothing else is waited for. The drafts and the writing field read their list
+themselves (one shared request) and each says what it is still reading or what failed, with **Try
+again**. **Refresh** keeps the list shown, says since when it is reading and when the list shown was
+read; a refresh that fails keeps the list and says why. A redraw keeps the focused field, its caret
+and the scroll position. Opening the page asks for no summon status.
+
+`GET api/catalog` answers with `timing` (`totalMs`, `lockMs`, `syncMs`): how long the service took,
+and of it the wait for the catalog's lock and the synchronization with Gitea; the rest is assembling
+the view. Detail shows it beside the read time, Simple when the read took 3 s or more. A read of 2 s
+or more is a line in the service's log (`slow catalog read at …`), and any request of 3 s or more is
+one (`slow request at …`), so a wait that was seen can be found afterwards.
 
 A title that is the braindump's path, or that repeats in its folder, is told
 apart in Simple by the last segment of the path. Free text is rendered as

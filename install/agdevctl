@@ -439,11 +439,28 @@ def compose(i: Instance, *args: str, capture=False, check=True) -> subprocess.Co
     return run(cmd, capture=capture, check=check, env=env)
 
 
+# The area folders the web origin maps read-only (compose.yaml): the role deployments and the local views.
+WEB_MOUNTS = ("hangout", "editor-page", "local-views")
+
+
+def ensure_web_mounts(i: Instance) -> None:
+    """Each mapped folder exists and belongs to the core account before the web service starts, so Docker never
+    creates one as root and the role deployments (run as the core account) can write it. Headless too: an empty
+    editor-page folder is what makes /wfe/ answer 503 while the API works."""
+    if not i.area.exists():
+        return
+    for name in WEB_MOUNTS:
+        path = i.area / name
+        path.mkdir(exist_ok=True)
+        own(path, i.core_account)
+
+
 def install_compose_resources(i: Instance, source: Path = HERE) -> None:
     target = compose_dir(i)
     (target / "web").mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / "compose.yaml", target / "compose.yaml")
     shutil.copy2(source / "web" / "nginx.conf.template", target / "web" / "nginx.conf.template")
+    ensure_web_mounts(i)
 
 
 def install_resources(i: Instance, source: Path = HERE) -> None:
@@ -464,7 +481,7 @@ def core_exec(i: Instance, service: str) -> tuple[str, str, str]:
     node = f"{i.tools['node']}/node"
     origins = f"{i.web_url},http://localhost:{i.wfe_port}"
     return {
-        "wfe": (i.core_account, str(i.area), f"{node} {current}/server/main.ts --serve-dist --port {i.wfe_port} --registry {i.area}/registry.json --bind {i.c.get('bind', '0.0.0.0')} --origins {origins}"),
+        "wfe": (i.core_account, str(i.area), f"{node} {current}/server/main.ts --port {i.wfe_port} --registry {i.area}/registry.json --bind {i.c.get('bind', '0.0.0.0')} --origins {origins}"),
         "executor": (i.core_account, f"{current}/system/agautolab", f"{current}/system/agautolab/.venv/bin/python -m agautolab.wfexec"),
         "observer": (i.monitor_account, f"{current}/system/agobserver", f"{current}/system/agobserver/.venv/bin/python -m agobserver.wfmonitor"),
         "watchdog": (i.monitor_account, f"{current}/system/agobserver", f"{current}/system/agobserver/.venv/bin/python -m agobserver.watchdog"),
@@ -480,7 +497,8 @@ def service_extra_env(i: Instance, service: str) -> dict[str, str]:
     alerts = {"AGDEV_ALERT_TOOL": str(i.installed / "runtime" / "agdev_alert.py"), "AGDEV_ALERTS": str(alerts_file(i))}
     return {"executor": {"AGHANGOUT_CLAUDE": f"{i.tools['claude']}/claude"},
             "observer": {"AGDEV_START_DELAY": "60", "AGAG_STATUS_PATH": f"{i.state}/agobserver/agag-status.json", **alerts},
-            "watchdog": {"AGDEV_START_DELAY": "60", **alerts}}.get(service, {})
+            "watchdog": {"AGDEV_START_DELAY": "60", **alerts},
+            "wfe": alerts}.get(service, {})   # update_from_parent p1: a followed copy that cannot follow its home
 
 
 def ensure_lock_dir(i: Instance) -> None:
@@ -1171,6 +1189,13 @@ def browser_url(where: str, value) -> str:
     return value
 
 
+def catalog_link_url(where: str, value) -> str:
+    """A Catalog link: a browser URL, or a path below WFE's own route (workflow_editor/server/site.ts catalogLinkUrl)."""
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~/-]*(#[A-Za-z0-9._~/%-]*)?", value) and "//" not in value and ".." not in re.split(r"[/#]", value):
+        return value
+    return browser_url(where, value)
+
+
 def site_settings(i: Instance) -> dict | None:
     """area/site.json from the inputs' [display]; None when the inputs have no such section."""
     display = i.c.get("display")
@@ -1188,6 +1213,12 @@ def site_settings(i: Instance) -> dict | None:
     links = display.get("boast_links")
     if links:
         site["boastLinks"] = {project: {key: browser_url(f"boast_links.{project}.{key}", url) for key, url in keys.items()} for project, keys in links.items()}
+    catalog_links = display.get("catalog_links")
+    if catalog_links:
+        for n, link in enumerate(catalog_links):
+            if not isinstance(link.get("name"), str) or not link["name"].strip() or len(link["name"].strip()) > 64:
+                raise SystemExit(f"[[display.catalog_links]] {n + 1}: name (text of at most 64 characters) is required; nothing was changed")
+        site["catalogLinks"] = [{"name": link["name"].strip(), "url": catalog_link_url(f"catalog_links {n + 1} url", link.get("url"))} for n, link in enumerate(catalog_links)]
     return site
 
 
@@ -1250,14 +1281,15 @@ def cmd_area_init(i: Instance, args) -> None:
     # Conversations: who the person is. The role-owned keys (facilitator, archive, dialogue) and the participants
     # of summoned projects come from `wfe summon apply` (workflow_editor docs/summon.md).
     write_if_absent(area / "conversations.json", {"person": person_name(i), "projects": []})
-    (area / "hangout").mkdir(exist_ok=True)
+    for name in WEB_MOUNTS:
+        (area / name).mkdir(exist_ok=True)
     write_private(state / "gitea" / "owner.token", i.secret("gitea_owner_token") + "\n")
     own(state / "gitea" / "owner.token", i.core_account)
     # Executor and Observer settings, submitters and alerts: one function, also `services-config`.
     write_service_settings(i)
     # Everything directly under the area belongs to its core account, whoever wrote it just now.
     (area / ".local").mkdir(exist_ok=True)
-    for path in [*area.glob("*.json"), area / "hangout"]:
+    for path in [*area.glob("*.json"), *(area / name for name in WEB_MOUNTS)]:
         own(path, i.core_account)
     own(area / ".local", i.core_account, 0o2770)
     say(f"area configured for {i.id}")
@@ -2192,12 +2224,9 @@ def cmd_adopt(i: Instance, args) -> None:
             if args.isolated:
                 present["ports"] = list(i.ports.get("present", present.get("ports", [8300, 8399])))
             write_json(area / "present.json", present)
-        for name in ("attachments.json", "run-backup.json", "shares.json", "challenges.json"):
+        for name in ("attachments.json", "shares.json", "challenges.json"):
             value = read_json(area / name)
             if value is None:
-                continue
-            if args.isolated and name == "run-backup.json":
-                (area / name).rename(area / f"{name}.isolated")   # no backup to another machine from a rehearsal
                 continue
             if args.isolated and name == "attachments.json":
                 value.pop("backup", None)
@@ -2386,8 +2415,8 @@ def cmd_services_config(i: Instance, args) -> None:
     write_units(i, i.installed)
     say(f"service settings and units written (alerts {'configured' if i.alerts_cfg else 'none'})")
     if args.restart:
-        start_native(i, ["executor", "observer", "watchdog"], restart=True)
-        say("executor, observer and watchdog restarted")
+        start_native(i, ["executor", "observer", "watchdog", "wfe"], restart=True)   # WFE alerts too (update_from_parent p1)
+        say("executor, observer, watchdog and WFE restarted")
 
 
 def cmd_alerts(i: Instance, args) -> None:
@@ -2594,9 +2623,983 @@ def cmd_target(i: Instance, args) -> None:
     say(f"target {args.name} prepared; install this public key on it with `agdevctl remote-access --key-file`:\n{(folder / (args.name + '.pub')).read_text().strip()}")
 
 
+# ---- workers (double_layer_network p1, docs/install.md *Workers*, workflow_editor/docs/workers.md)
+#
+# The coordinator's side (`worker add|join|list|remove`, with --config): an entry of <area>/workers.json, the
+# worker's token and its Gitea token under <area>/workers/, and a join file the worker host installs from.
+# The worker host's side (`worker-host install|update|switch|status|uninstall`, no --config, as the host's
+# own user): one root with releases built from the coordinator's source, the worker's settings and a
+# systemd user unit (Linux) or a LaunchAgent in the user's GUI session (macOS) running the executor. Its
+# inputs are one small file, worker.toml.
+
+WORKER_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+WORKER_RELEASES_KEPT = 3
+JOIN_SCHEMA = "agdev.worker-join.v1"
+# A claimed attempt whose agent has not registered a process yet is live for this long (its preparation:
+# clones, downloads); remote.ts gives up on such a launch after two minutes.
+WORKER_LAUNCH_LIVE_SECONDS = 600
+# How often a worker's follower (`worker-host follow`, a systemd user timer) compares its release with the
+# coordinator's (double_layer_network p3).
+WORKER_FOLLOW_SECONDS = 180
+
+
+def workers_file(i: Instance) -> Path:
+    return i.area / "workers.json"
+
+
+def read_workers(i: Instance) -> dict:
+    return read_json(workers_file(i), None) or {"default": i.c.get("execution", {}).get("worker", "local"),
+                                                 "workers": {i.c.get("execution", {}).get("worker", "local"): {"local": True, "label": "the coordinator's host"}}}
+
+
+def coordinator_url(i: Instance) -> str:
+    return f"http://{i.host}:{i.wfe_port}/"
+
+
+def active_release(i: Instance) -> str | None:
+    target = os.readlink(i.area / "service" / "current") if (i.area / "service" / "current").is_symlink() else ""
+    return target.rsplit("/", 1)[-1] or None
+
+
+def gitea_password(i: Instance) -> tuple[str, str] | None:
+    """The owner's login for making tokens: the owned Gitea's secret, or [gitea] password_file (a password,
+    or an env file with a *_PASSWORD line) for an attached one."""
+    if not i.gitea_external and (i.secrets / "gitea_owner_password").exists():
+        return i.gitea_owner, i.secret("gitea_owner_password")
+    file = i.gitea_cfg.get("password_file")
+    if not file or not Path(file).is_file():
+        return None
+    text = Path(file).read_text()
+    for line in text.splitlines():
+        if "=" in line and line.split("=", 1)[0].strip().endswith("_PASSWORD"):
+            return i.gitea_owner, line.split("=", 1)[1].strip().strip('"')
+    return (i.gitea_owner, text.strip()) if "\n" not in text.strip() else None
+
+
+def worker_gitea_token_name(i: Instance, worker: str) -> str:
+    return f"agdev-{i.id}-worker-{worker}"
+
+
+def make_worker_gitea_token(i: Instance, worker: str) -> str:
+    login = gitea_password(i)
+    if not login:
+        raise SystemExit("making the worker's Gitea token needs the owner's login: [gitea] password_file in instance.toml "
+                         "(attached Gitea), or pass --gitea-token-file with a token of the owner; nothing was changed")
+    name = worker_gitea_token_name(i, worker)
+    base = f"{i.gitea_url}/api/v1/users/{i.gitea_owner}/tokens"
+    api(f"{base}/{urllib.parse.quote(name)}", method="DELETE", basic=login, ok=(204, 404))
+    return api(base, method="POST", basic=login, body={"name": name, "scopes": ["write:repository"]})["sha1"]
+
+
+def write_area_private(i: Instance, path: Path, text: str) -> None:
+    write_private(path, text)
+    # Inside the area the core account owns it; a file written elsewhere (--out, e.g. into the worker user's
+    # home) keeps its folder as it is (double_layer_network p3: --out once made a home the core account's).
+    if os.geteuid() == 0 and path.resolve().is_relative_to(i.area.resolve()):
+        own(path.parent, i.core_account, 0o700)
+        own(path, i.core_account, 0o600)
+
+
+def write_join(i: Instance, worker: str, out: Path | None) -> Path:
+    cfg = read_workers(i)
+    entry = cfg["workers"].get(worker)
+    if not entry or entry.get("local"):
+        raise SystemExit(f"{worker} is not a remote worker of {i.id} (agdevctl worker add); nothing was written")
+    token_file = i.area / entry.get("tokenFile", f"workers/{worker}.token")
+    gitea_file = i.area / "workers" / f"{worker}-gitea.token"
+    if not token_file.is_file() or not gitea_file.is_file():
+        raise SystemExit(f"{token_file} or {gitea_file} is missing; `worker add {worker} --replace` makes them again")
+    join = {"schema": JOIN_SCHEMA, "instance": i.id, "coordinator": coordinator_url(i), "worker": worker, "label": entry.get("label", worker),
+            "token": token_file.read_text().strip(), "gitea": {"url": i.gitea_url, "owner": i.gitea_owner, "token": gitea_file.read_text().strip()},
+            "source": i.source_url, "release": active_release(i), "written": now()}
+    path = out or (i.area / "workers" / f"{worker}.join.json")
+    write_area_private(i, path, json.dumps(join, indent=1) + "\n")
+    return path
+
+
+def cmd_worker(i: Instance, args) -> None:
+    if args.action == "list":
+        return worker_list(i)
+    if not args.id or not WORKER_ID.fullmatch(args.id):
+        raise SystemExit("a worker id matches ^[a-z][a-z0-9-]{0,31}$ (a logical name, not the host name)")
+    cfg = read_workers(i)
+    entry = cfg["workers"].get(args.id)
+    if args.action == "add":
+        if entry and entry.get("local"):
+            raise SystemExit(f"{args.id} is this coordinator's local worker; nothing was changed")
+        if entry and not args.replace:
+            raise SystemExit(f"{args.id} is already a worker of {i.id}: `worker join {args.id}` writes its join file again, "
+                             f"`worker add {args.id} --replace` makes new tokens (the old ones stop working)")
+        folder = i.area / "workers"
+        gitea = Path(args.gitea_token_file).read_text().strip() if args.gitea_token_file else make_worker_gitea_token(i, args.id)
+        write_area_private(i, folder / f"{args.id}.token", secrets.token_hex(32) + "\n")
+        write_area_private(i, folder / f"{args.id}-gitea.token", gitea + "\n")
+        new = {**(entry or {}), "label": args.label or (entry or {}).get("label") or args.id, "tokenFile": f"workers/{args.id}.token"}
+        if args.lanes:
+            new["lanes"] = [x for x in args.lanes.split(",") if x]
+        cfg["workers"][args.id] = new
+        write_json(workers_file(i), cfg)
+        path = write_join(i, args.id, Path(args.out) if args.out else None)
+        say(f"worker {args.id} added to {i.id}. On the worker host, with this file there (it holds the worker's tokens):\n"
+            f"  agdevctl worker-host install --input <root>/worker.toml --join {path.name}\n(join file: {path})")
+    elif args.action == "join":
+        path = write_join(i, args.id, Path(args.out) if args.out else None)
+        say(f"join file of {args.id} at release {active_release(i)}: {path}")
+    elif args.action == "remove":
+        if not entry or entry.get("local"):
+            raise SystemExit(f"{args.id} is not a remote worker of {i.id}; nothing was changed")
+        held = sqlite_rows(i.area / ".local" / "exec" / "exec.sqlite", f"SELECT id FROM attempts WHERE state != 'ended' AND worker = '{args.id}'")
+        if held:
+            raise SystemExit(f"{args.id} holds open attempts {held}; let them end first; nothing was changed")
+        queued = sqlite_rows(i.area / ".local" / "exec" / "exec.sqlite", f"SELECT workspace || ' ' || workflow || '/' || run FROM jobs WHERE state = 'queued' AND worker = '{args.id}'")
+        if queued and not args.force:
+            raise SystemExit(f"jobs are queued for {args.id}: {queued}; assign their runs elsewhere (wfe run assign) or pass --force; nothing was changed")
+        del cfg["workers"][args.id]
+        if cfg.get("default") == args.id:
+            cfg["default"] = next(k for k, v in cfg["workers"].items() if v.get("local"))
+        write_json(workers_file(i), cfg)
+        login = gitea_password(i)
+        if login:
+            api(f"{i.gitea_url}/api/v1/users/{i.gitea_owner}/tokens/{urllib.parse.quote(worker_gitea_token_name(i, args.id))}", method="DELETE", basic=login, ok=(204, 404))
+        for name in (f"{args.id}.token", f"{args.id}-gitea.token", f"{args.id}.join.json"):
+            (i.area / "workers" / name).unlink(missing_ok=True)
+        say(f"worker {args.id} removed from {i.id}{'' if login else ' (its Gitea token was not revoked: no owner login here)'}; "
+            "on its host: agdevctl worker-host uninstall --input <root>/worker.toml")
+
+
+def worker_list(i: Instance) -> None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{i.wfe_port}/api/workers", timeout=10) as response:
+            states = {w["id"]: w for w in json.load(response)["workers"]}
+    except Exception as error:  # noqa: BLE001 - shown as the reason
+        states, why = {}, str(error)
+    else:
+        why = ""
+    ours = active_release(i)
+    print(f"coordinator {i.id} at release {ours or '?'}{f' (the service cannot be read: {why})' if why else ''}")
+    for wid, entry in read_workers(i)["workers"].items():
+        s = states.get(wid, {})
+        release = s.get("release")
+        mark = "" if not release or not ours else "  (the coordinator's)" if release == ours else "  DIFFERS from the coordinator's"
+        print(f"  {wid:<14} {'local ' if entry.get('local') else 'remote'} {s.get('state', 'unknown'):<12} release {(release or '-')[:12]}{mark}  {entry.get('label', '')}")
+
+
+# ---- the worker host's side: no instance.toml, the host's own user, a systemd user unit or a LaunchAgent
+
+class WorkerHost:
+    def __init__(self, input_file: Path):
+        self.input_path = input_file.resolve()
+        self.c = tomllib.loads(self.input_path.read_text()) if self.input_path.exists() else {}
+        self.root = Path(os.path.expanduser(self.c.get("root") or str(self.input_path.parent))).resolve()
+        self.unit = self.c.get("unit", "agdev-worker")
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", self.unit):
+            raise SystemExit(f"unit {self.unit!r} is not a unit name")
+        tools = self.c.get("tools", {})
+        self.node = os.path.expanduser(tools.get("node") or os.path.dirname(shutil.which("node") or "/usr/local/bin/node"))
+        self.uv = os.path.expanduser(tools.get("uv") or os.path.dirname(shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")))
+        self.claude = os.path.expanduser(tools.get("claude") or shutil.which("claude") or os.path.expanduser("~/.local/bin/claude"))
+        self.service = self.root / "service"
+        self.mirror = self.root / ".local" / "source.git"
+        self.installed = self.root / ".local" / "install.json"
+        # What the follower is doing (double_layer_network p3): read by remote.ts, which reports it with the
+        # heartbeat and claims nothing while it says `drain`.
+        self.update_file = self.root / ".local" / "worker" / "update.json"
+        self.follow = self.c.get("follow", True)
+        self.in_follow = False   # set by `worker-host follow`
+
+    def path_env(self) -> str:
+        extra = [os.path.expanduser(p) for p in self.c.get("path", [])]
+        parts = [self.node, self.uv, str(Path(self.claude).parent), str(self.root / "bin"), os.path.expanduser("~/.local/bin"), *extra,
+                 *(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] if DARWIN else
+                   ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"])]
+        return ":".join(dict.fromkeys(parts))
+
+    def env(self, **extra) -> dict[str, str]:
+        env = {**os.environ, "PATH": self.path_env(), **extra}
+        if not DARWIN:
+            env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        return env
+
+    def config(self) -> dict:
+        return read_json(self.root / "worker.json", {}) or {}
+
+    def release_python(self) -> Path | None:
+        """The interpreter of the current release's venv (a uv-managed CPython). macOS lets the processes of a
+        LaunchAgent reach the LAN (Local Network privacy) by the interpreter: this one is what the executor runs,
+        so the follower and the tool run with it too, never with Homebrew's or whatever `python3` is on PATH."""
+        py = self.service / "current" / "system" / "agautolab" / ".venv" / "bin" / "python"
+        return py if py.exists() else None
+
+    def uv_python(self) -> Path | None:
+        """Before a release is built: the uv-managed CPython the release's venv will resolve to."""
+        try:
+            done = subprocess.run([self.uv + "/uv", "python", "find", "--managed-python"], capture_output=True, text=True, env=self.env(), timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        found = done.stdout.strip().splitlines()
+        return Path(found[0]) if done.returncode == 0 and found and Path(found[0]).exists() else None
+
+    def tool_cmd(self) -> list[str]:
+        """The command that runs this tool on the host (macOS agents: the release's Python, then the release's tool)."""
+        py = self.release_python()
+        tool = self.service / "current" / "system" / "install" / "agdevctl"
+        return [str(py), str(tool)] if py and tool.is_file() else ["/usr/bin/env", "python3", str(self.root / "bin" / "agdevctl")]
+
+    def gitea(self) -> dict:
+        return read_json(self.root / "gitea.json", {}) or {}
+
+    def source(self) -> str:
+        return (read_json(self.installed, {}) or {}).get("source", "")
+
+    def current(self) -> str | None:
+        link = self.service / "current"
+        return os.readlink(link).rsplit("/", 1)[-1] if link.is_symlink() else None
+
+    def held(self) -> dict:
+        return (read_json(self.root / ".local" / "worker" / "state.json", {}) or {}).get("attempts", {})
+
+    def live(self) -> list[str]:
+        """The held attempts that hold a switch (double_layer_network p3): a process that still runs, a launch
+        still being prepared, or a claim whose answer is awaited. An attempt whose process has ended and that
+        still owes its end report, a checkpoint or an upload does not: it stays in state.json and the next
+        release's reconcile does what is owed."""
+        state = read_json(self.root / ".local" / "worker" / "state.json", {}) or {}
+        out, now_s = [], time.time()
+        def recent(at: str | None) -> bool:
+            try:
+                return now_s - dt.datetime.fromisoformat(str(at).replace("Z", "+00:00")).timestamp() < WORKER_LAUNCH_LIVE_SECONDS
+            except ValueError:
+                return False
+        for attempt, h in (state.get("attempts") or {}).items():
+            pid = h.get("pid")
+            if pid:
+                try:
+                    os.kill(int(pid), 0)
+                    out.append(attempt)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    out.append(attempt)
+            elif recent(h.get("began")):
+                out.append(attempt)
+        if state.get("claim") and recent((state.get("claim") or {}).get("at")):
+            out.append("(a claim in progress)")
+        return sorted(out)
+
+    def update_state(self) -> dict:
+        return read_json(self.update_file, {}) or {}
+
+    def set_update(self, **fields) -> None:
+        """The follower's state, as the owner sees it in GET /api/workers (facts.update) and on Home."""
+        if not fields:
+            self.update_file.unlink(missing_ok=True)
+            return
+        before = self.update_state()
+        same = before.get("target") == fields.get("target") and before.get("state") == fields.get("state")
+        write_json(self.update_file, {**fields, "since": before.get("since") if same and before.get("since") else now(), "checked": now()})
+
+    def systemctl(self, *args: str, check=True) -> subprocess.CompletedProcess:
+        return subprocess.run(["systemctl", "--user", *args], env=self.env(), capture_output=True, text=True, check=check)
+
+    # The service manager (Linux: the user's systemd units; macOS: LaunchAgents in the user's GUI session, the
+    # `gui/<uid>` domain, which is what lets the agents read the login keychain: `claude`'s login is there).
+    # The executor is `service` (unit <unit>.service, label com.agdev.worker.<unit>), the follower `follow`
+    # (<unit>-follow.timer, label com.agdev.worker.<unit>.follow, started every WORKER_FOLLOW_SECONDS).
+
+    def label(self, which: str = "service") -> str:
+        return f"com.agdev.worker.{self.unit}" + (".follow" if which == "follow" else "")
+
+    def plist(self, which: str = "service") -> Path:
+        return Path(os.path.expanduser("~/Library/LaunchAgents")) / f"{self.label(which)}.plist"
+
+    def domain(self, which: str | None = None) -> str:
+        return f"gui/{os.getuid()}" + (f"/{self.label(which)}" if which else "")
+
+    def launchctl(self, *args: str, check=True) -> subprocess.CompletedProcess:
+        return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=check)
+
+    def launchd_state(self, which: str = "service") -> dict:
+        out = self.launchctl("print", self.domain(which), check=False)
+        if out.returncode != 0:
+            return {"loaded": False}
+        facts = {"loaded": True}
+        for line in out.stdout.splitlines():
+            key, found, value = line.strip().partition(" = ")
+            if found and key in ("state", "pid", "runs", "last exit code") and key not in facts:
+                facts[key] = value.strip()
+        return facts
+
+    def launchd_unload(self, which: str) -> None:
+        # bootout returns before the agent is gone: wait until launchd no longer knows it.
+        self.launchctl("bootout", self.domain(which), check=False)
+        for _ in range(100):
+            if not self.launchd_state(which)["loaded"]:
+                return
+            time.sleep(0.2)
+        raise SystemExit(f"launchd still has {self.label(which)} loaded after bootout")
+
+    def launchd_load(self, which: str) -> None:
+        self.launchctl("enable", self.domain(which), check=False)
+        self.launchd_unload(which)
+        done = self.launchctl("bootstrap", self.domain(), str(self.plist(which)), check=False)   # RunAtLoad starts the executor
+        if done.returncode != 0:
+            raise SystemExit(f"launchctl bootstrap {self.domain()} {self.plist(which)}: {(done.stderr or done.stdout).strip()} "
+                             f"(is the user's GUI session logged in? a LaunchAgent in gui/{os.getuid()} needs it)")
+
+    def active(self) -> bool:
+        if DARWIN:
+            return self.launchd_state()["loaded"] and self.launchd_state().get("state") == "running"
+        return self.systemctl("is-active", "--quiet", f"{self.unit}.service", check=False).returncode == 0
+
+    def stop(self) -> None:
+        # The agents run in process groups of their own and outlive the executor (KillMode=process /
+        # AbandonProcessGroup): they are not ended.
+        if DARWIN:
+            return self.launchd_unload("service")
+        self.systemctl("stop", f"{self.unit}.service")
+
+    def start(self) -> None:
+        if DARWIN:
+            return self.launchd_load("service")
+        self.systemctl("start", f"{self.unit}.service")
+
+    def restart(self) -> None:
+        if DARWIN:   # launchd keeps the definition it loaded: load the rewritten one
+            return self.launchd_load("service")
+        self.systemctl("restart", f"{self.unit}.service")
+
+    def activate(self) -> None:
+        """After the settings were written: the executor enabled and (re)started, the follower on or off."""
+        if DARWIN:
+            self.launchd_load("service")
+            if self.follow:
+                # The follower itself may be what is switching: unloading its running job would end it mid-round.
+                if not (self.in_follow and self.launchd_state("follow")["loaded"]):
+                    self.launchd_load("follow")
+            else:
+                self.launchd_unload("follow")
+                self.launchctl("disable", self.domain("follow"), check=False)
+            return
+        self.systemctl("daemon-reload")
+        self.systemctl("enable", f"{self.unit}.service")
+        self.systemctl("restart", f"{self.unit}.service")
+        self.systemctl("enable" if self.follow else "disable", "--now", f"{self.unit}-follow.timer", check=False)
+
+    def follower(self) -> str:
+        if DARWIN:
+            state = self.launchd_state("follow")
+            return "active" if state["loaded"] else "inactive"
+        return self.systemctl("is-active", f"{self.unit}-follow.timer", check=False).stdout.strip()
+
+    def remove_units(self) -> None:
+        if DARWIN:
+            for which in ("follow", "service"):
+                self.launchd_unload(which)
+                self.plist(which).unlink(missing_ok=True)
+            return
+        self.systemctl("disable", "--now", f"{self.unit}-follow.timer", check=False)
+        self.systemctl("disable", "--now", f"{self.unit}.service", check=False)
+        for name in (f"{self.unit}.service", f"{self.unit}-follow.service", f"{self.unit}-follow.timer"):
+            Path(os.path.expanduser(f"~/.config/systemd/user/{name}")).unlink(missing_ok=True)
+        self.systemctl("daemon-reload", check=False)
+
+    def log_hint(self) -> str:
+        return f"{self.root}/.local/exec/logs/{self.unit}.log" if DARWIN else f"journalctl --user -u {self.unit}"
+
+    def gui_run(self, argv: list[str], timeout: int = 90) -> tuple[int | None, str, str]:
+        """macOS: run a command once as a LaunchAgent of the user's GUI session, as the worker's executor
+        would (the login keychain is readable there, and not over plain SSH). (exit code, stdout, stderr);
+        the code is None when the session is missing or the command did not end in `timeout`."""
+        probe = f"com.agdev.worker.{self.unit}.probe"
+        tmp = Path(tempfile.mkdtemp(prefix="agdev-probe-"))
+        plist = tmp / f"{probe}.plist"
+        out, err = tmp / "out", tmp / "err"
+        with open(plist, "wb") as f:
+            plistlib.dump({"Label": probe, "ProgramArguments": argv, "RunAtLoad": True, "AbandonProcessGroup": False,
+                           "EnvironmentVariables": {"PATH": self.path_env(), "HOME": os.path.expanduser("~")},
+                           "WorkingDirectory": os.path.expanduser("~"), "StandardOutPath": str(out), "StandardErrorPath": str(err)}, f)
+        try:
+            self.launchctl("bootout", f"{self.domain()}/{probe}", check=False)
+            if self.launchctl("bootstrap", self.domain(), str(plist), check=False).returncode != 0:
+                return None, "", f"no GUI session for gui/{os.getuid()} (launchctl bootstrap failed)"
+            deadline, code = time.monotonic() + timeout, None
+            while time.monotonic() < deadline:
+                state = self.launchctl("print", f"{self.domain()}/{probe}", check=False).stdout
+                m = re.search(r"last exit code = (\d+)", state)
+                if m and "state = running" not in state:
+                    code = int(m.group(1))
+                    break
+                time.sleep(0.5)
+            return code, out.read_text(errors="replace") if out.exists() else "", err.read_text(errors="replace") if err.exists() else ""
+        finally:
+            self.launchctl("bootout", f"{self.domain()}/{probe}", check=False)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+LAN_PROBE = ("import sys, urllib.request\n"
+             "for u in sys.argv[1:]:\n"
+             "    try:\n"
+             "        with urllib.request.urlopen(u, timeout=15) as r: print(u, r.status)\n"
+             "    except Exception as e:\n"
+             "        print(u, 'FAILED', e); sys.exit(1)\n")
+
+
+def lan_check(w: WorkerHost, urls: list[str], python: Path | str | None = None) -> tuple[bool, str]:
+    """macOS: can the host's LaunchAgent context reach `urls`? Run in `gui/<uid>` with the interpreter the agents run
+    with (the SSH side is no evidence: Local Network privacy applies to a LaunchAgent's process, not to an ssh shell)."""
+    python = python or w.release_python() or w.uv_python()
+    if not python:
+        return False, "no uv-managed Python yet (the release's venv or `uv python find --managed-python`)"
+    code, out, err = w.gui_run([str(python), "-I", "-c", LAN_PROBE, *urls], timeout=60)
+    detail = (out.strip() or err.strip()).replace("\n", "; ")[-300:]
+    return code == 0, f"{python}: {detail or 'no output'}" if code is not None else f"{python}: {err.strip()}"
+
+
+def host_os() -> str:
+    if DARWIN:
+        done = subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True)
+        return f"macOS {done.stdout.strip() or '?'} ({os.uname().machine})"
+    try:
+        rel = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
+        name = f"{rel.get('NAME', '').strip(chr(34))} {rel.get('VERSION_ID', '').strip(chr(34))}".strip()
+    except OSError:
+        name = sys.platform
+    return f"{name} ({os.uname().machine})"
+
+
+def host_checks(w: WorkerHost, join: dict | None = None) -> list[dict]:
+    """What a run on this host needs (double_layer_network p3), checked before anything is written: each item
+    with `ok`, what was found and, when it is missing, the command that provides it. `join`: the join file's
+    contents (install), else the root's own tokens (status)."""
+    out: list[dict] = []
+    user = pwd.getpwuid(os.getuid()).pw_name
+    def item(name: str, ok: bool, found: str, fix: str = "", warn: bool = False) -> None:
+        out.append({"check": name, "ok": ok, "found": found, **({"fix": fix} if not ok and fix else {}), **({"warning": True} if warn else {})})
+    def version(cmd: list[str]) -> str | None:
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, env=w.env(), timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return (done.stdout.strip() or done.stderr.strip()).splitlines()[0] if done.returncode == 0 and (done.stdout.strip() or done.stderr.strip()) else None
+    node = version([w.node + "/node", "--version"])
+    major = int(re.match(r"v(\d+)", node).group(1)) if node and re.match(r"v(\d+)", node) else 0
+    item("node >= 24", major >= 24, f"{w.node}/node: {node or 'not found'}",
+         "install Node 24 or newer (e.g. the official tarball under ~/.local/node) and name its bin folder as [tools] node in worker.toml")
+    npm = version([w.node + "/npm", "--version"])
+    item("npm", bool(npm), f"{w.node}/npm: {npm or 'not found'}", "npm comes with Node's official tarball; reinstall Node in that folder")
+    uv = version([w.uv + "/uv", "--version"])
+    item("uv", bool(uv), f"{w.uv}/uv: {uv or 'not found'}", "curl -LsSf https://astral.sh/uv/install.sh | sh  (then [tools] uv = \"~/.local/bin\")")
+    git = shutil.which("git", path=w.path_env())
+    item("git", bool(git), git or "not found", "xcode-select --install  (or brew install git)" if DARWIN else "sudo apt-get install -y git")
+    py = shutil.which("python3", path=w.path_env())
+    pyv = version([py, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"]) if py else None
+    item("python >= 3.11", bool(pyv) and tuple(map(int, pyv.split("."))) >= (3, 11), f"{py or 'python3 not found'}: {pyv or '-'}",
+         "brew install python@3.12" if DARWIN else "sudo apt-get install -y python3")
+    if DARWIN:
+        # The executor is a LaunchAgent of the user's GUI session: it exists only while the user is logged in at the console.
+        gui_ok = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}"], capture_output=True, text=True).returncode == 0
+        item("GUI session", gui_ok, f"gui/{os.getuid()} {'present' if gui_ok else 'missing'} ({user})",
+             f"log {user} in at this Mac's console (and keep the session: the worker is a LaunchAgent in it; a login keychain is readable only there)")
+        # The agents' network permission is the interpreter's (Local Network privacy): checked from inside the GUI session.
+        urls = [urllib.parse.urljoin(c, "api/version") for c in [(join or {}).get("coordinator") or w.config().get("coordinator")
+                                                               or (read_json(w.installed, {}) or {}).get("coordinator")] if c]
+        if gui_ok and urls:
+            ok, found = lan_check(w, urls)
+            if not w.release_python() and not ok and "no uv-managed Python" in found:   # first install: re-checked after the build
+                item("LaunchAgent reaches the coordinator", True, f"not checked yet ({found}); checked again after the release is built", warn=True)
+            else:
+                item("LaunchAgent reaches the coordinator", ok, found,
+                     "System Settings > Privacy & Security > Local Network is not to be touched: the agents must run with the release's "
+                     "Python (worker-host agents rewrites them; see docs/install.md, A Mac as a worker host)")
+    else:
+        linger = subprocess.run(["loginctl", "show-user", user, "-p", "Linger", "--value"], capture_output=True, text=True).stdout.strip() if shutil.which("loginctl") else ""
+        item("lingering", linger == "yes", f"Linger={linger or 'unknown'} for {user}", f"sudo loginctl enable-linger {user}")
+    claude = w.claude if os.access(w.claude, os.X_OK) else None
+    item("agent harness (Claude Code)", bool(claude), w.claude if claude else f"{w.claude}: not found",
+         "curl -fsSL https://claude.ai/install.sh | bash  (then [tools] claude = \"~/.local/bin/claude\")")
+    if claude:
+        try:
+            if DARWIN:   # as the worker runs it, in the GUI session: over SSH the login keychain is locked and the login invisible
+                code, stdout, stderr = w.gui_run([claude, "auth", "status"])
+                if code is None:
+                    raise OSError(stderr or "no answer from the GUI session")
+                done = subprocess.CompletedProcess([], code, stdout, stderr)
+            else:
+                done = subprocess.run([claude, "auth", "status"], capture_output=True, text=True, env=w.env(), timeout=60)
+            logged = done.returncode == 0 and json.loads(done.stdout or "{}").get("loggedIn") is True
+            how = (json.loads(done.stdout or "{}").get("authMethod") if done.returncode == 0 else None) or done.stderr.strip()[-120:]
+        except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+            logged, how = Path(os.path.expanduser("~/.claude/.credentials.json")).is_file(), f"auth status unreadable ({error})"
+        item("agent harness logged in", logged, f"claude auth status: {'logged in' if logged else 'not logged in'} ({how})",
+             f"{claude} /login  (as {user}, once, in a terminal of the GUI session: the login lives in the login keychain)" if DARWIN else f"{claude} /login  (as {user}, once)")
+    mounts = {}
+    try:   # the kernel's table, not a stat of the path: a dead network mount hangs every stat of it
+        if DARWIN:   # `mount`: "//user@host/share on /Volumes/x (smbfs, ...)"
+            for line in subprocess.run(["mount"], capture_output=True, text=True, timeout=20).stdout.splitlines():
+                m = re.match(r".* on (.+) \(([^,)]+)", line)
+                if m:
+                    mounts[m.group(1)] = m.group(2)
+        else:
+            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+                parts = line.split(" - ")
+                mounts[line.split()[4].replace("\\040", " ")] = parts[1].split()[0] if len(parts) > 1 else "?"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for name, root in (w.c.get("shares") or {}).items():
+        path = Path(os.path.expanduser(root))
+        kind = mounts.get(str(path))
+        try:   # in a child with a deadline: a hard NFS mount whose server does not answer blocks in the kernel
+            done = subprocess.run(["ls", "-A", f"{path}/."], capture_output=True, text=True, timeout=40)
+            readable, why, empty = done.returncode == 0, done.stderr.strip()[-160:], not done.stdout.strip()
+        except subprocess.TimeoutExpired:
+            readable, why, empty = False, "does not answer within 40 s (a network mount whose server does not respond)", True
+        if readable and not kind and empty:   # an empty folder where a mount was meant: files written there stay on this disk
+            readable, why = False, "an empty folder, not a mount point (the share is not mounted)"
+        fix = (f"remount it as root: umount -l {path} && mount {path}" if kind and not readable else
+               f"mount it (e.g. an /etc/fstab line for {path}) or correct [shares] {name} in worker.toml")
+        item(f"share {name}", readable, f"{path}: {(f'a {kind} mount' if kind else 'a folder, not a mount point') if readable else why or 'missing or unreadable'}",
+             fix, warn=readable and not kind)
+    installed = read_json(w.installed, {}) or {}
+    coordinator = (join or {}).get("coordinator") or w.config().get("coordinator") or installed.get("coordinator")
+    token = (join or {}).get("token") or ((w.root / "worker.token").read_text().strip() if (w.root / "worker.token").is_file() else "")
+    me_ = (join or {}).get("worker") or w.config().get("worker")
+    if coordinator:
+        try:
+            with urllib.request.urlopen(urllib.parse.urljoin(coordinator, "api/version"), timeout=15) as r:
+                release = ((json.load(r).get("release") or {}).get("agdevworld") or "")[:12]
+            req = urllib.request.Request(urllib.parse.urljoin(coordinator, f"api/workers/{me_}/stops"), headers={"Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=15):
+                pass
+            item("coordinator", True, f"{coordinator} (release {release or '?'}) accepts {me_}'s token")
+        except urllib.error.HTTPError as error:
+            item("coordinator", False, f"{coordinator}: HTTP {error.code} for {me_}'s token", f"on the coordinator: agdevctl worker join {me_} (or worker add {me_} --replace), then install with the new join file")
+        except (OSError, ValueError) as error:
+            item("coordinator", False, f"{coordinator}: {error}", "check the network and that the coordinator's WFE service runs (agdevctl status on it)")
+    else:
+        item("coordinator", False, "no coordinator: not joined", "pass --join <file> from `agdevctl worker add|join` on the coordinator")
+    g = (join or {}).get("gitea") or {**w.gitea(), "token": (w.root / w.gitea().get("tokenFile", "gitea.token")).read_text().strip() if (w.root / w.gitea().get("tokenFile", "gitea.token")).is_file() else ""}
+    source = (join or {}).get("source") or installed.get("source") or ""
+    if source and git:
+        auth = ["-c", f"http.extraHeader=Authorization: token {g.get('token', '')}"] if g.get("url") and source.startswith(g["url"]) and g.get("token") else []
+        done = subprocess.run(["git", *auth, "ls-remote", "-h", source, "main"], capture_output=True, text=True, env={**w.env(), "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
+        item("coordinator's Gitea", done.returncode == 0, f"{safe_source(source)}: {'readable with the worker token' if done.returncode == 0 else done.stderr.strip()[-200:]}",
+             f"on the coordinator: agdevctl worker add {me_} --replace (a new Gitea token), then install with the new join file")
+    return out
+
+
+def check_report(checks: list[dict]) -> str:
+    return "\n".join(f"  {'ok  ' if c['ok'] and not c.get('warning') else 'warn' if c['ok'] else 'MISSING'} {c['check']}: {c['found']}"
+                     + (f"\n          -> {c['fix']}" if c.get("fix") else "") for c in checks)
+
+
+def apply_join(w: WorkerHost, join_file: Path) -> None:
+    """The coordinator's join file: the worker's identity, its two tokens and where its code comes from."""
+    join = json.loads(join_file.read_text())
+    if join.get("schema") != JOIN_SCHEMA:
+        raise SystemExit(f"{join_file} is not a worker join file ({JOIN_SCHEMA}); nothing was changed")
+    present = w.config().get("worker")
+    if present and present != join["worker"]:
+        raise SystemExit(f"{w.root} is worker {present}, the join file is for {join['worker']}; nothing was changed")
+    w.root.mkdir(parents=True, exist_ok=True)
+    write_private(w.root / "worker.token", join["token"] + "\n")
+    write_private(w.root / "gitea.token", join["gitea"]["token"] + "\n")
+    write_json(w.root / "gitea.json", {"url": join["gitea"]["url"], "owner": join["gitea"]["owner"], "tokenFile": "gitea.token"})
+    write_json(w.installed, {**(read_json(w.installed, {}) or {}), "instance": join["instance"], "coordinator": join["coordinator"], "worker": join["worker"],
+                             "label": join.get("label", join["worker"]), "source": join["source"], "joined": now()})
+    say(f"joined: worker {join['worker']} of {join['instance']} ({join['coordinator']})")
+
+
+def write_worker_settings(w: WorkerHost) -> None:
+    """Everything the root holds besides releases and state, from worker.toml and the joined identity."""
+    joined = read_json(w.installed, {}) or {}
+    if not joined.get("worker"):
+        raise SystemExit(f"{w.root} has not joined a coordinator: pass --join <file> from `agdevctl worker add|join` on it")
+    for sub in ("bin", "copies", "overlays", ".local/exec/logs", "state/agautolab", "state/system", "service/releases"):
+        (w.root / sub).mkdir(parents=True, exist_ok=True)
+    (w.root / ".local" / "worker").mkdir(parents=True, exist_ok=True)
+    os.chmod(w.root / ".local" / "worker", 0o700)
+    display = w.c.get("display", {})
+    shares = {k: {"root": os.path.expanduser(v)} for k, v in w.c.get("shares", {}).items()}
+    facts = {"os": host_os()}
+    if display.get("display"):
+        facts["display"] = f"{display['display']} — the desktop session of the person at this machine; windows you open are seen there"
+    if shares:
+        facts["shared areas"] = f"{', '.join(shares)} (wfe share list)"
+    facts.update({k: str(v) for k, v in w.c.get("facts", {}).items()})
+    write_json(w.root / "worker.json", {"coordinator": joined["coordinator"], "worker": joined["worker"], "label": w.c.get("label") or joined.get("label") or joined["worker"],
+                                        "tokenFile": "worker.token", "facts": facts})
+    write_json(w.root / "shares.json", {"shares": shares})
+    env = {"DISPLAY": display.get("display"), "XAUTHORITY": display.get("xauthority"), **w.c.get("env", {})}
+    env = {k: v for k, v in env.items() if v}
+    lines = ["# The executor of worker " + joined["worker"] + " (written by agdevctl worker-host from worker.toml).",
+             "# Requests and notification are the coordinator's: intake and notify stay off here.",
+             f"wfe = [{json.dumps(str(w.root / 'bin' / 'wfe'))}]", f"worker = {json.dumps(joined['worker'])}", "", "[env]",
+             *[f"{k} = {json.dumps(v)}" for k, v in env.items()], "", "[notify]", "enabled = false", "", "[intake]", "enabled = false", ""]
+    (w.root / "wfexec.toml").write_text("\n".join(lines))
+    agents = ['schema = "ag.agent-config.v1"', "", "[local.harness.claude_code]", f"command = {json.dumps(w.claude)}", ""]
+    if w.c.get("agents_local", "").strip():
+        agents += [w.c["agents_local"].strip(), ""]
+    write_private(w.root / "state" / "agautolab" / "agents.local.toml", "\n".join(agents))
+    launcher = w.root / "bin" / "wfe"
+    launcher.write_text("#!/bin/sh\n# wfe on this worker: the coordinator's client (workflow_editor/cli/remote.ts), from the release in service/current.\n"
+                        "# Written by agdevctl worker-host.\n"
+                        f"NODE_COMPILE_CACHE=\"${{NODE_COMPILE_CACHE:-{w.root}/.local/node-compile-cache}}\"; export NODE_COMPILE_CACHE\n"
+                        f"WFE_WORKER_AREA={shlex.quote(str(w.root))} exec {shlex.quote(w.node + '/node')} {shlex.quote(str(w.service / 'current' / 'cli' / 'wfe.ts'))} \"$@\"\n")
+    os.chmod(launcher, 0o755)
+    if DARWIN:
+        write_tool_launcher(w)
+    current = w.service / "current" / "system" / "agautolab"
+    if DARWIN:
+        return write_worker_plists(w, joined, current, env)
+    unit_dir = Path(os.path.expanduser("~/.config/systemd/user"))
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    env_lines = [f"Environment={k}={v}" for k, v in {"PATH": w.path_env(), **{k: v for k, v in env.items() if k in ('DISPLAY', 'XAUTHORITY')}}.items()]
+    (unit_dir / f"{w.unit}.service").write_text("\n".join([
+        "[Unit]", f"Description=agdev worker {joined['worker']} of {joined.get('instance', '?')} (agautolab.wfexec; agdevctl worker-host)", "After=network-online.target", "",
+        "[Service]", *env_lines, f"WorkingDirectory={current}", f"ExecStart={current}/.venv/bin/python -m agautolab.wfexec --settings {w.root}/wfexec.toml",
+        "# Agents run in process groups of their own and outlive an executor restart or an update.", "KillMode=process", "Restart=always", "RestartSec=5", "",
+        "[Install]", "WantedBy=default.target", ""]))
+    # The follower (double_layer_network p3): every few minutes, the coordinator's release is compared with this
+    # worker's; a new one is built beside the current one and switched to once no attempt is live.
+    tool = w.root / "bin" / "agdevctl"
+    (unit_dir / f"{w.unit}-follow.service").write_text("\n".join([
+        "[Unit]", f"Description=agdev worker {joined['worker']}: follow the coordinator's release (agdevctl worker-host follow)", "",
+        "[Service]", "Type=oneshot", *env_lines[:1], f"WorkingDirectory={w.root}",
+        f"ExecStart=/usr/bin/env python3 {tool} worker-host follow --input {w.input_path}", "Nice=10", ""]))
+    (unit_dir / f"{w.unit}-follow.timer").write_text("\n".join([
+        "[Unit]", f"Description=agdev worker {joined['worker']}: follow the coordinator's release", "",
+        "[Timer]", "OnBootSec=120", f"OnUnitActiveSec={WORKER_FOLLOW_SECONDS}", "", "[Install]", "WantedBy=timers.target", ""]))
+
+
+def write_tool_launcher(w: WorkerHost) -> None:
+    """macOS: <root>/bin/agdevctl runs the release's tool with the release's Python (not Apple's 3.9, not Homebrew's)."""
+    launcher = w.root / "bin" / "agdevctl"
+    tmp = launcher.with_name(".agdevctl.new")
+    py = w.service / "current" / "system" / "agautolab" / ".venv" / "bin" / "python"
+    tool = w.service / "current" / "system" / "install" / "agdevctl"
+    tmp.write_text("#!/bin/sh\n# agdevctl on this worker: the release's tool with the release's Python. Written by agdevctl worker-host.\n"
+                   f"exec {shlex.quote(str(py))} {shlex.quote(str(tool))} \"$@\"\n")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, launcher)
+
+
+def write_worker_plists(w: WorkerHost, joined: dict, current: Path, env: dict) -> None:
+    """macOS: the executor and the follower as LaunchAgents (~/Library/LaunchAgents), loaded into the user's GUI
+    session (`gui/<uid>`) by WorkerHost.launchd_load. Only there can the agents read the login keychain."""
+    logs = w.root / ".local" / "exec" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    path_env = {"PATH": w.path_env(), "HOME": os.path.expanduser("~"), "LANG": "en_US.UTF-8", **{k: v for k, v in env.items() if k in ("DISPLAY", "XAUTHORITY")}}
+    Path(os.path.expanduser("~/Library/LaunchAgents")).mkdir(parents=True, exist_ok=True)
+    # AbandonProcessGroup is KillMode=process: agents run in process groups of their own and outlive an executor
+    # restart or an update; ProcessType Standard keeps launchd from throttling the release builds it runs.
+    write_plist(w.plist("service"), {
+        "Label": w.label("service"), "ProgramArguments": [str(current / ".venv" / "bin" / "python"), "-m", "agautolab.wfexec", "--settings", str(w.root / "wfexec.toml")],
+        "WorkingDirectory": str(current), "EnvironmentVariables": path_env, "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5,
+        "AbandonProcessGroup": True, "ProcessType": "Standard",
+        "StandardOutPath": str(logs / f"{w.unit}.log"), "StandardErrorPath": str(logs / f"{w.unit}.log")})
+    write_plist(w.plist("follow"), {
+        "Label": w.label("follow"), "ProgramArguments": [*w.tool_cmd(), "worker-host", "follow", "--input", str(w.input_path)],
+        "WorkingDirectory": str(w.root), "EnvironmentVariables": {"PATH": w.path_env(), "HOME": os.path.expanduser("~")},
+        "StartInterval": WORKER_FOLLOW_SECONDS, "RunAtLoad": False, "ProcessType": "Standard", "LowPriorityIO": True, "Nice": 10,
+        "StandardOutPath": str(logs / f"{w.unit}-follow.log"), "StandardErrorPath": str(logs / f"{w.unit}-follow.log")})
+
+
+def worker_mirror(w: WorkerHost) -> Path:
+    source = w.source()
+    if not source:
+        raise SystemExit(f"{w.installed} names no source: join the coordinator first (--join)")
+    g = w.gitea()
+    auth = []
+    if g.get("url") and source.startswith(g["url"]) and (w.root / g.get("tokenFile", "gitea.token")).is_file():
+        auth = ["-c", f"http.extraHeader=Authorization: token {(w.root / g.get('tokenFile', 'gitea.token')).read_text().strip()}"]
+    if not w.mirror.exists():
+        run(["git", *auth, "clone", "-q", "--bare", source, str(w.mirror)])
+    run(["git", *auth, "-C", str(w.mirror), "fetch", "-q", "--prune", source, "+refs/heads/*:refs/heads/*"])
+    return w.mirror
+
+
+def coordinator_release(w: WorkerHost) -> str:
+    url = w.config().get("coordinator") or (read_json(w.installed, {}) or {}).get("coordinator")
+    with urllib.request.urlopen(urllib.parse.urljoin(url, "api/version"), timeout=20) as response:
+        release = (json.load(response).get("release") or {}).get("agdevworld")
+    if not release:
+        raise SystemExit(f"the coordinator {url} runs no installed release; name a commit")
+    return release
+
+
+def build_worker_release(w: WorkerHost, commit: str | None, log: Path | None = None) -> str:
+    """`log`: the build's output goes there (the follower), else to this terminal."""
+    mirror = worker_mirror(w)
+    sha = run(["git", "-C", str(mirror), "rev-parse", "--verify", f"{commit or coordinator_release(w)}^{{commit}}"], capture=True).stdout.strip()
+    if (w.service / "releases" / sha / "RELEASE.json").is_file():
+        say(f"release {sha[:12]} is built")
+        return sha
+    script = w.root / ".local" / "release-script.sh"
+    script.write_text(run(["git", "-C", str(mirror), "show", f"{sha}:scripts/wfe-release.sh"], capture=True).stdout)
+    if "WFE_RELEASE_KIND" not in script.read_text():
+        raise SystemExit(f"{sha[:12]} predates worker releases (its scripts/wfe-release.sh has no WFE_RELEASE_KIND); nothing was changed")
+    def version(*cmd: str) -> str:
+        done = subprocess.run(list(cmd), capture_output=True, text=True, env=w.env())
+        return (done.stdout.strip().splitlines() or ["unknown"])[0].replace(" ", "_")
+    runtime = f"node={version(w.node + '/node', '--version')} uv={version(w.uv + '/uv', '--version')} python={version('python3', '--version')} git={version('git', '--version')}"
+    say(f"building worker release {sha[:12]} (runtime dependencies and the executor; no web build)")
+    cmd = ["nice", "-n", "10", "sh", str(script), "build", str(w.root), sha]
+    env = w.env(WFE_RELEASE_KIND="worker", WFE_RELEASE_REPO=str(mirror), WFE_RELEASE_STATE=str(w.root / "state"), AGDEV_RUNTIME=runtime, AGDEV_SOURCE=safe_source(w.source()))
+    if log is None:
+        run(cmd, cwd=str(w.root), env=env)
+        return sha
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("w") as out:
+        done = subprocess.run(cmd, cwd=str(w.root), env=env, stdout=out, stderr=subprocess.STDOUT, text=True)
+    if done.returncode != 0 or not (w.service / "releases" / sha / "RELEASE.json").is_file():
+        tail = [x.strip() for x in log.read_text(errors="replace").splitlines() if x.strip()][-3:]
+        raise SystemExit(f"the build of {sha[:12]} exited {done.returncode}: {' | '.join(tail)[-400:] or 'no output'} (log {log})")
+    return sha
+
+
+class StillLive(SystemExit):
+    """The switch waits: attempts are live (the follower tries again at its next round)."""
+
+
+def worker_switch(w: WorkerHost, sha: str, wait: int, at_once: bool = False) -> None:
+    """Make `sha` current and restart the executor once no attempt is live (WorkerHost.live: a held attempt whose
+    process has ended does not hold it; what it owes is done by the new release). Meanwhile the worker claims
+    nothing new (`drain` in update.json, read by remote.ts), so arriving work cannot postpone the switch. The
+    executor is stopped first (KillMode=process: agents keep running); an attempt it took just before is never
+    ended: the old release starts again and the switch waits. `at_once` (update --now): switch while attempts
+    are live; their agents keep running and the new executor adopts them."""
+    if not (w.service / "releases" / sha / "RELEASE.json").is_file():
+        raise SystemExit(f"release {sha[:12]} is not built here (worker-host update --commit {sha[:12]})")
+    previous = w.current()
+    deadline = time.monotonic() + wait
+    w.set_update(state="waiting", target=sha, drain=True, attempts=w.live())
+    while True:
+        live = [] if at_once else w.live()
+        if not live:
+            if w.active():
+                w.stop()
+            live = [] if at_once else w.live()
+            if not live:
+                break
+            if previous:
+                w.start()
+        w.set_update(state="waiting", target=sha, drain=True, attempts=live)
+        if time.monotonic() >= deadline:
+            raise StillLive(f"live attempts {live}; release {sha[:12]} is built and stays unselected, and this worker claims nothing new "
+                            f"until it switches (an update never ends an attempt): run again later, with --wait <seconds>, or --now")
+        say(f"waiting for live attempts {live} to end before switching to {sha[:12]}")
+        time.sleep(30)
+    moved = envelope_copies(w)
+    if moved:
+        say(f"{len(moved)} run copies moved from the old layout (<run>/tree) to the envelope (<run>/source)")
+    link = w.service / "current.new"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    os.symlink(f"releases/{sha}", link)
+    os.replace(link, w.service / "current")
+    write_worker_settings(w)
+    tool = w.service / "current" / "system" / "install" / "agdevctl"
+    if tool.is_file() and not DARWIN:   # macOS: bin/agdevctl is a launcher onto the release's tool (write_tool_launcher)
+        shutil.copy2(tool, w.root / "bin" / ".agdevctl.new")
+        os.replace(w.root / "bin" / ".agdevctl.new", w.root / "bin" / "agdevctl")
+    w.set_update()   # the new executor claims again
+    w.activate()
+    write_json(w.installed, {**(read_json(w.installed, {}) or {}), "release": sha, "previous": previous if previous != sha else (read_json(w.installed, {}) or {}).get("previous"), "switched": now()})
+    keep = {sha, previous, (read_json(w.installed, {}) or {}).get("previous")}
+    built = sorted((p for p in (w.service / "releases").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in [p for p in built if p.name not in keep][max(0, WORKER_RELEASES_KEPT - len(keep - {None})):]:
+        shutil.rmtree(old, ignore_errors=True)
+    say(f"current: {sha[:12]} (was {previous[:12] if previous else 'none'}); {w.unit} restarted")
+    worker_seen(w, sha)
+
+
+def envelope_copies(w: WorkerHost) -> list[str]:
+    """A worker of code before the envelope layout (5be2f5f) kept each run's checkout at copies/<ws>/<wf>/<run>/tree;
+    the worker now opens <run>/source. Moved while the executor is stopped, so a later attempt opens its own copy."""
+    moved = []
+    for tree in sorted((w.root / "copies").glob("*/*/*/tree")):
+        if tree.is_dir() and not tree.is_symlink() and not (tree.parent / "source").exists():
+            os.rename(tree, tree.parent / "source")
+            moved.append(str(tree.parent.relative_to(w.root / "copies")))
+    return moved
+
+
+def worker_seen(w: WorkerHost, sha: str, seconds: int = 90) -> None:
+    url, me = w.config()["coordinator"], w.config()["worker"]
+    deadline, last = time.monotonic() + seconds, {}
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(urllib.parse.urljoin(url, "api/workers"), timeout=10) as response:
+                last = next((x for x in json.load(response)["workers"] if x["id"] == me), {})
+        except Exception as error:  # noqa: BLE001 - shown at the end
+            last = {"error": str(error)}
+        # `release` (a coordinator of this change onward), else the reported fact itself.
+        if last.get("state") == "available" and (last.get("release") or (last.get("facts") or {}).get("release")) == sha:
+            say(f"the coordinator sees {me} available at {sha[:12]}{' (not its own release)' if last.get('releaseDiffers') else ''}")
+            return
+        time.sleep(5)
+    raise SystemExit(f"the coordinator does not see {me} available at {sha[:12]} within {seconds}s: {json.dumps({k: last.get(k) for k in ('state', 'release', 'error')})}; "
+                     f"{w.log_hint()}")
+
+
+class follow_lock:
+    """One follower or update at a time on a root."""
+    def __init__(self, w: WorkerHost, block: bool):
+        self.path, self.block, self.fd = w.root / ".local" / "worker" / "update.lock", block, None
+
+    def __enter__(self):
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.block else fcntl.LOCK_NB))
+        except BlockingIOError:
+            os.close(self.fd)
+            self.fd = None
+            return False
+        return True
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+def worker_follow(w: WorkerHost) -> None:
+    """One round of the follower (double_layer_network p3): the worker pulls the coordinator's release. A new one
+    is built beside the current one while the worker goes on claiming; once built, the worker claims nothing new
+    and switches when no attempt is live. A failed build leaves the worker on its release, claiming, and is not
+    tried again until the coordinator runs another release. Every state is written to update.json, which the
+    heartbeat reports (GET /api/workers: facts.update)."""
+    w.in_follow = True
+    with follow_lock(w, block=False) as got:
+        if not got:
+            return say("an update or another follower holds this root; nothing to do")
+        try:
+            target = coordinator_release(w)
+        except (OSError, SystemExit, ValueError) as error:   # the coordinator away: nothing changes here
+            return say(f"the coordinator's release cannot be read ({error}); nothing changed")
+        before = w.update_state()
+        current = w.current()
+        mirror_head = None
+        pinned = (read_json(w.installed, {}) or {}).get("pinned")
+        if pinned and pinned == current and target != current:
+            w.set_update(state="pinned", target=target, drain=False, reason=f"the operator switched to {current[:12]} (worker-host switch); "
+                         f"worker-host update follows the coordinator again")
+            return say(f"pinned at {current[:12]} by worker-host switch; not following {target[:12]}")
+        if target == current:
+            if before:
+                w.set_update()
+            return say(f"at the coordinator's release {target[:12]}")
+        if before.get("state") == "failed" and before.get("target") == target:
+            return say(f"the build of {target[:12]} failed ({before.get('reason')}); tried again at the coordinator's next release "
+                       f"or with worker-host update")
+        if not (w.service / "releases" / target / "RELEASE.json").is_file():
+            w.set_update(state="building", target=target, drain=False)
+            try:
+                mirror_head = build_worker_release(w, target, log=w.root / ".local" / "worker" / f"build-{target[:12]}.log")
+            except (SystemExit, subprocess.CalledProcessError, OSError) as error:
+                reason = str(error) if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}"
+                w.set_update(state="failed", target=target, drain=False, reason=reason[-500:])
+                return say(f"build failed: {reason}")
+            if mirror_head != target:   # a short name resolved elsewhere: never switch to what was not asked
+                w.set_update(state="failed", target=target, drain=False, reason=f"{target} resolved to {mirror_head}")
+                return
+        try:
+            worker_switch(w, target, wait=0)
+        except StillLive as waiting:
+            return say(str(waiting))
+        except SystemExit as error:
+            w.set_update(state="failed", target=target, drain=False, reason=f"switch: {error}"[-500:])
+            raise
+
+
+def cmd_worker_host(args) -> None:
+    if os.geteuid() == 0:
+        raise SystemExit("worker-host runs as the worker's own user (its systemd user unit and lingering, or on macOS its LaunchAgent), without sudo")
+    w = WorkerHost(Path(os.path.expanduser(args.input)))
+    if args.action == "install":
+        join = json.loads(Path(args.join).read_text()) if args.join else None
+        if not DARWIN and subprocess.run(["loginctl", "show-user", pwd.getpwuid(os.getuid()).pw_name, "-p", "Linger", "--value"], capture_output=True, text=True).stdout.strip() != "yes":
+            run(["loginctl", "enable-linger"], check=False)   # allowed to the user by some polkit rules; checked next
+        checks = host_checks(w, join)
+        missing = [c for c in checks if not c["ok"]]
+        print(check_report(checks))
+        if missing:
+            raise SystemExit(f"this host lacks {', '.join(c['check'] for c in missing)}; nothing was written. Provide them and install again")
+        if args.join:
+            apply_join(w, Path(args.join))
+        write_worker_settings(w)
+        sha = build_worker_release(w, args.commit)
+        worker_switch(w, sha, args.wait)
+        if DARWIN:
+            ok, found = lan_check(w, [urllib.parse.urljoin(w.config()["coordinator"], "api/version")])
+            say(f"LaunchAgent reaches the coordinator: {'ok' if ok else 'NOT OK'} ({found})")
+            if not ok:
+                raise SystemExit("installed, but the LaunchAgent context cannot reach the coordinator: the follower will not see new releases")
+        if args.join:
+            say(f"the join file {args.join} holds the worker's tokens and is no longer needed here: remove it")
+    elif args.action == "update":
+        with follow_lock(w, block=True):
+            sha = build_worker_release(w, args.commit)
+            write_json(w.installed, {k: v for k, v in (read_json(w.installed, {}) or {}).items() if k != "pinned"})
+            if sha == w.current():
+                say(f"{sha[:12]} is already current")
+                w.set_update()
+                return worker_seen(w, sha)
+            worker_switch(w, sha, args.wait, at_once=args.now)
+    elif args.action == "follow":
+        return worker_follow(w)
+    elif args.action == "switch":
+        target = args.commit or (read_json(w.installed, {}) or {}).get("previous")
+        if not target:
+            raise SystemExit("no previous release is recorded; name one")
+        match = [p.name for p in (w.service / "releases").iterdir() if p.name.startswith(target) and (p / "RELEASE.json").is_file()]
+        if len(match) != 1:
+            raise SystemExit(f"{target} names {len(match)} built releases here: {match}")
+        with follow_lock(w, block=True):
+            worker_switch(w, match[0], args.wait, at_once=args.now)
+            # The follower leaves a release the operator chose until the next `worker-host update`.
+            write_json(w.installed, {**(read_json(w.installed, {}) or {}), "pinned": match[0]})
+    elif args.action == "status":
+        built = sorted(p.name[:12] for p in (w.service / "releases").iterdir() if (p / "RELEASE.json").is_file()) if (w.service / "releases").is_dir() else []
+        follower = w.follower()
+        checks = host_checks(w)
+        print(json.dumps({"root": str(w.root), "worker": w.config().get("worker"), "coordinator": w.config().get("coordinator"), "unit": w.unit, "active": w.active(),
+                          "current": w.current(), "previous": (read_json(w.installed, {}) or {}).get("previous"), "built": built, "held": sorted(w.held()),
+                          "live": w.live(), "follower": follower, "update": w.update_state() or None, "checks": checks}, indent=1))
+        if [c for c in checks if not c["ok"]]:
+            raise SystemExit("this host lacks: " + ", ".join(c["check"] for c in checks if not c["ok"]) + "\n" + check_report(checks))
+    elif args.action == "agents":
+        # The one-time move of a host whose agents run with another Python (or whose follower cannot reach the
+        # coordinator): rewrite the settings, the launcher and the LaunchAgents from the current release, load them.
+        if not w.current():
+            raise SystemExit("no release is current here: worker-host update first")
+        with follow_lock(w, block=True):
+            write_worker_settings(w)
+            w.activate()
+        urls = [urllib.parse.urljoin(w.config().get("coordinator", ""), "api/version")]
+        if DARWIN:
+            ok, found = lan_check(w, urls)
+            say(f"LaunchAgent reaches the coordinator: {'ok' if ok else 'NOT OK'} ({found})")
+            if not ok:
+                raise SystemExit("the agents were rewritten, but the LaunchAgent context cannot reach the coordinator")
+    elif args.action == "uninstall":
+        if args.confirm_worker != w.config().get("worker"):
+            raise SystemExit(f"--confirm-worker must name this root's worker ({w.config().get('worker')}); nothing was changed")
+        if w.held():
+            raise SystemExit(f"the worker holds {sorted(w.held())}; nothing was changed")
+        w.remove_units()
+        if args.delete_root:
+            shutil.rmtree(w.root)
+            say(f"{w.unit} and {w.root} removed")
+        else:
+            say(f"{w.unit} removed; {w.root} kept (copies, logs, state)")
+
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agdevctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", required=True, help="the installation's instance.toml")
+    parser.add_argument("--config", help="the installation's instance.toml (every command but worker-host)")
     commands = parser.add_subparsers(dest="command", required=True)
     add = lambda name, func, help: commands.add_parser(name, help=help).set_defaults(func=func) or commands.choices[name]  # noqa: E731
     add("init", cmd_init, "create the root, instance id and secrets; safe to repeat")
@@ -2656,7 +3659,30 @@ def main() -> None:
     access.add_argument("--key-file", required=True)
     target = add("target", cmd_target, "prepare runs here to operate the installation in [targets.<name>] (key, verified host key)")
     target.add_argument("name")
+    wk = add("worker", cmd_worker, "the coordinator's remote workers: add | join | list | remove (docs/install.md, Workers)")
+    wk.add_argument("action", choices=["add", "join", "list", "remove"])
+    wk.add_argument("id", nargs="?")
+    wk.add_argument("--label", help="add: what people read for it")
+    wk.add_argument("--lanes", help="add: extra lanes, comma-separated (workers.md, Lanes)")
+    wk.add_argument("--gitea-token-file", help="add: an existing Gitea token for it instead of making one")
+    wk.add_argument("--replace", action="store_true", help="add: new tokens for an existing worker")
+    wk.add_argument("--force", action="store_true", help="remove: even with queued jobs for it")
+    wk.add_argument("--out", help="add, join: where to write the join file (default <area>/workers/<id>.join.json)")
+    wh = add("worker-host", None, "on a worker host, as its user, without --config: install | update | switch | follow | status | uninstall")
+    wh.set_defaults(func=None, host=True)
+    wh.add_argument("action", choices=["install", "update", "switch", "follow", "status", "agents", "uninstall"])
+    wh.add_argument("--input", default="~/agdev-worker/worker.toml", help="the worker's inputs (its root is the file's folder unless root names one)")
+    wh.add_argument("--join", help="install: the join file from `agdevctl worker add|join` on the coordinator")
+    wh.add_argument("--commit", help="install, update: the release (default the coordinator's); switch: a built release (default the previous)")
+    wh.add_argument("--wait", type=int, default=3600, help="seconds to wait for live attempts to end before switching (default 3600)")
+    wh.add_argument("--now", action="store_true", help="update, switch: switch without waiting for live attempts (their agents keep running; the new executor adopts them)")
+    wh.add_argument("--confirm-worker", help="uninstall: this root's worker id")
+    wh.add_argument("--delete-root", action="store_true", help="uninstall: also delete the root (copies, logs, state)")
     args = parser.parse_args()
+    if getattr(args, "host", False):
+        return cmd_worker_host(args)
+    if not args.config:
+        parser.error("--config is required")
     i = Instance(Path(args.config))
     if i.manager == "systemd" and os.geteuid() != 0:
         raise SystemExit("agdevctl runs as root (sudo) here: it administers Docker, units and accounts for this installation")

@@ -88,6 +88,11 @@ export interface WorkflowSummary {
   approvals?: Record<ApprovalKind, ApprovalState['status']>
   delegates: string[]
   intake?: boolean // takes requests (acceptsRequests: delegations, submissions)
+  node?: string // bette_gui p1: the execution node this workflow names for its own runs (absent: the project's)
+  // general_workflow p1: a shared workflow of the owner's catalog (file shared:<id>, read-only),
+  // or an own file that has the id of a shared one the project would otherwise have.
+  shared?: { id: string; revision: number; catalog: string; readOnly: true }
+  shadows?: { id: string; revision: number }
 }
 
 export interface ProjectResponse {
@@ -171,6 +176,10 @@ export interface RunSummary {
   decision?: 'accepted' | 'rejected'
   hold?: { kind: string; by: string } // a hold in force (p8 ex1)
   status?: import('./status.ts').RunStatus // the shared reading (p8 ex1, shared/status.ts)
+  ended?: string | null // when the execution ended (expo p2)
+  // expo p2: what the person has seen of it, derived at read time (docs/reviews.md *Looked over together*)
+  level?: import('./run.ts').RunLevel
+  levelOf?: Omit<ReturnType<typeof import('./run.ts').runLevel>, 'level'>
 }
 
 export interface RunFile { name: string; size: number; modified: string }
@@ -205,6 +214,11 @@ export interface RunResponse {
   revInfo?: HistoryRev
   record?: RunRecord
   problem?: FileProblem & { code?: string }
+  // fixes/longtask_board p3: the run's folder was deleted after its keep; what is shown is its record, read-only (or nothing but this).
+  deleted?: { at: string; by: string; why: string; state: string | null; cancelled: boolean }
+  // controllable_run p1: a deleted run whose declaration committed no run.json (record: documents | none):
+  // its summary, from the committed summary.json or from its tombstone, and which of the two it is.
+  summary?: { from: 'summary.json' | 'tombstone'; summary: import('./runSummary.ts').RunRecordSummary }
   bundle: Record<string, { file: string; workflow?: Workflow; problem?: string; text?: string }>
   // Adjusted revisions of the root workflow (p7), in order; the last is in force.
   revisions?: { revision: string; file: string; workflow?: Workflow; text?: string }[]
@@ -241,14 +255,20 @@ export interface DashboardWorkspace {
   runsError?: string
 }
 
+// shared_remote p1: a repository used in place on another installation's Gitea: its clone URL and default branch.
+export interface SharedRemote { url: string; branch: string }
 export interface DashboardProject {
   id: string
-  root: { key: string; fullName?: string; htmlUrl?: string; error?: string }
+  root: { key: string; fullName?: string; htmlUrl?: string; error?: string; remote?: SharedRemote }
   name?: string
   intent?: string
   devdocs?: string
   definition: Observation // where name, intent and devdocs mode were read
   workspaces: DashboardWorkspace[]
+  // bette_gui p1: where its runs are performed (its committed execution.node, else where its recent attempts
+  // ran, else the area's default node: ProjectExecutionView) and its project services (docs/services.md), summarized.
+  execution?: { node: string; from: 'project' | 'recent' | 'default'; known: boolean }
+  services?: { service: string; node: string; status: string; url: string | null }[]
 }
 
 export interface RepositoryUse { project: string; path: string; source: string; at: string }
@@ -258,6 +278,7 @@ export interface DashboardRepository {
   category: 'root' | 'devdocs' | 'study' | 'wedo' | 'catalog' | 'other'
   description: string
   registered: { owner: string; name: string }
+  remote?: SharedRemote
   gitea: { state: 'ok' | 'renamed' | 'missing' | 'unknown'; fullName?: string; htmlUrl?: string; description?: string; empty?: boolean; error?: string; at: string }
   usedBy: RepositoryUse[]
   usageUnknown: { project: string; error: string }[] // projects whose usage could not be read
@@ -269,7 +290,7 @@ export interface DashboardResponse {
   gitea: { state: 'ok' | 'unconfigured' | 'unreachable'; url?: string; owner?: string; error?: string }
   executor: { state: 'available' | 'unavailable' | 'unknown' | 'not-configured'; detail?: string; at?: string }
   // project_migration p7: every execution node (worker) and its last contact.
-  workers?: { id: string; label: string; local: boolean; state: 'available' | 'unavailable' | 'unknown'; at: string | null; detail: string }[]
+  workers?: { id: string; label: string; local: boolean; default?: boolean; state: 'available' | 'unavailable' | 'unknown'; at: string | null; detail: string }[]
   projects: DashboardProject[]
   repositories: DashboardRepository[]
   // Workspaces registered without a project entry (local-only projects).
@@ -312,15 +333,21 @@ export interface SiteView {
   instance: string | null
   gitea: string | null
   parent: { name: string; url: string } | null
+  // Links this installation adds to the Catalog page (site.json catalogLinks); none by default.
+  // A url is http(s), or a path below this service's own route (the page resolves it against its base).
+  catalogLinks: { name: string; url: string }[]
   // The release this service runs, from its RELEASE.json; null when it has none (a source checkout).
   release: { commit: string; built: string | null; commitUrl: string | null } | null
+  // The workbench (aggressive_modularization p1, docs/summon.md): the address of the service `workbench` of the
+  // project that fills the workbench-page role, while that service runs; null without the role or while it does not.
+  workbench?: { project: string; url: string } | null
   problems: string[]
 }
 
 // The management read model (GET api/manage; improve_multinodes p4, docs/management.md):
 // this installation, its directly configured peers and what it last heard
 // from each. Only what this installation knows: no peer is asked on read.
-export type ManageSample = import('./peers.ts').InstallationSample
+export type ManageSample = import('./views/peers.ts').InstallationSample
 export interface ManageIdentity { name: string | null; host: string | null; dashboard: string | null }
 export interface ManageLocal extends ManageIdentity {
   instance: string | null
@@ -344,3 +371,19 @@ export interface ManageResponse {
   configured: boolean; config: 'ok' | 'disabled' | 'invalid'; reason: string | null; at: string
   local: ManageLocal; self: string | null; ancestry: string[]; peers: ManagePeer[]
 }
+
+// cluster_building p2 (GET api/cluster/projects): every installation's projects as the
+// directory has them, with the pages a person needs on each installation.
+export interface ClusterProjectItem {
+  id: string; name: string | null; intent: string; state: string; repository: string | null; head: string | null
+  because: string[]; cluster: string | null; workflows: { id: string; name: string | null }[]; problem: string | null; page: string | null
+}
+export interface ClusterInstallation {
+  instance: string; name: string | null; host: string | null; state: 'fresh' | 'stale' | 'unavailable'; via: string | null; fetched: string | null; error: string | null
+  advertised: boolean
+  about: string | null // cluster_building p3: what the installation is for, in the owner's words
+  pages: { dashboard: string | null; conversations: string | null; catalog: string | null }
+  offers: { project: string; workflow: string; problem: string | null; derived: string | null }[]
+  projects: ClusterProjectItem[]
+}
+export interface ClusterProjectsResponse { source: string | null; fetched: string | null; stale: string | null; self: string | null; installations: ClusterInstallation[] }

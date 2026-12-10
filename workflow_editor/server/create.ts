@@ -21,7 +21,7 @@
 import { mkdir, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { AddSubmoduleResponse, CreateProjectResult, CreateStep } from '../shared/api.ts'
+import type { AddSubmoduleResponse, CreateProjectResult, CreateStep, RepoCategory } from '../shared/api.ts'
 import { DEVDOCS_MODES, ID_PATTERN, normalizeRepoPath, PROJECT_SCHEMA, type DevdocsMode } from '../shared/model.ts'
 import { readTextOrNull } from './files.ts'
 import { git, gitOk, LOCAL_TRANSPORT } from './git.ts'
@@ -31,7 +31,7 @@ import { sourceRootOf, SOURCE_DIR, STATE_DIR } from './layout.ts'
 import { beginEnvelope, finishEnvelope } from './provision.ts'
 import { assertNotProtected, loadBoundary } from './boundary.ts'
 import { Workspace } from './workspace.ts'
-import { FREEWORK, newProjectFreework, placeBasics } from './basics.ts'
+import { FREEWORK, placeBasics } from './basics.ts'
 import { newProjectText, parseProject } from './yamlDoc.ts'
 
 export interface CreateProjectOptions {
@@ -50,10 +50,30 @@ export interface CreateProjectOptions {
   resume?: boolean
   env?: Record<string, string> // extra Git environment (tests)
   failAfter?: string // test hook: stop after this step
+  subrepos?: SubrepoSpec[] // knowledge repositories (study/wedo…) made on Gitea and added as submodules
+}
+
+// A sub-repository made with the project (Gitea only): its own Gitea repository
+// with a README, a submodule at `path` with the relative URL ../<name>.git,
+// registered with its category.
+export interface SubrepoSpec { path: string; name: string; category: RepoCategory; description: string }
+
+// `--subrepo study` → study/study-<id>; `--subrepo <path>` → name = its last segment.
+// The category is the first segment when it is study or wedo, else other.
+export function subrepoSpec(id: string, raw: string): SubrepoSpec {
+  const i = raw.indexOf('=')
+  const head = (i < 0 ? raw : raw.slice(0, i)).trim(), given = i < 0 ? '' : raw.slice(i + 1).trim()
+  const path = normalizeRepoPath(head.includes('/') ? head : `${head}/${head}-${id}`)
+  if (!path || path === '.' || path === 'devdocs' || path.startsWith('devdocs/')) throw new Error(`--subrepo ${raw}: not a usable project-relative path`)
+  const name = path.split('/').at(-1)!
+  const first = path.split('/')[0]
+  const category: RepoCategory = first === 'study' || first === 'wedo' ? first : 'other'
+  const description = given || (category === 'study' ? `Literature and reference research for pj-${id}` : category === 'wedo' ? `Reusable practical findings from pj-${id}'s own work` : `${name} of pj-${id}`)
+  return { path, name, category, description }
 }
 
 const MARKER = '.agdev/create.json'
-interface Journal { id?: string; devdocs?: DevdocsMode; devdocsSource?: string | null; startedAt?: string; gitea?: Partial<Record<'root' | 'devdocs', { id: number; fullName: string }>> }
+interface Journal { id?: string; devdocs?: DevdocsMode; devdocsSource?: string | null; startedAt?: string; gitea?: Partial<Record<'root' | 'devdocs', { id: number; fullName: string }>>; subrepos?: Record<string, { id: number; fullName: string }> }
 
 // A Gitea repository for a creation: made now, made earlier by this creation
 // (the journal holds its id), or an empty one the person meant to reuse. A
@@ -160,6 +180,9 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
   if (!(DEVDOCS_MODES as readonly string[]).includes(mode)) return result(false, `devdocs mode "${mode}" must be directory or submodule`)
   if (mode === 'directory' && o.devdocsSource) return result(false, 'a devdocs source repository applies to the submodule mode only')
   if (o.gitea && o.devdocsSource) return result(false, 'with Gitea the devdocs repository is created on Gitea; an existing source is added later as a shared repository')
+  const subs = o.subrepos ?? []
+  if (subs.length && !o.gitea) return result(false, 'sub-repositories are made on Gitea; this creation has no Gitea')
+  if (new Set(subs.map(x => x.path)).size !== subs.length || new Set(subs.map(x => x.name)).size !== subs.length) return result(false, 'two sub-repositories share a path or a name')
   if (!o.gitea && mode === 'submodule' && !o.devdocsSource && !o.sourcesDir) return result(false, 'a submodule-mode project needs Gitea (or, for local fixtures, a sources directory)')
   if (o.gitea) {
     try { await o.gitea.login() } catch (e) { return result(false, `${(e as Error).message}; nothing was created`) }
@@ -185,7 +208,7 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
     await mkdir(dir, { recursive: true })
     const journal: Journal = resuming ? JSON.parse(await readTextOrNull(marker) ?? '{}') : {}
     if (resuming && (journal.id !== o.id || (journal.devdocs ?? 'submodule') !== mode)) throw new Error(`${MARKER} belongs to the creation of "${journal.id}" (${journal.devdocs}); resume it with the same id and devdocs mode`)
-    Object.assign(journal, { id: o.id, devdocs: mode, devdocsSource: o.devdocsSource ?? null, startedAt: journal.startedAt ?? new Date().toISOString(), gitea: journal.gitea ?? {} })
+    Object.assign(journal, { id: o.id, devdocs: mode, devdocsSource: o.devdocsSource ?? null, startedAt: journal.startedAt ?? new Date().toISOString(), gitea: journal.gitea ?? {}, subrepos: journal.subrepos ?? {} })
     const save = () => writeFile(marker, `${JSON.stringify(journal, null, 2)}\n`)
     await save()
     step('destination', resuming ? 'kept' : 'done', resuming ? `continuing in ${envelope}` : `created ${envelope} (checkout in ${SOURCE_DIR}/)`)
@@ -196,6 +219,7 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
     const gitEnv = g ? { ...env, ...(await g.gitEnv()) } : env
     const remoteRun = (cwd: string, args: string[]) => gitOk(cwd, args, { env: gitEnv, config: { 'init.defaultBranch': 'main' }, timeoutMs: 120_000 })
     const repos: Partial<Record<'root' | 'devdocs', GiteaRepo>> = {}
+    const subRepos: Record<string, GiteaRepo> = {}
     if (g) {
       const wanted: [('root' | 'devdocs'), string, string][] = [['root', `pj-${o.id}`, `${o.name.trim()} — project root`]]
       if (mode === 'submodule') wanted.push(['devdocs', `pj-${o.id}-devdocs`, `${o.name.trim()} — devdocs`])
@@ -205,6 +229,25 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
         journal.gitea![role] = { id: r.repo.id, fullName: r.repo.fullName }
         await save()
         step(`gitea ${role}`, r.status === 'created' ? 'done' : 'kept', `${r.repo.fullName} (${r.status})`)
+      }
+      for (const x of subs) {
+        const r = await ensureRepo(g, x.name, x.description, journal.subrepos![x.name], !!o.reuse)
+        subRepos[x.name] = r.repo
+        journal.subrepos![x.name] = { id: r.repo.id, fullName: r.repo.fullName }
+        await save()
+        step(`gitea ${x.name}`, r.status === 'created' ? 'done' : 'kept', `${r.repo.fullName} (${r.status})`)
+        if (await g.hasContent(r.repo.owner, r.repo.name)) { step(`${x.name} source`, 'kept', `${r.repo.fullName} already has its initial commit`); continue }
+        const work = join(envelope, STATE_DIR, `create-${x.name}`)
+        await rm(work, { recursive: true, force: true })
+        await run(dir, ['init', '--initial-branch=main', work])
+        await writeFile(join(work, 'README.md'), `# ${x.name}\n\n${x.description}.\n\nA ${x.category} repository of ${o.name.trim()} (pj-${o.id}), checked out at \`${x.path}\`.\n`)
+        await run(work, ['add', '-A'])
+        await run(work, ['commit', '-m', `Initialize ${x.name}`])
+        const sha = (await run(work, ['rev-parse', 'HEAD'])).trim()
+        await remoteRun(work, ['push', g.cloneUrl(r.repo.owner, r.repo.name), 'main'])
+        await rm(work, { recursive: true, force: true })
+        commits.push({ repository: r.repo.fullName, commit: sha, message: `Initialize ${x.name}` })
+        step(`${x.name} source`, 'done', `initial commit pushed to ${r.repo.fullName}`)
       }
       stop('gitea')
     }
@@ -225,7 +268,6 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
         await mkdir(join(work, 'workflows'), { recursive: true })
         await writeFile(join(work, 'README.md'), `# ${o.name.trim()} — devdocs\n\nRequests, plans, reports, workflow definitions (workflows/) and runs (runs/) of ${o.id}.\n`)
         await writeFile(join(work, 'workflows', '.gitkeep'), '')
-        await writeFile(join(work, 'workflows', `${FREEWORK}.yaml`), newProjectFreework()) // the basic workflow (p8/ex2)
         await run(work, ['add', '-A'])
         await run(work, ['commit', '-m', `Initialize devdocs for ${o.id}`])
         const sha = (await run(work, ['rev-parse', 'HEAD'])).trim()
@@ -247,7 +289,7 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
         if (head.code !== 0) throw new Error(`${bare} exists but has no main branch; inspect or remove it by hand, then resume`)
         step('devdocs source', 'kept', `${bare} already exists`)
       } else {
-        const made = await createLocalSource(bare, { 'README.md': `# ${o.name} — devdocs\n\nRequests, plans, reports and workflow definitions of ${o.id}.\nWorkflows are in workflows/*.yaml.\n`, 'workflows/.gitkeep': '', [`workflows/${FREEWORK}.yaml`]: newProjectFreework() }, `Initialize devdocs for ${o.id}`, env)
+        const made = await createLocalSource(bare, { 'README.md': `# ${o.name} — devdocs\n\nRequests, plans, reports and workflow definitions of ${o.id}.\nWorkflows are in workflows/*.yaml.\n`, 'workflows/.gitkeep': '' }, `Initialize devdocs for ${o.id}`, env)
         commits.push({ repository: bare, commit: made.commit, message: `Initialize devdocs for ${o.id}` })
         step('devdocs source', 'done', `created ${bare} with an initial commit (README.md, workflows/)`)
       }
@@ -303,25 +345,25 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
     }
     stop('devdocs submodule')
 
-    // ---- the basic workflows (p8/ex2, server/basics.ts) ----
-    // The same placement an existing project gets: never over a file or an
-    // id that is there. A devdocs source the person supplied is theirs: the
-    // placement is then left to wfe workflow basics.
-    if (mode === 'submodule' && o.devdocsSource) step('basic workflows', 'kept', `not placed in the supplied devdocs source; add them with wfe workflow basics --workspace ${o.id}`)
-    else {
-      const [placed] = await placeBasics(ws)
-      step('basic workflows', placed.status === 'added' ? 'done' : 'kept', `${FREEWORK}: ${placed.status === 'added' ? `added (${placed.file})` : `${placed.status} — ${placed.reason}`}`)
-      if (mode === 'submodule' && placed.status === 'added') {
-        // In submodule mode the file belongs to the devdocs repository.
-        await run(join(dir, 'devdocs'), ['add', '--', `workflows/${FREEWORK}.yaml`])
-        await run(join(dir, 'devdocs'), ['commit', '-m', `Add the basic workflow ${FREEWORK}`])
-        if (g && repos.devdocs) await remoteRun(join(dir, 'devdocs'), ['push', g.cloneUrl(repos.devdocs.owner, repos.devdocs.name), 'HEAD:main'])
-      }
+    // ---- sub-repositories (study/wedo…) ----
+    for (const x of subs) {
+      if ((await ws.submodulePaths()).some(s => normalizeRepoPath(s.path) === x.path)) { step(`submodule ${x.path}`, 'kept', 'already in .gitmodules'); continue }
+      if (await exists(join(dir, x.path))) throw new Error(`${x.path} exists but is not a submodule; move it aside by hand (nothing was deleted), then resume`)
+      await remoteRun(dir, ['submodule', 'add', '--', `../${x.name}.git`, x.path])
+      step(`submodule ${x.path}`, 'done', `git submodule add ../${x.name}.git ${x.path}`)
+    }
+
+    // ---- the basic workflows (general_workflow p1) ----
+    // freework is a shared workflow of the owner's catalog: nothing is written; the
+    // step says where the new project's freework comes from.
+    {
+      const [placed] = await placeBasics(ws).catch(e => [{ status: 'unavailable', reason: (e as Error).message }] as const)
+      step('basic workflows', 'kept', `${FREEWORK}: ${placed.status} — ${placed.reason}`)
     }
     stop('basic workflows')
 
     // ---- initial commit ----
-    await run(dir, ['add', '--', 'project.yaml', ...(mode === 'submodule' ? ['.gitmodules'] : []), 'devdocs'])
+    await run(dir, ['add', '--', 'project.yaml', ...(mode === 'submodule' || subs.length ? ['.gitmodules'] : []), 'devdocs', ...subs.map(x => x.path)])
     const staged = await git(dir, ['diff', '--cached', '--quiet'], { env })
     if (staged.code === 1) {
       const message = `Create project ${o.id}`
@@ -340,6 +382,10 @@ export async function createProject(o: CreateProjectOptions): Promise<CreateProj
       for (const role of ['root', 'devdocs'] as const) {
         const r = repos[role]
         if (r) await registerRepository(o.registryFile, { id: r.id, owner: r.owner, name: r.name, description: r.description }, role)
+      }
+      for (const x of subs) {
+        const r = subRepos[x.name]
+        await registerRepository(o.registryFile, { id: r.id, owner: r.owner, name: r.name, description: x.description }, x.category)
       }
       const p = await registerProject(o.registryFile, o.id, repoKey(repos.root!.id))
       step('project registration', p.status === 'registered' ? 'done' : 'kept', `project ${o.id} → ${repos.root!.fullName}${repos.devdocs ? ` (+ ${repos.devdocs.fullName})` : ''}`)

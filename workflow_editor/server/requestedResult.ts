@@ -139,7 +139,7 @@ export async function returnRequested(store: DelegateStore, target: { workspace:
   const before = rec.history.some(h => h.receipt === receipt)
   const r = await runOp(space, target.ref, { op: 'correction.receive', request: { run: owner }, result: { seq: done.seq }, text: o.instruction, reason: o.reason, from: by, ...(o.evidence ? { evidence: o.evidence } : {}), receipt } as never, { by, via: o.via })
   const id = r.record.history.find(h => h.receipt === receipt)?.change.correction?.[1] ?? Object.keys(r.record.corrections ?? {}).at(-1)!
-  const job = before ? null : await store.ctx.exec?.afterCorrection(ws, target.ref, id).catch(() => null) ?? null
+  const job = before ? null : (await store.ctx.exec?.continue(ws, target.ref).catch(() => null))?.job ?? null
   return { record: r.record, correction: id, duplicate: before, job: job ? String(job.id) : null }
 }
 

@@ -119,7 +119,7 @@ export class ReviewHost {
     }
   }
 
-  async prepare(ws: Workspace, ref: RunRef, node: string, o: { summary: string; subjects: string[]; reviewer?: string; previous?: string }, ctx: OpContext & { attempt?: string; receipt?: string }): Promise<{ record: RunRecord; round: ReviewRound; duplicate?: boolean }> {
+  async prepare(ws: Workspace, ref: RunRef, node: string, o: { summary: string; subjects: string[]; reviewer?: string; previous?: string; drafts?: string[]; trial?: string }, ctx: OpContext & { attempt?: string; receipt?: string }): Promise<{ record: RunRecord; round: ReviewRound; duplicate?: boolean }> {
     const rec = await this.record(ws, ref)
     if (ctx.receipt && rec.history.some(h => h.receipt === ctx.receipt)) {
       const id = (rec.history.find(h => h.receipt === ctx.receipt) as unknown as { review: string }).review
@@ -129,7 +129,22 @@ export class ReviewHost {
     const subjects = []
     for (const t of o.subjects) subjects.push(await this.resolveSubject(ws, rec, t))
     const id = `rv${Object.keys(rec.reviews ?? {}).length + 1}`
-    const r = await runOp(await runSpace(ws, ref), ref, { op: 'review.prepare', review: id, uid: `${uidOf(rec)}/${id}`, node, summary: o.summary, subjects, ...(o.reviewer ? { reviewer: o.reviewer } : {}), ...(o.previous ? { previous: o.previous } : {}), ...(ctx.attempt ? { attempt: ctx.attempt } : {}), ...(ctx.receipt ? { receipt: ctx.receipt } : {}) } as never, ctx)
+    // workflow_oriented p3: the drafts presented, hashed here from the run's copy (paths as given, relative to it).
+    const drafts: { path: string; sha256: string; bytes: number; id?: string; kind?: 'workflow' | 'fragment' }[] = []
+    if (o.drafts?.length) {
+      const { readFile } = await import('node:fs/promises')
+      const { createHash } = await import('node:crypto')
+      const space = await runSpace(ws, ref)
+      for (const p of o.drafts) {
+        const abs = await (await import('./files.ts')).inside(space.root, p).catch(() => { throw new RequestError(400, `--draft ${p} is outside the run's copy`, { code: 'review-drafts' }) })
+        const bytes = await readFile(abs).catch(() => { throw new RequestError(404, `--draft ${p}: no such file in the run's copy`, { code: 'review-drafts' }) })
+        // workflow_oriented p3 ex2: the id and kind it presents (a fragment names its entry).
+        const t = bytes.toString('utf8')
+        const id = /^id:\s*["']?([a-z0-9][a-z0-9_.-]*)["']?\s*$/m.exec(t)?.[1]
+        drafts.push({ path: p, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, ...(id ? { id, kind: /^entry:/m.test(t) ? 'fragment' as const : 'workflow' as const } : {}) })
+      }
+    }
+    const r = await runOp(await runSpace(ws, ref), ref, { op: 'review.prepare', review: id, uid: `${uidOf(rec)}/${id}`, node, summary: o.summary, subjects, ...(drafts.length ? { drafts } : {}), ...(o.trial ? { trial: o.trial } : {}), ...(o.reviewer ? { reviewer: o.reviewer } : {}), ...(o.previous ? { previous: o.previous } : {}), ...(ctx.attempt ? { attempt: ctx.attempt } : {}), ...(ctx.receipt ? { receipt: ctx.receipt } : {}) } as never, ctx)
     return { record: r.record, round: r.record.reviews![id], duplicate: r.duplicate }
   }
 

@@ -5,7 +5,7 @@
 // conductor with nothing ready or running — from the run's definition in
 // force, under the run's lock (adjustRun `derive`), so two wakers append
 // one node and a restart finds the same one by its receipt.
-import { standingEvents, type AdjustSource, type RunRecord } from '../shared/run.ts'
+import { standingEvents, standingWords, type AdjustSource, type RunRecord } from '../shared/run.ts'
 import type { Workflow } from '../shared/model.ts'
 import { adjustRun } from './runs.ts'
 import { parseWorkflow, renderWorkflow } from './yamlDoc.ts'
@@ -36,7 +36,7 @@ export function wakeRefusal(r: RunRecord, o: { resume?: boolean } = {}): string 
 export function wakeRevision(r: RunRecord, active: { text: string; workflow: Workflow }, o: { resume?: boolean } = {}): { text: string; reason: string; source: AdjustSource } | { skip: string } {
   const refusal = wakeRefusal(r, o)
   if (refusal) return { skip: refusal }
-  const events = standingEvents(r)
+  const events = standingWords(r)
   const parsed = parseWorkflow(active.text)
   if (!parsed.ok) return { skip: `the run's definition cannot be read: ${parsed.problem.message}` }
   const w = parsed.model
@@ -45,9 +45,13 @@ export function wakeRevision(r: RunRecord, active: { text: string; workflow: Wor
   for (let k = 2; id in w.nodes; k++) id = `ponder-w${n}-${k}`
   const ponders = Object.entries(r.nodes).filter(([nid, s]) => s.state === 'completed' && w.nodes[nid]?.activity === 'ponder').sort((a, b) => (a[1].ended ?? '').localeCompare(b[1].ended ?? '') || a[0].localeCompare(b[0]))
   const after = ponders.at(-1)?.[0]
-  const words = events.map(e => r.instructions![e]).map(i => {
-    const msg = i.source?.kind === 'conversation' ? `#${i.source.message}` : null
-    return { id: i.id, msg, line: `${i.id}${msg ? ` (${msg})` : ''} from ${i.from}: ${firstLine(i.text)}` }
+  // fixes/chat_stall p1: an answer to a question no node waits on is named
+  // with the question it answers and its message.
+  const words = events.map(e => {
+    const it = e.kind === 'answer' ? r.questions[e.question!].answers[e.answer!] : r.instructions![e.id]
+    const msg = it.source?.kind === 'conversation' ? `#${it.source.message}` : null
+    const what = e.kind === 'answer' ? `answer ${e.answer} to ${e.question} ("${firstLine(r.questions[e.question!].text, 60)}")` : e.id
+    return { id: e.id, msg, line: `${what}${msg ? ` (${msg})` : ''} from ${it.from}: ${firstLine(it.text)}` }
   })
   const msgs = words.map(x => x.msg).filter(Boolean)
   w.nodes[id] = {
@@ -56,7 +60,7 @@ export function wakeRevision(r: RunRecord, active: { text: string; workflow: Wor
     repositories: [],
   }
   if (after) w.edges.push({ from: after, to: id })
-  return { text: renderWorkflow(parsed.doc, w), reason: `woken for ${words.map(x => x.id).join(', ')}${msgs.length ? ` (${msgs.join(', ')})` : ''}`, source: { kind: 'wake', events } }
+  return { text: renderWorkflow(parsed.doc, w), reason: `woken for ${words.map(x => x.id).join(', ')}${msgs.length ? ` (${msgs.join(', ')})` : ''}`, source: { kind: 'wake', events: events.map(e => e.id) } }
 }
 
 // Appends the wake node now when the run qualifies (decided under its lock).

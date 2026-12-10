@@ -1,5 +1,10 @@
-# The agdev origin: /wfe/ is the native workflow editor service, /hangout/ the aghangout
-# release from the operating area (mapped read-only), on one origin so its writes are same-origin.
+# The agdev origin, one origin so a page's writes are same-origin:
+#   /wfe/api/…          the native WFE service (its /api/…)
+#   /wfe/local-views/…  this installation's own static pages, from area/local-views (mapped read-only)
+#   /wfe/, /wfe/embed/  the workflow editor page and its embed: the editor-page role's release,
+#                       area/editor-page/current (the folder is mapped, so a pointer switch is served at once)
+#   /hangout/           the conversation-page role's release, area/hangout/current (mapped read-only)
+# workflow_editor docs/summon.md (roles), docs/install.md (web origin).
 server {
     listen 8080;
     absolute_redirect off;
@@ -20,8 +25,10 @@ server {
         index index.html;
         add_header Cache-Control "no-cache";
     }
-    location /wfe/ {
-        proxy_pass http://agdev-core:${AGDEV_WFE_PORT}/;
+
+    # The API: the service's own /api/…, query strings kept. Direct service-port /api/… stays available.
+    location /wfe/api/ {
+        proxy_pass http://agdev-core:${AGDEV_WFE_PORT}/api/;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header x-wfe-route agdev;
@@ -30,5 +37,37 @@ server {
         proxy_cache off;
         proxy_read_timeout 1h;
         client_max_body_size 100m;
+    }
+
+    # Installation-local views: a view's relative ../../api/… is /wfe/api/…. A missing file is a 404.
+    location /wfe/local-views/ {
+        alias /agdev/local-views/;
+        index index.html;
+        add_header Cache-Control "no-cache";
+    }
+
+    # The embeddable graph (aghangout imports /wfe/embed/graph.js and calls mountGraph): never the page,
+    # never cached stale.
+    location /wfe/embed/ {
+        if (!-f /agdev/editor-page/current/embed/graph.js) {
+            add_header Content-Type "text/plain; charset=utf-8" always;
+            return 503 "The workflow editor's embed is not deployed here: the editor-page role is not filled (wfe summon status).\n";
+        }
+        alias /agdev/editor-page/current/embed/;
+        types { text/javascript js; }
+        default_type application/octet-stream;
+        add_header Cache-Control "no-cache";
+    }
+
+    # The editor page, its assets and RELEASE.json; links are hash routes (/wfe/#/ws/…).
+    location = /wfe { return 302 /wfe/$is_args$args; }
+    location /wfe/ {
+        if (!-f /agdev/editor-page/current/index.html) {
+            add_header Content-Type "text/plain; charset=utf-8" always;
+            return 503 "The workflow editor page is not deployed here: the editor-page role is not filled (wfe summon status).\nThe API (/wfe/api/) and the CLI (wfe) work without it.\n";
+        }
+        alias /agdev/editor-page/current/;
+        index index.html;
+        add_header Cache-Control "no-cache";
     }
 }

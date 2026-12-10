@@ -5,7 +5,6 @@
 // use and gates nothing. Artwork is never part of it (src/knowledgeIcons.ts).
 export const KNOWLEDGE_CATEGORIES = ['motion', 'extraction', 'generation', 'composition', 'verification', 'process', 'domain']
 export const CATEGORY_LABEL: Record<string, string> = { motion: 'Motion', extraction: 'Extraction', generation: 'Generation', composition: 'Composition', verification: 'Verification', process: 'Process', domain: 'Domain' }
-export const categoryLabel = (c?: string) => (c ? CATEGORY_LABEL[c] ?? c : 'No category')
 
 // One finding at one revision, with P2's reference semantics. `title`, `summary`
 // and `status` are a snapshot for reading it when the source is unavailable; the
@@ -51,24 +50,6 @@ export function knowledgeSemantic(list: KnowledgeAttachment[] | undefined, norma
   })).sort((a, b) => by(a.category, b.category) || by(a.findings[0]?.id ?? '', b.findings[0]?.id ?? ''))
 }
 export const selectedFindings = (list: KnowledgeAttachment[] | undefined): KnowledgeRef[] => (list ?? []).flatMap(a => a.findings ?? [])
-
-// A short name for a strip: the part of a title before its first qualifier.
-export function shortTitle(title: string, max = 22): string {
-  const t = (title.split(/\s+(?:-|–|—)\s+|\s*\(|:\s/)[0] || title).trim()
-  return t.length <= max ? t : `${t.slice(0, max - 1).trimEnd()}…`
-}
-
-// The sections of a free-form body that say where a finding stops. Bodies have
-// no required sections, so this finds what is there and promises nothing.
-export function limitSections(body: string): { heading: string; text: string }[] {
-  const out: { heading: string; text: string }[] = []
-  let cur: { heading: string; text: string } | null = null
-  for (const line of body.split('\n')) {
-    const m = /^#{2,4}\s+(.*)$/.exec(line)
-    if (m) { cur = /limit|not established|condition|contrary|uncertain|whose judgement|why the comparison|rejected|worse/i.test(m[1]) ? { heading: m[1].trim(), text: '' } : null; if (cur) out.push(cur) } else if (cur) cur.text += `${line}\n`
-  }
-  return out.map(s => ({ heading: s.heading, text: s.text.trim() })).filter(s => s.text)
-}
 
 // Edits of a node's list, for the picker and the panels. Removing a finding keeps
 // its category: the intent stands without a selection, and only an explicit

@@ -46,6 +46,9 @@ areas:                   # optional local areas (project_migration p1)
   study/study-notes: {description: Literature surveys kept in this repository}
   lab: Experiments and tools   # text is the description
 guides: [agent/guide.md]  # optional project guides (p13), inherited by every workflow
+record:
+  repository: documents  # optional (controllable_run p4): the default record mode of this project's
+                         # runs; a workflow's own record.repository overrides it. Absent: the installation's
 ```
 
 ### Project guides (workflow_editor p13)
@@ -95,6 +98,10 @@ id: onboarding           # stable; delegates refer to it
 name: Service Onboarding # display only
 intent: |
   The author's intent. Everything else is reviewed against it.
+serves:                  # workflow_oriented p1: which requests it is for (see "Serves")
+  when: Onboarding a new service to the cluster, from its repository to its first deploy.
+  not: A change to a service already onboarded → change.
+  needs: The service's repository.
 documentation:
   policy: default        # default | manual | custom (p5, p8/ex2); see "Documentation policy"
 repositories:            # binding key -> project-relative path and access
@@ -132,6 +139,23 @@ definition since p5: it is reported as a `schema` error that says what to
 change (set `schema: ag.workflow.v2` and declare `documentation.policy`).
 It still loads in the editor, so the change can be made there. Runs created
 before p5 keep their v1 snapshot and their meaning ([runs.md](runs.md)).
+
+### Serves (workflow_oriented p1)
+
+`serves` says **which desires the workflow is for**, in the words a request would use, so that whoever
+chooses a workflow for a request (a conductor, a delegating run, the person's front, the person) can
+choose by it: `when` (one or two sentences, 300 characters at most), optional `not` (what looks like
+it and belongs elsewhere, naming where), optional `needs` (what a request must bring for a run to start
+well). The intent says how a run proceeds; `serves` says when to choose it.
+
+It is read by `wfe workflows` (the correspondence of a project's workflows) and `wfe workflows show`,
+answered back by `wfe request` and `wfe delegate request`, given to a run beside the intent, and quoted
+in a hand-back's question (`wfe run choice --other`, [runs.md](runs.md) *Choice and hand-back*). It is
+**outside both approval digests**: choosing a workflow is not part of what an approval of its
+definition covers, and correcting a `serves` text leaves the approvals as they are. A workflow that
+takes requests without `serves.when` is a warning (`serves-missing`); a `when` over 300 characters is
+a warning (`serves-long`). A shared workflow or fragment without it is a problem of the store
+([shared-workflows.md](shared-workflows.md)).
 
 ### Documentation policy (p5, p8/ex2)
 
@@ -213,58 +237,36 @@ to an unknown node or to itself, a cycle, a malformed node id, or a missing,
 unsupported or contradictory policy. A delegate node compiles for the preview; runs of it
 are still refused at creation.
 
-### Basic workflows (p8/ex2)
+### Basic workflows (p8/ex2; general_workflow p1)
 
-Every project has the basic workflow **`freework`** from the start: an
-ordinary definition in `devdocs/workflows/freework.yaml` whose author nodes
-start with talk followed by the built-in workflow consultation —
+Every project has the basic workflow **`freework`**: talk, then the built-in workflow consultation,
+then a placeholder for the work agreed there — with the person's request as its input. Its run
+grows its work in that conversation through ordinary adjustments ([adjustments.md](adjustments.md),
+*Growing a run's work*), usually by putting the fragment `standard-work` at the placeholder; the
+final report marks the end and keeps the run from ending with the talk before any work is added.
 
-```yaml
-id: freework
-name: Free work
-documentation: {policy: custom, plan: false, reports: false, final: true}
-nodes:
-  talk:
-    type: talk
-    name: Talk
-    description: Understand the request and hold the consultation it needs. The work itself is added as nodes of its own and done there, not in this talk.
-  workflow__talk:
-    type: workflow__talk
-    name: Discuss the workflow
-edges:
-  - {from: talk, to: workflow__talk}
-```
+Since general_workflow p1 it is a **shared workflow** of the owner's catalog
+(`workflows/freework.yaml`, scope `every-project`), not a file of each project:
+[shared-workflows.md](shared-workflows.md). A project's run of it is given a definition materialized
+for the project — its bindings and execution resolved as before (`server/basics.ts`
+`resolveSettings`: the union of the bindings of the project's other valid workflows, each path
+editable; the agent and profile all of them agree on; a project without valid workflows binds its
+root and every submodule and local area editable), or as its `project.yaml` reference says. No
+guide is copied (p13). Project creation and `wfe workflow basics` write nothing; a project's own
+`freework.yaml` would win over the shared one and is removed with `wfe workflow shared adopt`.
+Nothing in the editor or the executor treats it by its id: a copy under another id (the template
+*Free work*) behaves the same.
 
-— with the person's request as its input. Its run grows its work in that
-conversation through ordinary adjustments ([adjustments.md](adjustments.md),
-*Growing a run's work*); the final report marks the end and keeps the run
-from ending with the talk before any work is added. Nothing in the editor
-or the executor treats it by its id: a copy under another id (the template
-*Free work*) behaves the same, and the person may edit it like any other
-workflow.
-
-- **Settings are resolved when it is placed**, since an adjustment never
-  changes bindings or execution (`server/basics.ts`): the union of the
-  bindings of the project's valid workflows, each path editable; the agent and profile all of them
-  agree on. No guide is copied (p13): the project's guides are declared once
-  in `project.yaml` `guides` and inherited. A project without valid
-  workflows (a new one) binds its root editable and every submodule and
-  local area editable. Newly created workflows, including freework, are
-  written with `intake: {requests: true}` (the default, fix2; until cluster_teamwork p5
-  `intake: {zulip: requests}`).
-- **Placed by one mechanism**: project creation (`create.ts`, in the initial
-  commit; in the devdocs source in submodule mode) and `wfe workflow basics
-  [--dry-run] [--commit [--push]] [--workspace <id> | --all]` for existing
-  projects. Reading a project never writes it.
-- **Never over what is there**: a workflow with the id is `present` (the
-  person's, edited or not, is left as it is); a file with the name holding
-  another workflow or unreadable is a `conflict` with its reason; a
-  workspace without `devdocs/workflows` is `unplaceable`; with `--all` a
-  project (or a devdocs repository shared by projects) is placed once and
-  its other workspaces are `covered`. A second run of the command changes
-  nothing.
-- A grown run's definition lives in the run's revisions. Saving it as a
-  reusable workflow is not offered yet.
+Since general_workflow p2 other workflows are shared too (`on-reference`: a project names them in
+`project.yaml` `workflows.shared`, with the values of their parameters and its own guides), and a
+node of any workflow may be a **fragment position** `{fragment: <id>}`: it stands for the catalog's
+fragment of that id, expanded when the file is read and frozen expanded in a run
+([shared-workflows.md](shared-workflows.md), *Fragments in a project's own workflow*). Since p3 a
+position may make part of the fragment the workflow's own — `with` (texts of an inner node),
+`replace` (a whole node of its own at that place, edges kept) and `omit` (an inner node left out,
+its neighbours joined; not the entry or the exit) — *A fragment specialized at its position*. A shared
+workflow states only the execution traits true in every project (`lane`, `session`) and the
+guides of other projects it needs; agent, profile and node stay the project's.
 
 ### Execution, intake and result confirmation (p6)
 
@@ -278,6 +280,16 @@ execution:
   guides: [agent/create.md]   # this workflow's own guides; the project's come from project.yaml (p13)
                               # or <project>:<path>, a file of another managed project (project_migration p4)
   session: run                # fresh (default) | run: later attempts resume the run's session (docs/sessions.md)
+  method: builtin             # the execution method (doer p1, docs/execution-methods.md): builtin | <project>/<id>;
+                              # absent: the installation's default (<area>/execution.json, else builtin)
+  keep: 3d                    # how long a finished run's folder stays (docs/storage.md *Lifetime*): <n>h or <n>d,
+                              # 1h to 30d after its record last changed; absent: 24h. Then it is deleted.
+  copy: none                  # controllable_run p2: runs get no working copy (docs/storage.md *Runs without
+                              # a copy*); needs record.repository: none and no editable binding. Absent: a copy
+record:
+  repository: documents       # what its runs leave in the repository (controllable_run p1, docs/storage.md
+                              # *What a run commits*): all | documents | none; absent: the project's, else the
+                              # installation's default (p4). Frozen at creation with where it came from
 intake:
   requests: true              # the workflow takes requests (delegations, submissions, other installations;
                               # docs/submissions.md); false opts out. Absent: the older key below decides
@@ -525,8 +537,20 @@ nodes:
 | `human` | audience | The result is shared with a person, in a form they can receive and read. |
 | `nfs` | delivery | The result is delivered through an NFS share. |
 | `s3` | delivery | The result is delivered through S3-compatible storage such as MinIO. |
+| `conditional` | control | (use_braindump_more p3) Whether the node's work is done depends on the condition in the note. When it does not hold, the node is completed with an outcome beginning "Skipped:" with the condition, the evidence and the reason, so its dependants proceed; never cancelled or failed for that. |
 
 Entries are cumulative, one per key, so browser and native can both be requested.
+**Machine conditions** (situation_aware_workflow p1): `conditional` may also name `condition:
+routine-review`, which WFE evaluates itself on a review node (the note keeps explaining it): required
+in one-off work, skipped in an ordinary cycle whose accepted manifest delegates the cycle's review,
+required again when the run recorded a point reserved for the person ([cycles.md](cycles.md)). A
+`condition` on another key, an unknown one, or `routine-review` on a non-review node is an error
+(`expectation-machine-condition`).
+`conditional` goes on a node of any type, and the node keeps its type and template
+provenance. A `conditional` without a note is a warning (`expectation-condition`). It
+is separate from the `conditional` node template, which can still be used. A key's
+meaning is frozen with the run's graph (compiler v8), so a run keeps the words it was
+created with.
 An unknown key is kept and shown with its note; no capability or validator
 exists for it. There is no general attribute editor and no way to express
 alternatives.
@@ -552,6 +576,26 @@ them, each at its revision: [knowledge.md](knowledge.md) *On a node*. It is a
 reference for whoever performs the node, and it gates nothing. It is part of the
 digest and the frozen graph, without its display snapshot.
 
+### A node's guide (workflow_oriented p2)
+
+A node may have `guide`: what an agent must know at this node and nowhere else, given in full when
+the node starts (`wfe run start` answers with the node's brief, docs/runs.md *A node's brief*), never
+at the run's start. Its value is one of:
+
+- a file, in the notation of `execution.guides`: a project-relative path (by convention
+  `agent/<workflow>/<node>.md`) or `<project>:<path>` read from that project's committed main. A value
+  is a file when it is one path ending in `.md` or `.txt`;
+- any other text: the node's own guide (the form a node template and a shared workflow use; parameters
+  are substituted as in descriptions).
+
+A run reads a file guide as it reads its other guides: at the run's base commit, so what a run is
+given is fixed when it is created; the start records the guide it gave by hash. A node a run adds by
+adjusting its graph whose id extends another node's id (`draft-2`, `source-change-docs`) and has no
+guide of its own is given that node's guide. `guide` is outside the digests and the compiled graph,
+like `serves`: adding one leaves approvals as they are. A workflow's `execution.guides` are for what
+holds in all of its nodes; `wfe validate` warns when the project's and the workflow's guides together
+exceed the budget (8 KB; `wfe context weigh`).
+
 ### Graph semantics
 
 An edge means that its target waits for its source to complete. Several
@@ -574,6 +618,8 @@ fulfils its intent.
 | `id-missing`, `id-invalid`, `id-duplicate` | error | workflow ID absent, malformed, or used by another file |
 | `intent-missing` | error | empty intent |
 | `name-missing` | warning | empty display name |
+| `serves-missing` | warning | a workflow that takes requests does not say what it serves (`serves.when`; workflow_oriented p1) |
+| `serves-long` | warning | `serves.when` over 300 characters |
 | `binding-id-invalid`, `binding-access`, `binding-path-invalid` | error | malformed binding |
 | `binding-integrate` | error | `integrate` other than `merge` / `if-unchanged` (project_migration p4) |
 | `binding-integrate-readonly` | warning | a guard on a readonly binding, which a run does not change |

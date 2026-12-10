@@ -14,6 +14,7 @@ wfe catalog braindump edit <path> (--file <md> | --text <text>) --author <who> [
 wfe catalog braindump remove <path> --author <who> [--force]
 wfe catalog braindump archive (<path> | --all) --author <who> [--note <text>] [--dry-run]
 wfe catalog braindump move <path> <new path> --author <who> [--reuse-archived]
+wfe catalog braindump import --from <git url> <path>… [--at <commit>] [--below] [--replace] [--dry-run] --author <who>
 wfe catalog braindump list [--tag <tag>]
 wfe catalog tags show <path>
 wfe catalog tags set <path> (--tags <a,b> | --add <a,b> | --remove <a,b>) --author <who> [--base <metadata commit>|none]
@@ -21,6 +22,17 @@ wfe catalog tags propose <path> --file <json|-> --author <who> [--run <ref>] [--
 wfe catalog tags proposals [<path>] [--all]
 wfe catalog tags accept <proposal> --tags <add:a,remove:b> --author <who>
 wfe catalog tags dismiss <proposal> --author <who>
+wfe catalog guidance show [<path>]
+wfe catalog guidance assess <path> --file <json|-> --base <braindump commit> --version <n> --author <who> [--run <ref>]
+wfe catalog guidance set <path> --file <json|-> --author <who> [--version <n>]
+wfe catalog guidance apply | withdraw <path> --author <who> [--version <n>] [--note <text>]
+wfe catalog guidance answer <path> (--file <md> | --text <text>) --author <who>
+wfe catalog nodes show [<path>]
+wfe catalog nodes propose <path> --file <json|-> --base <braindump commit> --version <n> --author <who> [--run <ref>]
+wfe catalog nodes adopt | decline <path> <n> --author <who> [--reading <id>]
+wfe catalog workflows show <path>
+wfe catalog workflows propose <path> --file <json|-> --base <braindump commit> --version <n> --author <who> [--run <ref>]
+wfe catalog workflows adopt | decline <path> <n> --author <who> [--reading <id>]
 wfe catalog draft list | where
 wfe catalog draft use (shared://<share>/<folder>/ | <absolute folder> | --default)
 wfe catalog draft new [(--file <md> | --text <text>)] [--tags <a,b>] [--path <path>] [--of <path> --of-base <commit>] --author <who>
@@ -68,6 +80,12 @@ wfe catalog publication put <publication/github.toml | publication/overlay/…> 
 wfe catalog publication request [<project>] --author <who> [--note <text>]
 wfe catalog publication use <folder>
 wfe catalog why <project>
+wfe catalog bind <project> <braindump> [--note <text>] --author <who> [--base <commit>]
+wfe catalog bind --all <braindump> [--note <text>] --author <who> [--base <commit>]
+wfe catalog unbind <project> <braindump> --author <who> [--base <commit>]
+wfe catalog unbind --all <braindump> --author <who> [--base <commit>]
+wfe catalog cluster status | braindumps | show <path>
+wfe catalog cluster use <url> [--branch <b>] [--page <url>] | use --none
 wfe catalog plan show <name> [--yaml]
 wfe catalog plan check <file>
 wfe catalog plan put <file> --author <who> [--message <m>]
@@ -146,6 +164,17 @@ braindump  show also lists what cited it, newest first ("cited by"): the
            path and every because naming it names the new one, in one commit;
            a path that holds anything or that was archived is refused. What
            cited the old path shows it removed.
+           import (double_layer_network p5) copies braindumps of another
+           catalog you may read (your own on another installation) into this
+           one at the same paths, read once at --at <commit> (default: its
+           main now): the files of each folder byte for byte, its review
+           aside; metadata.yaml keeps the tags and gains "imported" (the
+           repository, commit, path, who wrote it and when, who imported it
+           and when). One commit. --below takes the braindumps under each path
+           too, except those tagged private (name a path to take it). A path
+           here already that differs is shown and left as it is; --replace
+           takes theirs. Nothing follows the source afterwards: a later
+           import shows what changed upstream.
            Tags written in the text (#name after a space or at the start of
            a line, beginning with a letter, outside code) are tags of the
            braindump: each commit of a body adds those the new text writes
@@ -153,6 +182,39 @@ braindump  show also lists what cited it, newest first ("cited by"): the
            After add, edit or a draft's registration the service asks the
            summoner by itself for the review, then for the index
            ("the follow-up"; catalog.json "followUp": false turns it off).
+guidance   which decisions a braindump is the owner's operating guidance
+           for (use_braindump_more p2), kept in the local guidance.json:
+           per braindump a record (bound | none | asked | withdrawn) with the
+           passage, the recipients (project[/workflow], purpose, occasion),
+           who decided at which braindump commit, and a version. The review
+           assesses (refused when the braindump or the record moved since
+           --base / --version); the owner applies, sets, withdraws or answers
+           a question. Only bound records are delivered (docs/context.md).
+           A rename follows the record; an archive or removal withdraws it.
+nodes      what a braindump makes of the owner's workflow node templates
+           (bd-to-wfnode p1, docs/node-catalog.md): the review's reading, one
+           item per template it concerns — revise (new content), create (a new
+           template), link (the passage grounds the present revision), retire,
+           insufficient (read, the text does not say enough) — each with the
+           passage, kept locally (.local/node-proposals.json). Refused when the
+           braindump or the reading moved since --base / --version. Nothing
+           changes until the owner adopts an item: one catalog commit with the
+           definition and its grounds. A stale item (the braindump or the
+           template changed) is shown and refused; a repeated adoption is
+           applied once. show without a path: the grounds of every template.
+workflows  what a braindump makes of the shared workflows and fragments
+           (general_workflow p5, docs/shared-workflows.md): the review's
+           reading, one item per one it concerns — revise (the whole new file,
+           "text", at the next revision), create (a new file, revision 1),
+           link (the passage grounds the present revision), retire,
+           insufficient — or none; items are {action, kind: workflow|fragment,
+           id, revision (the one read), text?, passage, reason}. The order of
+           work, what a kind of run starts or ends with, or what every project
+           should have is a workflow item; an expectation about one step stays
+           a node item. Kept locally (.local/workflow-proposals.json); adopting
+           is one catalog commit, the file with the passage as its ground (a
+           link keeps the revision); retire removes the file and records the
+           id. Refused on a child.
 tags       optional, free labels of a braindump in metadata.yaml beside it
            (ag.braindump-metadata.v1). None is required, none is refused for
            its meaning; examples: mybraindump (agdev's recommended tag: the
@@ -298,10 +360,41 @@ publication  status: the public paths publication/github.toml selects,
            workflow publish for the catalog (no project) or a project; a
            project kept private is refused.
 why        the project's entry in this installation's plan, the braindumps
-           behind it, and other plans of this catalog that list it
+           behind it, the braindumps bound to it with their notes, and other
+           plans of this catalog that list it
+bind       sets a braindump on a project of this installation's plan, with a
+           note in the owner's words ("This project follows the standard
+           development style."): a bound item {braindump, note} of the
+           project's entry, one commit in --author's name. Every run and
+           authoring session of the project is then given the braindump
+           whole under the note, to follow (wfe context show: source
+           project/bound/<path>); a conversation with the project is a run.
+           Binding again replaces the note; --note may be left out. <braindump>
+           is its path (wfe catalog braindump list) or cluster:<path>. because
+           says why a project is here; bound says what its agents follow; a
+           braindump may be both. A binding is about one installation:
+           projects.yaml has none. Operating guidance of the same braindump
+           gives the bound project nothing more (one delivery). An archive
+           unbinds, a rename follows, remove refuses while bound. An agent
+           binds only what the owner said. unbind takes the binding out.
+           --all binds it to every project of the plan (bound of the plan
+           itself): each project of the plan is given it under that note,
+           except a project with a binding of its own for the same braindump,
+           which is given its own note instead (the same source, one
+           delivery). There is no exclusion: bind the project with a note that
+           says what applies there. unbind --all takes the plan-wide binding
+           out and leaves the projects' own. A bind or unbind that changed
+           something asks the summoner for that braindump's review.
 plan       show / check (validate a file against the repository, no write) /
            put (validate and commit; errors refuse) / use (which plan
            describes this installation, in catalog.json)
+cluster    the cluster's catalog (cluster_building p1): on a child installation,
+           the one catalog of the cluster, on the parent's Gitea, read here
+           and never written. use names it in catalog.json (--page: where a
+           person writes a braindump for it, the parent's Catalog page); a
+           plan entry grounds on its braindumps with
+           cluster:braindumps/episodes/<path>/braindump.md. With it, a new
+           braindump is not accepted in this installation's own catalog.
 migrate    a repository in the layout before user_catalog p1 (mind.yaml,
            catalog.yaml, braindumps/<slug>.md), in one commit: files moved,
            schema lines, every because, publication/github.toml file entries.
@@ -345,13 +438,14 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
         `${v.repository} @ ${short(v.head)}  ${v.title ? `"${v.title}"  ` : ''}${v.web}`,
         `this installation's plan: ${v.plan || '(none named; wfe catalog plan use <name>)'}`,
         '', `Braindumps (${v.braindumps.length})`,
-        ...v.braindumps.map(b => `  ${b.id.padEnd(32)} ${b.title}${b.published ? '  [published]' : ''}${b.tags.length ? `  tags: ${b.tags.join(', ')}` : ''}${b.proposals ? `  (${b.proposals} tag proposal${b.proposals === 1 ? '' : 's'})` : ''}\n  ${''.padEnd(32)} ${b.projects.length ? `grounds: ${b.projects.join(', ')}` : `grounds no project in ${v.plan || 'the plan'}`}\n  ${''.padEnd(32)} ${reviewLine(b)}${b.cited ? `; cited ${b.cited} time${b.cited === 1 ? '' : 's'}` : ''}`),
+        ...v.braindumps.map(b => `  ${b.id.padEnd(32)} ${b.title}${b.published ? '  [published]' : ''}${b.tags.length ? `  tags: ${b.tags.join(', ')}` : ''}${b.proposals ? `  (${b.proposals} tag proposal${b.proposals === 1 ? '' : 's'})` : ''}\n  ${''.padEnd(32)} ${b.projects.length ? `grounds: ${b.projects.join(', ')}` : `grounds no project in ${v.plan || 'the plan'}`}${b.elsewhere.length ? `; in the cluster: ${b.elsewhere.map(x => `${x.project} on ${x.installation ?? x.instance} (${x.state})`).join(', ')}` : ''}\n  ${''.padEnd(32)} ${reviewLine(b)}${b.cited ? `; cited ${b.cited} time${b.cited === 1 ? '' : 's'}` : ''}`),
         ...(v.archived.length ? [`  archived: ${v.archived.map(a => `${a.name} (${a.braindumps})  ${a.web}`).join('; ')}`] : []),
         '', `Preferences (${v.preferences.length}): ${v.preferences.map(p => p.name).join(', ') || 'none'}`,
         '', `Challenges: ${v.challenges.available ? `${v.challenges.items.length} (${Object.entries(v.challenges.counts).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'})${v.challenges.inCatalog ? '' : `; ${v.challenges.reason}`}` : v.challenges.reason}`,
         `Index (${v.index.path}): ${v.index.updated ? `${v.index.updated.author}, ${v.index.updated.at.slice(0, 10)}, ${short(v.index.updated.commit)}${v.index.note ? `; ${v.index.note}` : ''}` : v.index.note}`,
+        ...(v.planBound.length ? ['', 'Bound to every project of the plan', ...v.planBound.map(b => `  ${b.id}${b.missing ? ' (missing)' : ''}: ${b.note.trim() ? `“${b.note.trim().replace(/\s+/g, ' ')}”` : '(no note)'}`)] : []),
         '', `Projects (${v.projects.length})`,
-        ...v.projects.map(p => `  ${p.project.padEnd(20)} ${!p.registered ? '(not registered) ' : ''}${!p.entry ? 'not in the plan' : p.braindumps.length ? p.braindumps.map(b => b.id + (b.missing ? ' (missing)' : '')).join(', ') : 'no ground'}${p.entry && Object.keys(p.entry.roles).length ? `  roles: ${Object.entries(p.entry.roles).map(([k, x]) => x === true ? k : `${k}=${x}`).join(', ')}` : ''}`),
+        ...v.projects.map(p => `  ${p.project.padEnd(20)} ${!p.registered ? '(not registered) ' : ''}${!p.entry ? 'not in the plan' : p.braindumps.length ? p.braindumps.map(b => b.id + (b.missing ? ' (missing)' : '')).join(', ') : 'no ground'}${p.entry && Object.keys(p.entry.roles).length ? `  roles: ${Object.entries(p.entry.roles).map(([k, x]) => x === true ? k : `${k}=${x}`).join(', ')}` : ''}${p.bound.length ? `  bound: ${p.bound.map(b => b.id + (b.from === 'plan' ? ' (plan)' : '')).join(', ')}` : ''}`),
         '', `Plans: ${v.plans.map(p => `${p.name} (${p.entries} entries${p.errors ? `, ${p.errors} errors` : ''}${p.warnings ? `, ${p.warnings} warnings` : ''})`).join(', ') || 'none'}`,
         ...v.problems.map(p => `  problem ${p}`),
         ...v.issues.map(x => issueLine(x.where, x.issue)),
@@ -375,6 +469,17 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
         c.out([r.message, ...r.lines.map(l => `  ${l}`)].join('\n'), r)
         return 0
       }
+      // double_layer_network p5: braindumps of another catalog copied in, with where they came from.
+      if (a1 === 'import') {
+        const from = c.opt('from'), paths = c.positional.slice(2)
+        if (!from || !paths.length) throw c.usage('wfe catalog braindump import --from <git url> <path>… [--at <commit>] [--below] [--replace] [--dry-run] --author <who>')
+        const dry = c.flag('dry-run')
+        const r = await m.importBraindumps(ctx, { source: from, paths, at: c.opt('at'), below: c.flag('below'), replace: c.flag('replace'), dryRun: dry, author: dry ? (c.opt('author') ?? 'dry-run') : author() })
+        const lines = [r.message, '', ...r.items.flatMap(i => [`  ${i.path.padEnd(28)} ${i.state}${i.reason ? ` (${i.reason})` : ''}  files: ${i.files.join(', ')}${i.tags.length ? `  tags: ${i.tags.join(', ')}` : ''}${i.from ? `  written by ${i.from.author} ${i.from.written.slice(0, 10)}, last ${i.from.changed.commit.slice(0, 7)}` : ''}`,
+          ...(i.differs ?? []).flatMap(d => [`    ${d.file}:`, ...(d.diff ?? [{ op: '~', line: '(binary, differs)' }]).slice(0, 40).map(x => `      ${x.op} ${x.line}`)])])]
+        c.out(lines.join('\n'), r)
+        return r.ok ? 0 : 1
+      }
       if (!a2) throw c.usage(`wfe catalog braindump ${a1} <path>`)
       if (a1 === 'move' || a1 === 'rename') {
         const a3 = c.positional[3]
@@ -387,7 +492,11 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
         const b = await m.braindump(ctx, a2)
         c.out([`${b.path} @ ${short(b.updated?.commit)} (${b.updated?.author ?? '?'}, ${b.updated?.at ?? '?'})`,
           `tags: ${b.tags.length ? b.tags.join(', ') : 'none'}${b.metadata?.updated ? `  (metadata ${short(b.metadata.updated.commit)}, ${b.metadata.updated.author})` : ''}${b.metadata?.problem ? `  (metadata.yaml cannot be read: ${b.metadata.problem})` : ''}${b.proposals.length ? `; ${b.proposals.length} open tag proposal${b.proposals.length === 1 ? '' : 's'} (wfe catalog tags proposals ${b.id})` : ''}`,
-          `grounds: ${b.projects.join(', ') || 'no project in this installation\'s plan'}${b.plans.length ? `  (plans: ${b.plans.join(', ')})` : ''}`, reviewLine(b),
+          `attachments: ${b.attachments.length ? b.attachments.map(x => x.present ? `${x.name} (${x.size} bytes)` : `${x.name} [missing: ${x.problem}]`).join(', ') : 'none'}`,
+          `grounds: ${b.projects.join(', ') || 'no project in this installation\'s plan'}${b.plans.length ? `  (plans: ${b.plans.join(', ')})` : ''}`,
+          ...(b.boundAll ? [`bound to every project of the plan${b.boundAll.note.trim() ? `: “${b.boundAll.note.trim().replace(/\s+/g, ' ')}”` : ' (no note)'}`] : []),
+          ...(b.boundTo.length ? [b.boundAll ? `with a binding of their own (${b.boundTo.length}), given their note instead:` : `bound to (${b.boundTo.length}):`, ...b.boundTo.map(x => `  ${x.project}${x.note.trim() ? `: “${x.note.trim().replace(/\s+/g, ' ')}”` : ' (no note)'}`)] : b.boundAll ? [] : ['bound to: no project (wfe catalog bind <project> ' + b.id + ' --note <text> --author <who>; --all for every project)']),
+          ...b.elsewhere.map(x => `made from it elsewhere in the cluster: ${x.project} on ${x.installation ?? x.instance} (${x.instance}), ${x.state}${x.head ? `, main ${short(x.head)}` : ''}${x.fresh ? '' : `, as advertised ${x.fetched ?? 'never'} (stale)`}; read it with wfe catalog why ${x.project}`), reviewLine(b),
           ...(b.citedBy.length ? [`cited by (${b.citedBy.length}):`, ...b.citedBy.map(x => `  ${x.at.slice(0, 16)}Z ${x.label} by ${x.by} at ${short(x.commit)}${x.changed ? ' (changed since)' : ''}`)] : ['cited by: nothing yet']),
           '', b.text ?? ''].join('\n'), b)
         return 0
@@ -570,6 +679,119 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
       const d = await r.disclosure(ctx, { maxAgeMs: 0, project: a1 })
       c.out(r.disclosureLines(d).join('\n'), d); return 0
     }
+    // use_braindump_more p2: operating guidance (server/guidance.ts, docs/context.md#operating-guidance).
+    if (sub === 'guidance') {
+      const g = await import('../server/guidance.ts')
+      const version = () => { const v = c.opt('version'); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < 0) throw c.usage('--version <n>: the guidance version you read'); return n }
+      const json = async () => { const f = c.opt('file'); if (!f) throw c.usage('give it with --file <json> (or - for stdin)'); try { return JSON.parse(f === '-' ? await readStdin() : await readFile(f, 'utf8')) } catch (e) { throw c.usage(`not JSON: ${(e as Error).message}`) } }
+      const recLines = (r: import('../server/guidance.ts').GuidanceRecordView) => [
+        `${r.braindump}: ${r.id} v${r.version} ${r.state}${r.stale ? ' (the braindump changed after this; to be read again)' : ''}${r.inCatalog ? '' : ' (not in the catalog)'} — ${r.by}${r.run ? ` (${r.run})` : ''}, ${r.at.slice(0, 16)}Z, at ${short(r.revision)}`,
+        ...(r.passage ? [`  passage: ${r.passage}`] : []),
+        ...r.recipients.map(x => `  recipient ${g.recipientName(x)}: ${x.occasion}`),
+        ...(r.proposed ?? []).map(x => `  proposed ${g.recipientName(x)}: ${x.occasion}`),
+        ...(r.reason ? [`  reason: ${r.reason}`] : []),
+        ...(r.question ? [`  question: ${r.question}`] : []),
+        ...(r.answer ? [`  answer (${r.answer.by}, v${r.answer.version}): ${r.answer.text}`] : []),
+        ...r.history.slice(-6).map(e => `  · v${e.version} ${e.state} ${e.by}${e.run ? ` (${e.run})` : ''} ${e.at.slice(0, 16)}Z at ${short(e.revision)}${e.recipients ? ` → ${e.recipients.join(', ')}` : ''}${e.note ? ` — ${e.note}` : ''}`)]
+      if (a1 === 'show' || a1 === undefined) {
+        if (a2) {
+          const v = await g.guidanceOf(ctx, a2)
+          c.out([`${a2} @ ${short(v.revision)}; guidance version ${v.version}${v.record ? '' : ' (no record: --version 0)'}`, ...(v.record ? recLines(v.record) : []),
+            ...(v.bindings.given.length ? ['bound by the owner (these projects are given it whole already; no recipient or question about them):', ...m.bindingLines(v.bindings).map(l => `  ${l}`)] : ['bound by the owner: to no project']), ...(v.problem ? [`problem: ${v.problem}`] : [])].join('\n'), v)
+          return 0
+        }
+        const v = await g.guidanceList(ctx)
+        c.out([...(v.records.length ? v.records.flatMap(r => recLines(r)) : ['No guidance record.']), ...(v.problem ? [`problem: ${v.problem}`] : [])].join('\n'), v)
+        return 0
+      }
+      if (!a2) throw c.usage(`wfe catalog guidance ${a1} <path>`)
+      if (a1 === 'assess') { const r = await g.assessGuidance(ctx, { id: a2, base: c.opt('base'), version: version(), assessment: await json(), by: author(), run: c.opt('run') }); c.out(r.message, r); return 0 }
+      if (a1 === 'set') { const x = await json(); const r = await g.ownerGuidance(ctx, { id: a2, op: 'set', version: version(), recipients: Array.isArray(x) ? x : x.recipients, by: author() }); c.out(r.message, r); return 0 }
+      if (a1 === 'apply' || a1 === 'withdraw') { const r = await g.ownerGuidance(ctx, { id: a2, op: a1, version: version(), note: c.opt('note'), by: author() }); c.out(r.message, r); return 0 }
+      if (a1 === 'answer') { const r = await g.ownerGuidance(ctx, { id: a2, op: 'answer', answer: await textArg(), by: author() }); c.out(r.message, r); return 0 }
+      throw c.usage('wfe catalog guidance show | assess | set | apply | withdraw | answer')
+    }
+    // bd-to-wfnode p1: workflow node templates from braindumps (server/nodeProposals.ts).
+    if (sub === 'nodes') {
+      const np = await import('../server/nodeProposals.ts')
+      const { diffText, provenanceLine } = await import('../shared/nodeCatalog.ts')
+      if (a1 === 'show' || a1 === undefined) {
+        if (!a2) {
+          const nc = await import('../server/nodeCatalog.ts')
+          const r = await nc.readCatalog(ctx.area, { maxAgeMs: 0 })
+          if (r.state !== 'ok') throw c.refused(`the node catalog is unavailable: ${r.problem}`)
+          c.out([`${r.file}, generation ${r.catalog.generation}${r.source.kind !== 'area' ? ` at ${short(r.source.commit)}` : ''}`, ...r.catalog.templates.map(t => `  ${t.id} r${t.revision}: ${provenanceLine(t)}`)].join('\n'), r)
+          return 0
+        }
+        const v = await np.nodeReadingOf(ctx, a2)
+        const rd = v.reading
+        c.out([
+          `${a2} @ ${short(v.revision)}; node reading version ${v.version}${rd ? '' : ' (none: --version 0)'}; templates in the ${v.provider === 'catalog' ? 'catalog repository' : v.provider === 'cluster' ? "parent's catalog (read-only here)" : 'operating area'}`,
+          '', 'Templates now (id, revision, type, name — expectation):',
+          ...v.templates.map(t => `  ${t.id} r${t.revision} ${t.type} ${t.name}${t.grounded.length ? ` [grounded: ${t.grounded.join(', ')}]` : ''}\n      ${t.expectation.split('\n').join(' ')}`),
+          '', '(wfe nodes show <id> for a template\'s description.)',
+          '', v.policy ? `Node policy revision ${v.policy.revision} (a policy item proposes against it: "revision": ${v.policy.revision}; wfe nodes policy shows the whole text)` : 'No node policy yet (a policy item: "revision": 0).',
+          '', 'Tags (key, revision, kind, label — meaning; revision 0 is WFE\'s default wording):',
+          ...v.tags.map(t => `  ${t.key} r${t.revision} ${t.about} ${t.label} — ${t.meaning.split('\n').join(' ')}`),
+          ...(v.grounds.length ? ['', 'Grounds naming this braindump:', ...v.grounds.map(g => `  ${g.template} r${g.revision} ${g.target === 'policy' || g.target === 'tag' ? 'adopted' : g.kind}${g.retired ? ' (retired)' : ''}${g.current ? ' — grounds the present revision' : g.replaced ? ` — replaced at r${g.replaced.revision}` : ` — the template is at r${g.templateRevision} now`}${g.review ? ` — for review: ${g.review}` : ''}; adopted by ${g.adopter} from ${short(g.commit)}`)] : []),
+          ...(rd ? ['', `Reading ${rd.id} v${rd.version} by ${rd.by}${rd.run ? ` (${rd.run})` : ''}, ${rd.at.slice(0, 16)}Z, at ${short(rd.revision)}${rd.none ? `: none — ${rd.none}` : ''}`,
+            ...rd.items.flatMap(it => [`  ${it.n}. [${it.state}${it.stale ? `, stale: ${it.stale}` : ''}] ${it.action} ${it.action === 'policy' ? 'the node policy' : it.action === 'tag' ? it.key : it.template}${it.targetRevision !== null ? ` (from r${it.targetRevision})` : ''} — ${it.reason}`,
+              ...(it.passage ? [`      passage: ${it.passage}`] : []),
+              ...(it.diff.length ? diffText(it.diff).split('\n').map(l => `      ${l}`) : []),
+              ...(it.decided ? [`      ${it.state} by ${it.decided.by} ${it.decided.at.slice(0, 16)}Z${it.decided.commit ? ` (${short(it.decided.commit)}, r${it.decided.revision})` : ''}${it.decided.note ? `: ${it.decided.note}` : ''}`] : [])])] : []),
+        ].join('\n'), v)
+        return 0
+      }
+      if (!a2) throw c.usage(`wfe catalog nodes ${a1} <path>`)
+      if (a1 === 'propose') {
+        const f = c.opt('file'); if (!f) throw c.usage('give the reading with --file <json> (or - for stdin)')
+        let input: unknown; try { input = JSON.parse(f === '-' ? await readStdin() : await readFile(f, 'utf8')) } catch (e) { throw c.usage(`not JSON: ${(e as Error).message}`) }
+        const v = c.opt('version'); const version = v === undefined ? undefined : Number(v)
+        const r = await np.proposeNodes(ctx, { id: a2, base: c.opt('base'), version, input: (input ?? {}) as import('../server/nodeProposals.ts').ProposalInput, by: author(), run: c.opt('run') })
+        c.out(r.message, r); return 0
+      }
+      if (a1 === 'adopt' || a1 === 'decline') {
+        const n = Number(c.positional[3]); if (!Number.isInteger(n) || n < 1) throw c.usage(`wfe catalog nodes ${a1} <path> <n> --author <who>`)
+        const r = await np.decideNode(ctx, { id: a2, n, op: a1, by: author(), reading: c.opt('reading') })
+        c.out(r.message, r); return 0
+      }
+      throw c.usage('wfe catalog nodes show | propose | adopt | decline')
+    }
+    // general_workflow p5: a braindump read against the shared workflows and fragments (server/workflowProposals.ts).
+    if (sub === 'workflows') {
+      const wp = await import('../server/workflowProposals.ts')
+      if (!a2) throw c.usage('wfe catalog workflows show | propose | adopt | decline <path>')
+      if (a1 === 'show' || a1 === undefined) {
+        const v = await wp.workflowReadingOf(ctx, a2)
+        const rd = v.reading
+        c.out([
+          `${a2} @ ${short(v.revision)}; workflow reading version ${v.version}${rd ? '' : ' (none: --version 0)'}${v.writable ? '' : "; the parent's shared workflows (read-only here: proposals are made on the parent)"}`,
+          '', 'Shared workflows and fragments now (kind id revision scope name — intent):',
+          ...v.store.map(d => `  ${d.kind} ${d.id} r${d.revision} ${d.kind === 'workflow' ? d.scope : ''} ${d.name}${d.grounded.length ? ` [grounded: ${[...new Set(d.grounded)].join(', ')}]` : ''}\n      ${d.intent.split('\n').join(' ')}`),
+          '', '(wfe workflow shared show <id> [--kind fragment] for the whole file; a revise or create item gives the whole new file as "text".)',
+          ...(v.grounds.length ? ['', 'Grounds naming this braindump:', ...v.grounds.map(g => `  ${g.kind} ${g.id} r${g.revision}: ${g.passage}${g.note ? ` — ${g.note}` : ''}`)] : []),
+          ...(rd ? ['', `Reading ${rd.id} v${rd.version} by ${rd.by}${rd.run ? ` (${rd.run})` : ''}, ${rd.at.slice(0, 16)}Z, at ${short(rd.revision)}${rd.none ? `: none — ${rd.none}` : ''}`,
+            ...rd.items.flatMap(it => [`  ${it.n}. [${it.state}${it.stale ? `, stale: ${it.stale}` : ''}] ${it.action} ${it.kind} ${it.id}${it.targetRevision !== null ? ` (from r${it.targetRevision})` : ''} — ${it.reason}`,
+              ...(it.passage ? [`      passage: ${it.passage}`] : []),
+              ...it.diff.filter((l, i, all) => l.op !== ' ' || all.slice(Math.max(0, i - 1), i + 2).some(y => y.op !== ' ')).slice(0, 40).map(l => `      ${l.op} ${l.line}`),
+              ...(it.decided ? [`      ${it.state} by ${it.decided.by} ${it.decided.at.slice(0, 16)}Z${it.decided.commit ? ` (${short(it.decided.commit)}, r${it.decided.revision})` : ''}${it.decided.note ? `: ${it.decided.note}` : ''}`] : [])])] : []),
+        ].join('\n'), v)
+        return 0
+      }
+      if (a1 === 'propose') {
+        const f = c.opt('file'); if (!f) throw c.usage('give the reading with --file <json> (or - for stdin)')
+        let input: unknown; try { input = JSON.parse(f === '-' ? await readStdin() : await readFile(f, 'utf8')) } catch (e) { throw c.usage(`not JSON: ${(e as Error).message}`) }
+        const v = c.opt('version'); const version = v === undefined ? undefined : Number(v)
+        const r = await wp.proposeWorkflows(ctx, { id: a2, base: c.opt('base'), version, input: (input ?? {}) as import('../server/workflowProposals.ts').ProposalInput, by: author(), run: c.opt('run') })
+        c.out(r.message, r); return 0
+      }
+      if (a1 === 'adopt' || a1 === 'decline') {
+        const n = Number(c.positional[3]); if (!Number.isInteger(n) || n < 1) throw c.usage(`wfe catalog workflows ${a1} <path> <n> --author <who>`)
+        const r = await wp.decideWorkflow(ctx, { id: a2, n, op: a1, by: author(), reading: c.opt('reading') })
+        c.out(r.message, r); return 0
+      }
+      throw c.usage('wfe catalog workflows show | propose | adopt | decline')
+    }
     if (sub === 'review' || sub === 'reviews') {
       if (a1 === 'request') {
         const r = await m.upkeepRequest(ctx, { kind: 'review', id: a2 })
@@ -673,12 +895,50 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
         `${w.project}${w.registered ? '' : ' (not registered here)'}`,
         !w.entry ? `  not in this installation's plan (${w.plan || 'none named'})` : `  plan ${w.plan}: ${w.entry.state}, ${w.entry.source} @ ${short(w.entry.commit)}${Object.keys(w.entry.roles).length ? `, roles ${Object.entries(w.entry.roles).map(([k, x]) => x === true ? k : `${k}=${x}`).join(', ')}` : ''}`,
         ...(w.entry?.note ? [`  note: ${w.entry.note}`] : []),
-        ...(w.entry && !w.braindumps.length ? ['  no ground: no braindump says why this project is here'] : []),
+        ...(w.entry && !w.braindumps.length ? ['  no ground: no braindump is linked to this project yet (one can be linked later)'] : []),
         ...w.braindumps.flatMap(b => [``, `  ${b.id}${b.missing ? ' (missing from the repository)' : ''}: ${b.title}`, ...b.excerpt.split('\n').slice(0, 6).map(l => `    ${l}`)]),
+        ...(w.bound.length ? ['', '  bound by the owner (given whole to its agents, to follow):', ...w.bound.flatMap(b => [`    ${b.id}${b.missing ? ' (missing from the repository)' : ''}: ${b.title}${b.from === 'plan' ? '  [from the plan: bound to every project; this project has no binding of its own for it]' : ''}`, `      ${b.note.trim() ? `“${b.note.trim().replace(/\s+/g, ' ')}”` : '(no note)'}`])] : w.entry ? ['', '  nothing is bound to it (wfe catalog bind)'] : []),
         ...w.elsewhere.map(e => `  also in plan ${e.plan}: ${e.entry.because.join(', ') || 'no ground'}`),
+        ...w.cluster.flatMap(x => [``, `  in the cluster: ${x.installation ?? x.instance} (${x.instance}) has it, ${x.state}${x.head ? `, main ${short(x.head)}` : ''}${x.fresh ? '' : ` — as advertised ${x.fetched ?? 'never'} (stale)`}${x.name ? `: "${x.name}"` : ''}`,
+          ...(x.intent ? [`    ${x.intent}`] : []), ...x.braindumps.map(b => `    ground: ${b.id}${'missing' in b ? ' (not in this catalog)' : `: ${b.title}`}`),
+          `    takes requests: ${x.workflows.join(', ') || 'none'}; ${x.links.project ?? ''}${x.links.conversations ? ` · conversations ${x.links.conversations}` : ''}`]),
       ]
       c.out(lines.join('\n'), w)
       return 0
+    }
+    if (sub === 'bind' || sub === 'unbind') {
+      const all = c.flag('all')
+      if (all ? !a1 || !!a2 : !a1 || !a2) throw c.usage(sub === 'bind' ? 'wfe catalog bind (<project> | --all) <braindump> [--note <text>] --author <who>' : 'wfe catalog unbind (<project> | --all) <braindump> --author <who>')
+      const project = all ? null : a1, braindump = all ? a1 : a2!
+      const r = sub === 'bind' ? await m.bindBraindump(ctx, { project, braindump, note: c.opt('note'), author: author(), base: c.opt('base') }) : await m.unbindBraindump(ctx, { project, braindump, author: author(), base: c.opt('base') })
+      c.out(r.message, r)
+      return 0
+    }
+    if (sub === 'cluster') {
+      const x = await import('../server/catalogCluster.ts')
+      if (a1 === 'use') {
+        if (c.flag('none')) { const r = await m.setCluster(ctx, { url: null }); c.out(r.message, r); return 0 }
+        if (!a2) throw c.usage('wfe catalog cluster use <url> [--branch <b>] [--page <url>] | use --none')
+        const r = await m.setCluster(ctx, { url: a2, branch: c.opt('branch'), page: c.opt('page') })
+        c.out(r.message, r)
+        return 0
+      }
+      const s = await m.internals.needSetting(ctx)
+      if (!s.cluster) { c.out('This installation reads no cluster catalog (wfe catalog cluster use <url>).', { cluster: null }); return a1 === 'status' || a1 === undefined ? 0 : 1 }
+      if (a1 === 'show') {
+        if (!a2) throw c.usage('wfe catalog cluster show <path>')
+        const b = await x.clusterBraindump(ctx, s, a2)
+        c.out([`${b.ground} @ ${short(b.updated?.commit)} (${b.updated?.author ?? '?'}, ${b.updated?.at ?? '?'}) in the cluster's catalog ${b.catalog} (head ${short(b.head)})`, `  ${b.web}`, reviewLine(b), '', b.text ?? '', ...(b.review?.text ? ['', '---', `Review${b.review.updated ? ` (${b.review.updated.author}, ${b.review.updated.at.slice(0, 10)})` : ''}`, '', b.review.text] : [])].join('\n'), b)
+        return 0
+      }
+      const v = await m.catalogView(ctx, { maxAgeMs: 0 })
+      if (!v.configured || !v.cluster) { c.out('no cluster catalog', v); return 1 }
+      const cl = v.cluster
+      const list = cl.braindumps.map(b => `  ${b.ground}\n    ${b.title}  ${b.projects.length ? `grounds here: ${b.projects.join(', ')}` : 'grounds no project here'}; ${reviewLine(b)}`)
+      if (a1 === 'braindumps' || a1 === 'list') { c.out(list.join('\n') || 'The cluster\'s catalog has no braindumps.', cl.braindumps); return 0 }
+      if (a1 !== 'status' && a1 !== undefined) throw c.usage('wfe catalog cluster status | braindumps | show <path> | use <url>')
+      c.out([`the cluster's catalog ${cl.url} (${cl.branch} @ ${short(cl.head)})${cl.problem ? `  problem: ${cl.problem}` : ''}`, `  ${cl.web}`, `  where braindumps are written: ${cl.page ?? 'the parent installation\'s Catalog page'}`, '', `Braindumps (${cl.braindumps.length})`, ...list].join('\n'), cl)
+      return cl.problem ? 1 : 0
     }
     if (sub === 'plan' || sub === 'plans') {
       if (a1 === 'show') {
@@ -688,7 +948,8 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
         const pl = p.plan
         const lines = pl ? [
           `${p.path}${p.current ? ' (this installation)' : ''}  grounds ${short(pl.grounds)}  catalog head ${short(p.head)}`, `intent: ${pl.intent}`, '',
-          ...pl.entries.map(e => `  ${e.project.padEnd(20)} ${e.state.padEnd(9)} ${short(e.commit)}  ${e.because.map(b => braindumpIdOfPath(b) ?? b).join(', ') || 'no ground'}${Object.keys(e.roles).length ? `  roles: ${Object.entries(e.roles).map(([k, x]) => x === true ? k : `${k}=${x}`).join(', ')}` : ''}`),
+          ...(pl.bound?.length ? ['bound to every project:', ...pl.bound.map(x => `  ${braindumpIdOfPath(x.braindump) ?? x.braindump}: ${x.note.trim() ? `“${x.note.trim().replace(/\s+/g, ' ')}”` : '(no note)'}`), ''] : []),
+          ...pl.entries.map(e => `  ${e.project.padEnd(20)} ${e.state.padEnd(9)} ${short(e.commit)}  ${e.because.map(b => braindumpIdOfPath(b) ?? b).join(', ') || 'no ground'}${Object.keys(e.roles).length ? `  roles: ${Object.entries(e.roles).map(([k, x]) => x === true ? k : `${k}=${x}`).join(', ')}` : ''}${e.bound?.length ? `  bound: ${e.bound.map(x => braindumpIdOfPath(x.braindump) ?? x.braindump).join(', ')}` : ''}`),
           ...p.issues.map(i => issueLine(p.path, i)),
         ] : [`${p.path} cannot be read: ${p.problem}`]
         c.out(lines.join('\n'), p)
@@ -700,7 +961,7 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
         const r = parseSummonplan(await readFile(a2, 'utf8'))
         if (!r.ok) { c.out(`cannot be read: ${r.problem.message}`, r.problem); return 1 }
         const snap = await m.catalogSnapshot(ctx, { maxAgeMs: 0 })
-        const issues = validateSummonplan(r.model, { braindumps: snap.braindumps.map(b => b.path) }, r.model.name)
+        const issues = validateSummonplan(r.model, { ...(await m.refsOf(ctx, { strict: true, maxAgeMs: 0 })), braindumps: snap.braindumps.map(b => b.path) }, r.model.name)
         c.out(issues.map(i => issueLine(a2, i)).join('\n') || `${a2}: no issues (against catalog ${short(snap.head)})`, { issues, head: snap.head })
         return issues.some(i => i.severity === 'error') ? 1 : 0
       }

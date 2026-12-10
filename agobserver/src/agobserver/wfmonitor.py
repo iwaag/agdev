@@ -34,6 +34,8 @@ import json
 import os
 import queue
 import subprocess
+
+from agobserver.wffile import signature_for
 import sys
 import threading
 import time
@@ -61,6 +63,7 @@ class Settings:
     recovery: dict[str, Any] = field(default_factory=dict)
     judge: bool = True
     roles: str | None = None  # <area>/roles.json: when present, the recovery role there is [recovery] (summoner p5)
+    policy: dict[str, Any] = field(default_factory=dict)  # situation_aware_workflow p3: [policy] (wfpolicy.DEFAULTS, api, enabled)
 
     @staticmethod
     def load(path: Path) -> "Settings":
@@ -71,7 +74,8 @@ class Settings:
         return Settings(wfe=list(wfe) if isinstance(wfe, list) else [str(wfe)], channel=str(data.get("channel") or "observer"),
                         interval=float(data.get("interval_seconds") or 60), enabled=bool(data.get("enabled", True)),
                         timing={k: float(v) for k, v in (data.get("timing") or {}).items()}, recovery=dict(data.get("recovery") or {}),
-                        judge=bool(data.get("judge", True)), roles=str(data["roles"]) if data.get("roles") else None)
+                        judge=bool(data.get("judge", True)), roles=str(data["roles"]) if data.get("roles") else None,
+                        policy=dict(data.get("policy") or {}))
 
     @property
     def recovery_workflows(self) -> tuple[str, ...]:
@@ -106,10 +110,21 @@ def make_recoverer(cfg: dict[str, Any], log: Callable[[str], None]) -> Any:
     return None
 
 
+# fixes/longtask_board p1 (D13): the whole observation is WFE's shared snapshot, read
+# through its service. A snapshot older than this is no observation: the look fails, and
+# the watchdog's `unable_to_observe` follows from that failure as before.
+MAX_AGE_SECONDS = 60
+STALE_SECONDS = 120
+
+
 def wfe_observe(cmd: list[str], runs: list[str] | None = None, timeout: float = 90.0, workspace: str | None = None) -> tuple[dict | None, str | None]:
     """The observation, or why there is none. Never raises. With `workspace`,
-    every run of that workspace, settled ones included (`--terminal`)."""
-    argv = [*cmd, "observe", "--json", *[a for r in runs or [] for a in ("--run", r)], *(["--workspace", workspace, "--terminal"] if workspace else [])]
+    every run of that workspace, settled ones included (`--terminal`). The whole
+    observation comes from WFE's snapshot, at most MAX_AGE_SECONDS old when a
+    refresh gives one; one older than STALE_SECONDS counts as a failure."""
+    whole = not runs and not workspace
+    argv = [*cmd, "observe", "--json", *[a for r in runs or [] for a in ("--run", r)], *(["--workspace", workspace, "--terminal"] if workspace else []),
+            *(["--max-age", str(MAX_AGE_SECONDS)] if whole else [])]
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except Exception as error:  # noqa: BLE001
@@ -122,6 +137,10 @@ def wfe_observe(cmd: list[str], runs: list[str] | None = None, timeout: float = 
         return None, f"wfe observe printed no JSON: {error}"
     if doc.get("schema") != wc.SCHEMA:
         return None, f"wfe observe answered schema {doc.get('schema')!r}, not {wc.SCHEMA}"
+    snap = doc.get("snapshot") or {}
+    age = snap.get("ageSeconds")
+    if whole and isinstance(age, (int, float)) and age > STALE_SECONDS:
+        return None, f"WFE's observation snapshot is {round(age)} s old (computed {snap.get('computedAt')}; last refresh error: {snap.get('lastError') or 'none'})"
     return doc, None
 
 
@@ -193,6 +212,18 @@ class WorkflowMonitor:
         self.last_doc: dict = {}
         self.spent = {"judgments": 0, "posts": 0}
         self.roles_seen: tuple | None = None
+        # situation_aware_workflow p3 (docs/workflow.md *Review policy findings*): off with `[policy] enabled = false`.
+        self.policy = None
+        if settings.policy.get("enabled", True) and observe is None:
+            from .wfpolicy import PolicyWatch, default_api
+            self.policy = PolicyWatch(settings.policy, str(settings.policy.get("api") or default_api(settings.wfe)), log=log)
+        # failure_farming p3: failure records filed for what the owners are told (wffile.py).
+        from agobserver.wffile import Filer
+        self.filer = Filer(settings.wfe, store, log, clock)
+
+    def told(self, marker: str) -> bool:
+        """Whether a post with this marker is already owed or sent (so a case is filed once, when first told)."""
+        return self.store.db.execute("SELECT 1 FROM outbox WHERE marker = ?", (marker,)).fetchone() is not None
 
     # ---- posting --------------------------------------------------------------------
 
@@ -271,7 +302,20 @@ class WorkflowMonitor:
         # Recovery runs end quickly and are then settled: while assignments are
         # open, the recovery workspace is observed whole so their runs are seen.
         rws = (self.s.recovery or {}).get("workspace")
-        if self.recoverer is not None and rws and self.store.open_assignments():
+        # failure_farming p2: the bound recovery runs by name (listed even when settled), so one that
+        # finished without continuing is seen as finished; the whole workspace only for an unbound one.
+        if (closed := self.store.close_orphaned_assignments(now)):
+            self.log(f"closed {closed} assignment(s) of incidents that are no longer open")
+        open_rows = self.store.open_assignments() if self.recoverer is not None and rws else []
+        bound = sorted({f"{rws}:{r['run'].split('#')[0].split('/', 1)[1]}" for r in open_rows if r["run"] and r["run"].count("/") == 2})
+        if bound:
+            extra, err = self.observe(bound)
+            if extra:
+                have = {(r["identity"]["workspace"], f"{r['identity']['workflow']}/{r['identity']['run']}") for r in doc.get("runs") or []}
+                doc["runs"] = (doc.get("runs") or []) + [r for r in extra.get("runs") or [] if (r["identity"]["workspace"], f"{r['identity']['workflow']}/{r['identity']['run']}") not in have]
+            elif err:
+                self.log(f"observing the recovery runs failed: {err}")
+        if any(not r["run"] for r in open_rows):
             extra, err = self.observe(None, workspace=str(rws))
             if extra:
                 have = {(r["identity"]["workspace"], f"{r['identity']['workflow']}/{r['identity']['run']}") for r in doc.get("runs") or []}
@@ -295,16 +339,139 @@ class WorkflowMonitor:
         for f in suspicious:
             self.suspect(f, now)
         self.store.forget_suspects({f.key for f in suspicious if f.key})
+        self.relay_handoffs(findings, doc, now)
+        self.repeat_standing(findings, now)
         for inc in self.store.open_incidents():
             self.verify(inc, by_uid, executor, doc, now)
         self.collect_judgments(now)
         if self.recoverer is not None:
             self.recoverer.step(self, doc, by_uid, executor, now)
+        if self.policy is not None:
+            # situation_aware_workflow p3: review policy findings, independent of the status classification above.
+            self.policy.step(self, now)
         self.flush(now)
         conditions: dict[str, int] = {}
         for f in findings:
             conditions[f.condition] = conditions.get(f.condition, 0) + 1
         return {"runs": len(findings), "conditions": conditions, "executor": executor.condition if executor else "available"}
+
+    def relay_handoffs(self, findings: list[wc.Finding], doc: dict, now: float) -> None:
+        """failure_farming p2: a hold handed to a person reaches the owners once, in the words it was
+        handed over with (marker per run and hand-off entry), whether or not an incident is open.
+        failure_farming p3: WFE's own hand-offs for a lost login are told once per node and episode,
+        naming every run held there (one message, not one per run)."""
+        logins: dict[str, list[tuple[wc.Finding, dict, dict]]] = {}
+        for f in findings:
+            if f.kind != "handed-off":
+                continue
+            run = next((r for r in doc.get("runs") or [] if r["identity"].get("uid") == f.uid), None) or {}
+            ho = (run.get("hold") or {}).get("handoff") or {}
+            if not ho:
+                continue
+            cause = (run.get("hold") or {}).get("cause") or {}
+            if ho.get("by") == "wfe" and cause.get("kind") == "auth" and cause.get("worker"):
+                logins.setdefault(str(cause["worker"]), []).append((f, run, ho))
+                continue
+            parent = ((run.get("input") or {}).get("source") or {})
+            lines = [f"**Observer: a person must act — {f.workspace} {f.ref}**", "",
+                     f"{ho.get('to')}: {ho.get('needs')}"]
+            if ho.get("then"):
+                lines.append(f"Afterwards run: `{ho.get('then')}`")
+            lines.append(f"Handed over by {ho.get('by')} at {ho.get('at')}" + (f" (incident `{ho.get('incident')}`)" if ho.get("incident") else "") + f"; the run stays held ({(run.get('hold') or {}).get('reason') or (run.get('hold') or {}).get('kind')}).")
+            if parent.get("kind") == "delegation":
+                lines.append(f"Its delegating parent {str(parent.get('delegation')).rsplit('/', 1)[0]} is woken with this (needs-person).")
+            marker = f"obs handoff {f.uid} {ho.get('seq')}"
+            if not self.told(marker):
+                ident = run.get("identity") or {}
+                project, workflow = str(ident.get("project") or f.workspace), f.ref.split("/")[0]
+                sig = signature_for("handoff", project=project, workflow=workflow)
+                lines.append(self.filer.file(signature=sig, case=marker, workspace=f.workspace, ref=f.ref, project=project, node=(run.get("executor") or {}).get("node"),
+                                             cause=f"handed to {ho.get('to')} by {ho.get('by')}: {ho.get('needs')}", told="\n".join(lines), incident=ho.get("incident"),
+                                             title=f"A person had to act on {project}/{workflow}: {str(ho.get('needs'))[:120]}"))
+            self.store.enqueue(kind="dm", text="\n".join(lines), marker=marker, incident=ho.get("incident"), now=now)
+            self.again(marker, wc.ts(ho.get("at")), now, f"{f.workspace} {f.ref} is still handed to {ho.get('to')}: {ho.get('needs')}" + (f" Afterwards run: `{ho.get('then')}`" if ho.get("then") else ""))
+        for node, held in sorted(logins.items()):
+            self.tell_login(node, held, doc, now)
+        self.tell_worker_logins(doc, set(logins), now)
+
+    def tell_login(self, node: str, held: list, doc: dict, now: float) -> None:
+        """One message per node and episode of a lost login: what the person must do there, and every run
+        WFE handed to them for it. The episode is the node's health entry (`since`) when the observation
+        has one, else the first hand-off's time."""
+        episode = self.login_episode(doc, node) or min(str(ho.get("at")) for _, _, ho in held)
+        f0, run0, ho0 = min(held, key=lambda x: str(x[2].get("at")))
+        lines = [f"**Observer: the agent's login is lost on {node}** — {len(held)} run(s) wait for it", "",
+                 f"{ho0.get('to')}: {ho0.get('needs')}", "", "Held for it (handed over by WFE):"]
+        for f, run, ho in sorted(held, key=lambda x: (x[0].workspace, x[0].ref)):
+            parent = ((run.get("input") or {}).get("source") or {})
+            once = "WFE does not continue it a second time" in str(ho.get("needs"))
+            lines.append(f"- {f.workspace} {f.ref}" + (" — WFE continued it once after the login check passed and its session lost the login again: it stays with you" if once else "") + (f" (its parent {str(parent.get('delegation')).rsplit('/', 1)[0]} is woken: needs-person)" if parent.get("kind") == "delegation" else ""))
+        lines.append("")
+        lines.append("Nothing else is needed: WFE continues these runs once the node's login check passes. "
+                     f"Without waiting for the check, run the recover command each run shows (`wfe run show <run>`), e.g. `{ho0.get('then')}`." if ho0.get("then") else "WFE continues these runs once the node's login check passes.")
+        record = ""
+        for f, run, ho in held:
+            ident = run.get("identity") or {}
+            project = str(ident.get("project") or f.workspace)
+            record = self.filer.file(signature=signature_for("end", end="auth"), case=f"login {f.uid} {ho.get('seq')}", workspace=f.workspace, ref=f.ref, project=project,
+                                     node=node, cause=f"the agent's login was lost on {node}", told="\n".join(lines), incident=None,
+                                     title=f"An agent's login is lost on an execution node ({node}); its runs stop until a person logs in") or record
+        if record:
+            lines.append(record)
+        self.store.enqueue(kind="dm", text="\n".join(lines), marker=f"obs login {node} {episode}", incident=None, now=now)
+        self.again(f"obs login {node} {episode}", wc.ts(episode), now, f"the agent's login is still lost on {node}; {len(held)} run(s) wait for it: "
+                   + ", ".join(f"{f.workspace} {f.ref}" for f, _, _ in held) + f". {ho0.get('to')}: {ho0.get('needs')}")
+
+    def again(self, marker: str, since: float | None, now: float, what: str) -> None:
+        """failure_farming p3 step 6: a need that still stands is told again once a day, with how long it has stood."""
+        if since is None or not self.told(marker):
+            return
+        days = int((now - since) // 86400)
+        if days >= 1:
+            self.store.enqueue(kind="dm", text=f"**Observer: still standing after {days} day(s)** — {what}", marker=f"{marker} again {days}", incident=None, now=now)
+
+    def repeat_standing(self, findings: list[wc.Finding], now: float) -> None:
+        """An `unowned-stop` the owners were told of and that still stands is told again once a day."""
+        standing = {f.key for f in findings if f.condition == "unowned-stop"}
+        for inc in self.store.open_incidents():
+            if inc["condition"] != "unowned-stop" or inc["state"] != "escalated" or inc["escalated"] is None or inc["id"] not in standing:
+                continue
+            days = int((now - float(inc["escalated"])) // 86400)
+            if days >= 1:
+                self.tell_owners(inc["id"], f"**Observer: still standing after {days} day(s)** — unowned-stop, {inc['workspace']} {inc['ref']}: {inc['fact']}", f"again-{days}")
+
+    @staticmethod
+    def login_episode(doc: dict, node: str) -> str | None:
+        """When the node's claude login was marked lost (its health entry's `since`), if it is lost now."""
+        worker = next((w for w in doc.get("workers") or [] if w.get("id") == node), None) or {}
+        lost = next((h for h in worker.get("health") or [] if h.get("agent") == "claude" and not h.get("ok")), None)
+        return str(lost.get("since")) if lost else None
+
+    def tell_worker_logins(self, doc: dict, told: set[str], now: float) -> None:
+        """failure_farming p3 (family executor, `worker-login`): a node whose login is lost before any run was
+        handed off for it (its own check failed) is told once per episode, with the same marker as the hand-off
+        message, so the owners get one message for one loss; and once when it is back."""
+        for w in doc.get("workers") or []:
+            node = str(w.get("id"))
+            for h in w.get("health") or []:
+                if h.get("agent") != "claude":
+                    continue
+                if not h.get("ok") and node not in told:
+                    queued = [q for q in w.get("waiting") or [] if "login is lost" in str(q.get("note"))]
+                    lines = [f"**Observer: the agent's login is lost on {node}** ({w.get('label') or node})", "",
+                             f"{h.get('reason')} (since {h.get('since')}, by {h.get('by')}).",
+                             f"Log in to Claude Code on {node}: run `claude /login` there as the executor's user (or renew its expired credential).",
+                             f"Its queued Claude work waits ({len(queued)} job(s) now); nothing else is needed: the node takes work again within one check (10 min) after the login."]
+                    if not self.told(f"obs login {node} {h.get('since')}"):
+                        # The same failure as a lost login at an attempt's end, found first by the node's own check.
+                        lines.append(self.filer.file(signature=signature_for("end", end="auth"), case=f"login-check {node} {h.get('since')}", workspace=node, ref="login-check",
+                                                     project="agdev", node=node, cause=f"the agent's login is lost on {node} ({h.get('reason')})", told="\n".join(lines), incident=None,
+                                                     title=f"An agent's login is lost on an execution node ({node}); its work waits until a person logs in"))
+                    self.store.enqueue(kind="dm", text="\n".join(lines), marker=f"obs login {node} {h.get('since')}", incident=None, now=now)
+                    self.again(f"obs login {node} {h.get('since')}", wc.ts(h.get("since")), now, f"the agent's login is still lost on {node} ({h.get('reason')}).")
+                elif h.get("ok") and str(h.get("reason", "")).startswith("the login check passed"):
+                    self.store.enqueue(kind="dm", text=f"**Observer: the agent's login is back on {node}** — {h.get('reason')}. Its Claude work starts again; the runs WFE handed off for the lost login are continued.",
+                                       marker=f"obs login-back {node} {h.get('since')}", incident=None, now=now)
 
     def _defer(self, f: wc.Finding) -> wc.Finding:
         """While the executor is down, what follows from it is one incident, not many."""
@@ -393,7 +560,9 @@ class WorkflowMonitor:
             return  # the recovery path takes it (wfrecover)
         if not inc["escalated"]:
             self.escalate(inc, f, now, why="the recovery role is not filled here (no [recovery] workflow)" if f.recover else
-                          "the same interruption came back after recoveries; another would repeat it" if f.kind == "repeated" else "a recovery run is not itself recovered")
+                          "the same interruption came back after recoveries; another would repeat it" if f.kind == "repeated" else
+                          "nothing holds the run, so a recovery has nothing to lift; a person decides what is left" if f.condition == "unowned-stop" else
+                          "a recovery run is not itself recovered")
 
     def escalate(self, inc, f: wc.Finding, now: float, judged=None, why: str | None = None) -> None:
         iid = inc["id"]
@@ -406,7 +575,16 @@ class WorkflowMonitor:
             lines.append(f"Not sent to recovery: {why}.")
         if f.affected:
             lines.append(f"Affected runs: {', '.join(f.affected)}")
-        lines.append(ACTIONS.get(f.family or "", "Look at the run: `wfe run show <run> --workspace <ws>` and `wfe exec status <run>`."))
+        lines.append(ACTIONS.get(f.condition, ACTIONS.get(f.family or "", "Look at the run: `wfe run show <run> --workspace <ws>` and `wfe exec status <run>`.")))
+        if f.ref and (f.condition == "unowned-stop" or f.kind == "repeated") and not self.told(f"obs {iid} escalated"):
+            run = next((r for r in self.last_doc.get("runs") or [] if r["identity"].get("uid") == f.uid), None) or {}
+            project, workflow = str((run.get("identity") or {}).get("project") or f.workspace), f.ref.split("/")[0]
+            sig = signature_for("unowned-stop", project=project, workflow=workflow) if f.condition == "unowned-stop" \
+                else signature_for("repeated", cause=str(f.evidence.get("repeat_signature") or "?"), project=project, workflow=workflow)
+            lines.append(self.filer.file(signature=sig, case=f"incident {iid}", workspace=f.workspace, ref=f.ref, project=project, node=(run.get("executor") or {}).get("node"),
+                                         cause=f.fact[:400], told="\n".join(lines), incident=iid,
+                                         title=(f"{project}/{workflow} stopped with nobody named to continue it" if f.condition == "unowned-stop"
+                                                else f"{project}/{workflow} is held again for the same cause after recoveries ({f.evidence.get('repeat_signature')})")))
         self.tell_owners(iid, "\n".join(lines), "escalated")
         self.note(iid, f"Told the realm's owners ({f.condition}).", "escalated-note")
         self.store.update(iid, escalated=now, state="escalated")
@@ -462,6 +640,8 @@ class WorkflowMonitor:
 
     def verify(self, inc, by_uid: dict[str, wc.Finding], executor: wc.Finding | None, doc: dict, now: float) -> None:
         iid = inc["id"]
+        if inc["family"] == "policy":
+            return  # situation_aware_workflow p3: verified from its source records by wfpolicy, never by run status
         if inc["family"] == "executor":
             if executor is None and doc.get("executor", {}).get("state") == "available":
                 self.close(inc, "resumed", {"executor": doc.get("executor")}, now)
@@ -478,11 +658,23 @@ class WorkflowMonitor:
             # Opened while the record was unreadable (no uid yet): the same run by its place.
             f = next((x for x in by_uid.values() if x.workspace == inc["workspace"] and x.ref == inc["ref"]), None)
         if f is None:
+            # fixes/longtask_board p3: a run WFE names deleted was finished; its incident ends.
+            gone = next((r for r in doc.get("runs") or [] if (r.get("source") or {}).get("state") == "deleted"
+                         and r["identity"]["workspace"] == inc["workspace"] and f"{r['identity']['workflow']}/{r['identity']['run']}" == inc["ref"]), None)
+            if gone is not None:
+                self.close(inc, "deleted", {"why": (gone.get("source") or {}).get("problem"), "situation": gone.get("situation")}, now)
             return  # not observed: nothing is concluded from absence
         if f.key == iid:
             return  # still the same episode
         run = next((r for r in doc.get("runs") or [] if r["identity"].get("uid") == f.uid), None)
         if f.condition in ("unobservable", "executor-blocked") or run is None:
+            return
+        if f.kind == "handed-off" and inc["family"] == "attempt":
+            # failure_farming p2: the owners were told in the hand-off's words (relay_handoffs); no
+            # further recovery is assigned for this episode.
+            if self.recoverer is not None:
+                self.recoverer._close_assignments(self, inc, now, "handed-off")
+            self.close(inc, "handed-off", {"seq": run.get("seq"), "situation": run.get("situation"), "condition": f.condition, "why": f.fact}, now=now, quiet=True)
             return
         if self.recoverer is not None:
             outcome = self.recoverer.verify(self, inc, f, run, now)
@@ -493,12 +685,14 @@ class WorkflowMonitor:
                 return  # the recovery path is still verifying
         self.close(inc, *settled_outcome(inc, f, run), now=now)
 
-    def close(self, inc, outcome: str, evidence: dict, now: float) -> None:
+    def close(self, inc, outcome: str, evidence: dict, now: float, quiet: bool = False) -> None:
         iid = inc["id"]
         self.store.update(iid, state="closed", outcome=outcome, outcome_at=now, outcome_evidence=evidence)
+        # fixes/longtask_board p2: an assignment is open only while its incident is.
+        self.store.db.execute("UPDATE assignments SET closed = ?, outcome = ? WHERE incident = ? AND closed IS NULL", (now, outcome, iid))
         self.store.event(iid, "closed", {"outcome": outcome, "evidence": evidence})
         self.note(iid, f"Closed: **{outcome}** ({_clock(now)}). {evidence.get('why', '')}".strip(), f"closed-{int(now)}")
-        if inc["escalated"]:
+        if inc["escalated"] and not quiet:
             self.tell_owners(iid, f"Observer: incident `{iid}` ({inc['condition']}, {inc['workspace']} {inc['ref']}) closed — {outcome}. {evidence.get('why', '')}".strip(), f"closed-{int(now)}")
         self.log(f"incident {iid} closed: {outcome}")
 
@@ -529,6 +723,7 @@ class WorkflowMonitor:
                          "running": running, "timeout_seconds": JUDGMENT_TIMEOUT},
             "recovery": {"enabled": self.recoverer is not None, "unacknowledged": owed[0], "oldest_unacknowledged_seconds": (now - float(owed[1])) if owed[1] else None},
             "outbox": outbox_summary(self.store), "spent": dict(self.spent), "timing": self.timing,
+            "policy": {"enabled": self.policy is not None, "last": self.policy.coverage if self.policy is not None else None},
         }
 
     def write_status(self, now: float) -> None:
@@ -573,10 +768,11 @@ class WorkflowMonitor:
 
 ACTIONS = {
     "executor": "The executor runs as launchd `com.agdev.agautolab-wfexec`; its log is `agautolab/.local/out/wfexec.log`. Restarting it ends lost attempts as `unknown` (they are then recovered as interruptions).",
-    "queue": "The executor reports but does not claim this job: `wfe exec status <run>` shows the job and why a claim drops it.",
+    "queue": "The executor reports but cannot start this job: `wfe exec status <run> --workspace <ws>` shows the job and its note (why). A blocked job is tried again every minute and starts by itself once the cause is repaired; a context source that cannot be read is repaired where it lives (the project's `main` for project.yaml and guides, `wfe context` for local blocks).",
     "wait": "The run waits on an external result past the deadline it declared: look at the awaited result, then answer, resume or cancel the run.",
     "observation": "The run's record cannot be read: `wfe runs index --workspace <ws>` and `wfe run check <run>`.",
     "attempt": "`wfe exec status <run> --workspace <ws>` shows the attempt, its process and its log; a stop request is `wfe run stop <run> --by <name>`.",
+    "unowned-stop": "The run's record and history: `wfe run show <run> --workspace <ws> --history`. Nothing will move it until someone adjusts, resumes or cancels it.",
     "coordination": "Execution coordination is the coordination role's (`wfe coordinate view`, `wfe coordinate decisions`); `wfe coordinate wake` opens a turn now, `wfe coordinate start <run> --by <name> --reason …` admits a job by hand, and the coordination runs' records are in the project that fills the role (the area's roles.json).",
 }
 
@@ -586,6 +782,8 @@ def settled_outcome(inc, f: wc.Finding, run: dict) -> tuple[str, dict]:
     ev = {"seq": run.get("seq"), "situation": run.get("situation"), "condition": f.condition}
     if inc["family"] == "observation":
         return "resumed", {**ev, "why": f"the run's record is readable again ({f.condition})"}
+    if f.condition == "terminal" and f.kind == "deleted":
+        return "deleted", {**ev, "why": f.fact}
     if f.condition == "terminal":
         return ("cancelled" if run.get("cancelled") else "completed"), {**ev, "why": f"the run is {f.kind}"}
     if f.condition == "respected-hold":
@@ -616,6 +814,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", type=Path, default=SPEC.local, help="where the store and the health record are (trials: a scratch directory)")
     args = parser.parse_args(argv)
     settings = Settings.load(args.settings)
+    # controllable_run p3 ex1: agreed automations live beside the settings, in a file the installer does not render.
+    settings.recovery.setdefault("automation_file", str(args.settings.parent / "automation.toml"))
 
     def log(message: str) -> None:
         print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}", flush=True)

@@ -71,6 +71,10 @@ title: Object extraction leaves surrounding image at the edges
 state: open
 projects:
   - gimmickimg
+tags:
+  - quality
+signatures:            # optional (failure_farming p3): what makes a later case "the same"
+  - end:auth
 ---
 
 Free-form Markdown: the problem, what is wanted, history, sources,
@@ -87,6 +91,10 @@ possible approaches — whatever helps. Link material with relative paths
   edit; say why in the body or in the edit's note (its commit message).
 - `projects`: the related projects, for discovery and filtering. A retired or
   unregistered project may be named.
+- `tags` (failure_farming p1): free words, in the braindump tag form (a leading
+  `#` dropped, no comma, each once without case), for discovery and filtering;
+  absent means none. One tag has a meaning: `failure` marks a [failure
+  record](#failure-records).
 - Other frontmatter written by hand is kept. An edit changes only the fields
   it names: the rest of the frontmatter (its comments and order included)
   and, unless the body is given, the body stay byte for byte.
@@ -224,12 +232,15 @@ directory without following a link out of it.
 
 ## Reading and finding
 
-- `wfe challenge list [--text <words>] [--project <id>] [--state <s>]` — every
-  project's challenges. Text matches ids, titles, summaries and projects, and
-  trial names and trial summaries (the trials that matched are named,
-  `matches`); files are not searched, and nothing is inferred from them.
-  `--state` is `all` (default), a kind — `open`, `resolved`, `withdrawn`,
-  `custom`, `unspecified` — or one state exactly as written. Counts keep the
+- `wfe challenge list [--text <words>] [--project <id>] [--tag <t>] [--state <s>]`
+  — every project's challenges. Text matches ids, titles, summaries, projects
+  and tags, and trial names and trial summaries (the trials that matched are
+  named, `matches`); files are not searched, and nothing is inferred from
+  them. `--tag` is one tag, exactly (without case). `--state` is `active`
+  (the CLI's default: neither resolved nor withdrawn), `all`, a kind —
+  `open`, `resolved`, `withdrawn`, `custom`, `unspecified` — or one state
+  exactly as written. Resolved and withdrawn challenges are kept, not
+  deleted: they leave the default list, not the repository. Counts keep the
   kinds apart, with each custom state's count.
 - `wfe challenge show <id> [--at <commit>]` — the summary, files and trials,
   the revision, creator and last change.
@@ -245,6 +256,82 @@ conversation text, a summary or a file as an outcome: a challenge is
 recorded and its state changed when someone does so, and a new trial —
 successful or not, on an open, resolved or withdrawn challenge — changes no
 state.
+
+## Failure records
+
+A **failure record** is a challenge tagged `failure`: a problem with how the
+work went rather than with what it produced — a stall, a wrong hand-off, a
+tool that got in the way, a wait nobody ended, an annoyance that keeps coming
+back. It is the process asking to be improved, so it is a challenge like any
+other: the same directory, journal, states and trials, carried into a
+conversation or a request the same way. Agents write most of them, as
+themselves (`--by`), when they meet the problem.
+
+What makes one useful:
+
+- what happened, with the runs, attempts and times;
+- the state it left (who or what the record names as responsible, what waits);
+- why nothing resolved it by itself;
+- what was not verified;
+- evidence as files beside the summary (reports, logs, a problems note).
+
+**Search before creating**: `wfe challenge list --tag failure --text <words>`.
+When the same problem is already recorded, a new case goes beside it as a
+file, `occurrences/<YYYY-MM-DD>-<slug>.md` (what happened this time, the runs,
+a link to any report). Adding a new file needs no `--base` and cannot
+conflict, so it is one command:
+
+```
+wfe challenge publish ch-0007 note.md=occurrences/2026-12-03-improve-game-run-020.md --by <you>
+```
+
+Otherwise create one: `wfe challenge create --title … --file … --project …
+--tag failure --by <you>`. A challenge that recurs is reopened rather than
+recorded twice.
+
+### Signatures, and records Observer files (failure_farming p3)
+
+A record may list **signatures** in its summary (`signatures:`, a standard
+field like `tags`): plain one-line strings that say which later cases are "the
+same" one. `wfe challenge list --signature <s>` matches one exactly;
+`create|edit --signature <s>…` sets the list, `edit --no-signatures` clears it
+(and `--no-tags` the tags).
+
+Observer files cases itself when it tells the owners about something recovery
+could not close. It computes the signature from what it told them:
+
+| What the owners are told of | Signature |
+| --- | --- |
+| a hand-off WFE made for an end kind (`auth`, …) | `end:<kind>` |
+| a hand-off written by an agent or a person | `handoff:<project>/<workflow>` |
+| `unowned-stop` | `unowned-stop:<project>/<workflow>` |
+| `repeated` (the same cause after recoveries) | `repeated:<cause signature>:<project>/<workflow>` |
+
+- When a record lists that signature, Observer adds
+  `occurrences/<YYYY-MM-DD>-<workspace>-<workflow>-<run>.md`. The occurrence
+  names the run, the node, the time, the cause, what the owners were told and
+  the incident. A **resolved** record is reopened with the note "occurred
+  again: <run>".
+- When no record lists it, Observer creates one, by `observer`. The record is
+  tagged `failure`, lists the signature and the project, and has a title made
+  of the facts. Its body says it was filed by Observer and has not been
+  analysed, and the first occurrence is beside it.
+- Every write carries a request identity made from the case, so a retry
+  writes nothing twice. Observer creates at most 5 new records a day; beyond
+  that, the owners' message says that no record was filed. Occurrences are not
+  capped.
+- The owners' message names the record ("Failure record ch-0007: occurrence
+  added").
+
+An agent's part is the **analysis**: add what you learned to the record Observer
+filed (a trial, or the cause in its summary). When it is not a failure, withdraw
+it with the reason. Give a record you wrote by hand the signature its next case
+would have, so that case lands there.
+
+It is **resolved** when the cause is removed, with the commit or run that
+removed it in the edit's note; a workaround that leaves the cause is a trial,
+not a resolution. Resolved failure records stay in the repository and leave
+the default list.
 
 ## Carrying a challenge into work
 
@@ -284,10 +371,10 @@ of its text at that commit (store v11 `attachments`).
 
 | Route | |
 | --- | --- |
-| `GET api/challenges?text=&project=&state=&limit=&offset=` | `{disabled, status, counts, custom, total, offset, projects, challenges, operations}` (counts by kind; `custom`: each custom state's count; a challenge found by a trial carries `matches`; operations: the journal's open ones) |
-| `POST api/challenges {request, title, body, projects?, state?, files?, source?, note?, author?, onBehalfOf?, run?, attempt?}` | create; `files: [{name, base64}]` (source material); `source: {conversation, message}`. Answers `{operation, duplicate, record, publication}` |
-| `GET api/challenges/<id>[?at=<commit>]` | `{challenge, latest, pinned, operations}`; `challenge`: `{id, layout, dir, path, summary, title, state, stateKind, projects, body, extra, problem?, commit, created, updated, files, trials: [{name, dir, files, summary: {title, body, …} \| null, commit, created, updated}]}`; `latest`: the current revision and its trials beside a pinned one |
-| `POST api/challenges/<id> {request, base?, title?, body?, projects?, state?, trial?, files?, drop?, note?, author?, …}` | edit, publish files or a trial (`trial` names `wedo/<trial>/`; `files`/`drop` are names inside it), resolve, withdraw, reopen; 409 `conflict` with `current` and `changed`, 409 `pending-edit`, 409 `legacy-layout`, 413 over the limits |
+| `GET api/challenges?text=&project=&tag=&state=&limit=&offset=` (`state`: `all` by default here, `active`, a kind or a state as written) | `{disabled, status, counts, custom, total, offset, projects, challenges, operations}` (counts by kind; `custom`: each custom state's count; a challenge found by a trial carries `matches`; operations: the journal's open ones) |
+| `POST api/challenges {request, title, body, projects?, tags?, state?, files?, source?, note?, author?, onBehalfOf?, run?, attempt?}` | create; `files: [{name, base64}]` (source material); `source: {conversation, message}`. Answers `{operation, duplicate, record, publication}` |
+| `GET api/challenges/<id>[?at=<commit>]` | `{challenge, latest, pinned, operations}`; `challenge`: `{id, layout, dir, path, summary, title, state, stateKind, projects, tags, body, extra, problem?, commit, created, updated, files, trials: [{name, dir, files, summary: {title, body, …} \| null, commit, created, updated}]}`; `latest`: the current revision and its trials beside a pinned one |
+| `POST api/challenges/<id> {request, base?, title?, body?, projects?, tags?, state?, trial?, files?, drop?, note?, author?, …}` | edit, publish files or a trial (`trial` names `wedo/<trial>/`; `files`/`drop` are names inside it), resolve, withdraw, reopen; 409 `conflict` with `current` and `changed`, 409 `pending-edit`, 409 `legacy-layout`, 413 over the limits |
 | `GET api/challenges/<id>/history[?trial=<name>]` | revisions, newest first, with the paths each changed |
 | `GET api/challenges/<id>/files[?at=]` | the file listing |
 | `GET api/challenges/<id>/files/<name>[?at=<commit>][&download=1]` | one file's bytes by its name in the challenge (`wedo/<trial>/…` for a trial's). Served as untrusted content: type by extension (HTML and scripts as text), `nosniff`, `content-security-policy: sandbox`; inline, or as an attachment with `download=1` |

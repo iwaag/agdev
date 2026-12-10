@@ -58,20 +58,30 @@ async function repos(ws: Workspace): Promise<string[]> {
   return [...subs, '.']
 }
 
-async function dirtyPaths(dir: string): Promise<{ path: string; deleted: boolean }[]> {
+// `gone`: already removed from the index (`git rm`), so there is nothing to
+// stage: `git add -- <path>` refuses a path that is neither in the index nor
+// in the tree (particlelives/freework/run-024's last checkpoint failed on it at
+// every try), while the commit records the removal either way.
+async function dirtyPaths(dir: string): Promise<{ path: string; deleted: boolean; gone: boolean }[]> {
   // Submodules show only when their checked-out commit differs from the
   // recorded gitlink; their own uncommitted files are their own repository's.
   const r = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=dirty'])
-  const out: { path: string; deleted: boolean }[] = []
+  const out: { path: string; deleted: boolean; gone: boolean }[] = []
   const parts = r.stdout.split('\0')
   for (let i = 0; i < parts.length; i++) {
     const e = parts[i]
     if (e.length < 4) continue
     const xy = e.slice(0, 2)
-    out.push({ path: e.slice(3), deleted: xy.includes('D') })
+    out.push({ path: e.slice(3), deleted: xy.includes('D'), gone: xy[0] === 'D' })
     if (xy[0] === 'R' || xy[0] === 'C') i++ // the rename's source follows
   }
   return out
+}
+
+// Stages these paths, except those already removed from the index.
+async function stage(dir: string, paths: string[], gone: Set<string>): Promise<{ code: number; stderr: string }> {
+  const add = paths.filter(p => !gone.has(p))
+  return add.length ? git(dir, ['add', '-A', '--', ...add]) : { code: 0, stderr: '' }
 }
 
 // A file's content hash; for a submodule path, its checked-out commit.
@@ -107,7 +117,9 @@ export async function publish(ws: Workspace, base: Baseline, message: string, pr
     try {
       if (!step.commit) {
         const before = base[repo] ?? {}
-        for (const d of await dirtyPaths(dir)) {
+        const dirty = await dirtyPaths(dir)
+        const gone = new Set(dirty.filter(d => d.gone).map(d => d.path))
+        for (const d of dirty) {
           // A submodule's gitlink in the root: ours when we published it now.
           if (repo === '.' && committedSubs.includes(d.path)) { step.include.push(d.path); continue }
           if (own[repo] && (d.path === own[repo] || d.path.startsWith(`${own[repo]}/`))) { step.include.push(d.path); continue }
@@ -118,7 +130,7 @@ export async function publish(ws: Workspace, base: Baseline, message: string, pr
         }
         if (step.conflicts.length) attention = true
         if (step.include.length) {
-          const add = await git(dir, ['add', '-A', '--', ...step.include])
+          const add = await stage(dir, step.include, gone)
           if (add.code !== 0) throw new Error(`git add failed: ${add.stderr.trim()}`)
           const staged = await git(dir, ['diff', '--cached', '--quiet'])
           if (staged.code === 1) {
@@ -174,7 +186,11 @@ export function publicationOrder(paths: string[]): string[] {
 // them, and no repository is pushed while one of its submodules' branches
 // is not. A repository that has another
 // branch checked out is not committed and needs attention.
-export async function publishRun(ws: Workspace, message: string, previous: RepoStep[], env: Record<string, string>, targets: Record<string, string>, commitLock: <T>(f: () => Promise<T>) => Promise<T>): Promise<PublishResult> {
+// `unpushed` (controllable_run p1, a run that commits nothing of its record):
+// repo → its base commit. A repository whose run branch is still at its base
+// and was never pushed is not pushed now: nothing is published, and no run
+// branch exists on the remote for nothing (integration reads it as unchanged).
+export async function publishRun(ws: Workspace, message: string, previous: RepoStep[], env: Record<string, string>, targets: Record<string, string>, commitLock: <T>(f: () => Promise<T>) => Promise<T>, unpushed: Record<string, string | null> = {}): Promise<PublishResult> {
   const order = publicationOrder(Object.keys(targets))
   // A repository's own submodules among the run's (nested ones included,
   // project_migration p6 ex1): their gitlinks are its to record.
@@ -198,7 +214,13 @@ export async function publishRun(ws: Workspace, message: string, previous: RepoS
           continue
         }
         if (step.commit) continue // committed by an earlier try
-        for (const d of await dirtyPaths(dir)) {
+        // Read again at every try: an earlier failed try's lists are not kept
+        // (they grew by the whole list at every retry).
+        step.include = []
+        step.excluded = []
+        const dirty = await dirtyPaths(dir)
+        const gone = new Set(dirty.filter(d => d.gone).map(d => d.path))
+        for (const d of dirty) {
           // A gitlink of a submodule that is not on its run branch is not recorded.
           if (blocked.has(childOf(step.repo, d.path))) { step.excluded.push(d.path); continue }
           step.include.push(d.path)
@@ -208,7 +230,7 @@ export async function publishRun(ws: Workspace, message: string, previous: RepoS
         const record = ws.copyOf?.recordRoot && ws.copyOf.owner === step.repo ? ws.copyOf : null
         if (record) await stageRecord(dir, folderIn(step.repo, record.ref), join(record.recordRoot!, runFolder(record.ref)))
         if (!step.include.length && !record) continue
-        const add = step.include.length ? await git(dir, ['add', '-A', '--', ...step.include]) : { code: 0, stderr: '' }
+        const add = step.include.length ? await stage(dir, step.include, gone) : { code: 0, stderr: '' }
         if (add.code !== 0) throw new Error(`${step.repo}: git add failed: ${add.stderr.trim()}`)
         if ((await git(dir, ['diff', '--cached', '--quiet'])).code === 1) {
           const c = await git(dir, ['commit', '-q', '-m', message, ...(record ? [] : ['--', ...step.include])], { env })
@@ -231,6 +253,8 @@ export async function publishRun(ws: Workspace, message: string, previous: RepoS
     const dir = join(ws.root, step.repo)
     const ref = `refs/heads/${step.branch}`
     const head = (await git(dir, ['rev-parse', '--verify', '-q', ref])).stdout.trim()
+    if (unpushed[step.repo] && head === unpushed[step.repo] && !step.pushed
+      && (await git(dir, ['rev-parse', '--verify', '-q', `refs/remotes/origin/${step.branch}`])).code !== 0) continue
     const p = await git(dir, ['push', '--porcelain', 'origin', `${ref}:${ref}`], { env, timeoutMs: 120_000 })
     if (p.code !== 0) {
       if (/rejected|non-fast-forward|fetch first/i.test(p.stderr + p.stdout)) { attention = true; step.error = `the remote ${step.branch} moved; it is the run's own branch, so something else pushed to it (nothing was forced): ${(p.stderr.trim() || p.stdout.trim()).split('\n').pop()}`; continue }

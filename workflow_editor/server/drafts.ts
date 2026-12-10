@@ -251,6 +251,7 @@ function segmentsOf(out: string): MergeSegment[] {
 // holds the definitions, one in submodule mode possibly past the root's pin.
 interface Target {
   dir: string; repository: string; owner: string; name: string; branch: string; commit: string; inner: string
+  url?: string // shared_remote p1: where it lives
   mount: string | null; pinned: string | null // the submodule's path, and the commit the root pins
 }
 async function targetOf(ctx: AccessContext, project: string): Promise<Target> {
@@ -259,7 +260,7 @@ async function targetOf(ctx: AccessContext, project: string): Promise<Target> {
   if (l.fetch.state === 'stale') throw new RequestError(502, `${l.repository.fullName} could not be refreshed from Gitea (${l.fetch.error}); nothing was published. Retry when it is reachable.`, { code: 'fetch-failed', fetch: l.fetch })
   if (l.chain.length > 1) throw new RequestError(409, `${WORKFLOWS_DIR} is ${l.chain.length} submodules deep in ${project}; publishing through nested submodules is not supported`, { code: 'unsupported-layout' })
   const [owner, name] = l.repository.fullName.split('/') as [string, string]
-  return { dir: l.dir, repository: l.repository.fullName, owner, name, branch: l.repository.defaultBranch, commit: l.commit, inner: l.inner, mount: l.chain[0]?.path ?? null, pinned: l.chain[0]?.pinned ?? null }
+  return { dir: l.dir, repository: l.repository.fullName, owner, name, url: l.repository.url, branch: l.repository.defaultBranch, commit: l.commit, inner: l.inner, mount: l.chain[0]?.path ?? null, pinned: l.chain[0]?.pinned ?? null }
 }
 const fileAt = async (t: Target, commit: string, file: string): Promise<string | null> => {
   const r = await git(t.dir, ['show', `${commit}:${t.inner ? `${t.inner}/` : ''}${file}`])
@@ -359,21 +360,22 @@ async function blobOf(dir: string, text: string): Promise<string> {
 
 type Pushed = 'pushed' | 'moved' | 'unknown'
 // Without force: a head that moved since `commit`'s parent refuses it.
-async function push(ctx: AccessContext, dir: string, owner: string, name: string, commit: string, branch: string): Promise<{ state: Pushed; detail?: string }> {
+async function push(ctx: AccessContext, dir: string, owner: string, name: string, commit: string, branch: string, url?: string): Promise<{ state: Pushed; detail?: string }> {
   const g = host(ctx)
-  const p = await git(dir, ['push', '--porcelain', g.cloneUrl(owner, name), `${commit}:refs/heads/${branch}`], { env: await g.gitEnv(), timeoutMs: 120_000 })
+  const p = await git(dir, ['push', '--porcelain', url ?? g.cloneUrl(owner, name), `${commit}:refs/heads/${branch}`], { env: await g.gitEnv(), timeoutMs: 120_000 })
   if (p.code === 0) return { state: 'pushed' }
   const text = `${p.stderr}\n${p.stdout}`
   return /rejected|non-fast-forward|fetch first|stale info/i.test(text) ? { state: 'moved', detail: text.trim().split('\n').pop() } : { state: 'unknown', detail: p.stderr.trim() || p.stdout.trim() }
 }
 
-export async function applyDraft(ctx: AccessContext, store: DraftStore, reg: Registration, id: string, o: { revision: number; by: string; key?: string }): Promise<ApplyResult> {
+// workflow_oriented p3 ex2: `note` — a line the commit carries (wfe workflow apply: the run and the review).
+export async function applyDraft(ctx: AccessContext, store: DraftStore, reg: Registration, id: string, o: { revision: number; by: string; key?: string; note?: string }): Promise<ApplyResult> {
   if (!o.by?.trim()) throw new RequestError(400, 'by is required: the name of who applies')
   await mkdir(store.dir, { recursive: true })
   return withLock(store.applyLock(reg.project!), () => applyLocked(ctx, store, reg, id, o), { what: `applying a draft of ${reg.project}`, timeoutMs: 300_000 })
 }
 
-async function applyLocked(ctx: AccessContext, store: DraftStore, reg: Registration, id: string, o: { revision: number; by: string; key?: string }): Promise<ApplyResult> {
+async function applyLocked(ctx: AccessContext, store: DraftStore, reg: Registration, id: string, o: { revision: number; by: string; key?: string; note?: string }): Promise<ApplyResult> {
   const first = await store.read(id)
   if (first.project !== reg.project) throw new RequestError(404, `draft ${id} is of project ${first.project}`)
   // A repeated apply, a second tab or a lost response: what happened, not again.
@@ -390,7 +392,7 @@ async function applyLocked(ctx: AccessContext, store: DraftStore, reg: Registrat
   }
   await save()
   try {
-    const message = (file: string) => `Apply workflow draft: ${file}\n\nWFE-Draft: ${id} r${o.revision}\nWFE-Apply: ${journal.key}\nApplied-by: ${o.by.trim()}`
+    const message = (file: string) => `Apply workflow draft: ${file}${o.note ? ` (${o.note})` : ''}\n\nWFE-Draft: ${id} r${o.revision}\nWFE-Apply: ${journal.key}\nApplied-by: ${o.by.trim()}`
     let published: string | null = null // the bytes that went out
     for (let attempt = 1; ; attempt++) {
       if (attempt > PUBLISH_TRIES) return await finish(false, 'failed', {}, `another writer kept moving the branch; nothing more was pushed after ${PUBLISH_TRIES} tries. The draft is kept: apply again.`)
@@ -416,7 +418,7 @@ async function applyLocked(ctx: AccessContext, store: DraftStore, reg: Registrat
         journal.phase = 'definition-built'
         await save() // named before it can reach the remote
         if (commit !== t.commit) {
-          const p = await push(ctx, t.dir, t.owner, t.name, commit, t.branch)
+          const p = await push(ctx, t.dir, t.owner, t.name, commit, t.branch, t.url)
           if (p.state === 'moved') continue
           if (p.state === 'unknown') {
             journal.phase = 'definition-push-unknown'
@@ -443,7 +445,7 @@ async function applyLocked(ctx: AccessContext, store: DraftStore, reg: Registrat
           journal.root = { repository: r.repository.fullName, branch: r.repository.defaultBranch, parent: r.commit, commit: rootCommit, pushed: false, pinFrom: pin, pinTo: to }
           journal.phase = 'root-built'
           await save()
-          const p = await push(ctx, r.dir, rootOwner, rootName, rootCommit, r.repository.defaultBranch)
+          const p = await push(ctx, r.dir, rootOwner, rootName, rootCommit, r.repository.defaultBranch, r.repository.url)
           if (p.state === 'moved') continue
           if (p.state === 'unknown') {
             journal.phase = 'root-push-unknown'

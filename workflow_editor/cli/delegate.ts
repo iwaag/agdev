@@ -108,7 +108,9 @@ correction it answers; an earlier judgement does not cover it.`,
   'take-up': `wfe delegate take-up <run> <d> <n>...
 
 Records that you read relayed facts n… of delegation <d> (wfe delegate show).
-The delegate node resumes running. Taking up a result prints its assessment. Taking up tells the record you read
+The delegate node is running while you owe a move on it (an answer, a
+judgment of the result, a decision on a stopped child) and waits on the child
+otherwise. Taking up a result prints its assessment. Taking up tells the record you read
 the facts; answering and disposing do not wait for it. An attempt that ends
 with a fact it was started for not taken up is held as interrupted, like
 work left ready, so recovery or the person looks at it.`,
@@ -294,6 +296,8 @@ export function describeDelegation(d: Delegation, rec: RunRecord, assessment?: A
     `  request: ${d.request.path} (${d.request.sha256.slice(0, 12)})${d.original ? `; original: ${d.original.path}` : ''}; requester ${d.requester}${d.onBehalfOf ? ` for ${d.onBehalfOf}` : ''}; result acceptance: ${d.accepts === 'parent' ? 'this run\'s agent may accept' : 'the person\'s (relay their answer)'}`,
     `  dispatched ${d.dispatched.at} by ${d.dispatched.by}${d.predecessor ? `, replacing ${d.predecessor}` : ''}`,
     d.child?.instance ? `  child: ${d.child.project} ${d.child.workflow}/${d.child.run} (${d.child.uid}) on installation ${d.child.instance}${d.child.url ? ` — ${d.child.url}` : ''}; its record is that installation's` : d.target.instance ? '  child: none yet (wfe peer status shows the delivery and whether it was accepted)' : d.child ? `  child: ${d.child.project} ${d.child.workflow}/${d.child.run} (${d.child.uid}) in workspace ${d.child.workspace}${d.transport && 'route' in d.transport && d.transport.route === 'direct' ? `; created directly by WFE (receipt ${d.transport.delivery})` : d.transport && !('route' in d.transport) ? `; bound from Zulip request post ${d.transport.message} in #${d.transport.stream} › ${d.transport.topic} (retired route)` : ''}` : d.delivery === 'direct' ? '  child: none yet (WFE delivers it directly: the next reconcile, or wfe delegate sync)' : '  child: none — dispatched on the retired notifier → intake route; nothing delivers it now (judge or abandon it)',
+    // workflow_oriented p3: children handed back before the current one.
+    ...(d.previous ?? []).map(x => `  handed back: ${x.project} ${x.workflow}/${x.run} (${x.uid}); the request went on in the child above`),
     ...(d.target.instance ? [] : [`  delivery: ${d.rerouted ? `notifier post → intake (retired) until seq ${d.rerouted.seq}, then direct (WFE; rerouted ${d.rerouted.at} by ${d.rerouted.by}: ${d.rerouted.reason.replace(/\s+/g, ' ').slice(0, 120)})` : d.delivery === 'direct' ? 'direct (WFE)' : 'notifier post → intake (the retired route it was dispatched on; nothing is delivered for it now)'}`]),
     ...(d.events.length ? ['  facts relayed:', ...d.events.flatMap(eventLines)] : ['  facts relayed: none yet']),
     ...(() => { const m = latestResult(d)?.manifest?.remote; return m ? [`  remote result: ${m.repository ?? 'repository unknown'} @ ${m.commit ?? 'commit unknown'} — ${m.published === true ? 'published on its run branch' : m.published === false ? 'NOT on its published run branch' : 'publication unknown'}; ${m.integrated ? 'integrated there' : 'not integrated there'}; accepting it here is this run's disposition`] : [] })(),
@@ -309,35 +313,33 @@ export function describeDelegation(d: Delegation, rec: RunRecord, assessment?: A
 
 // Published workflows a delegation can reach and whether a request to each
 // would be delivered (improve_wfrun p1): it validates, accepts requests and
-// its project has a workspace here.
+// its project has a workspace here. workflow_oriented p1: the rows are those of
+// `wfe workflows` (server/workflowChoice.ts), with what each serves.
 async function targets(c: RunCli, store: import('../server/delegate.ts').DelegateStore, which?: string): Promise<number> {
   const access = store.ctx.exec?.ctx.gitea ? store.ctx.exec.accessContext() : undefined
   if (!access) throw c.refused('published workflows are read from Gitea, which is not configured here')
   const [project, workflow] = (which ?? '').split('/')
   const { loadRegistry } = await import('../server/registry.ts')
-  const { publishedWorkspace } = await import('../server/published.ts')
+  const { projectChoice } = await import('../server/workflowChoice.ts')
   const reg = await loadRegistry(store.ctx.registryFile)
   const projects = [...new Set(reg.workspaces.map(w => w.project).filter((p): p is string => !!p))].filter(p => !project || p === project).sort()
   if (project && !projects.length) throw c.refused(`project ${project} has no workspace on this host, so a delegation cannot create its child here`)
   const rows: Record<string, unknown>[] = []
   const lines: string[] = []
-  {
-    for (const p of projects) {
-      let pub
-      try { pub = await publishedWorkspace(access, reg.workspaces.find(w => w.project === p)!, { discovery: true }) } catch (e) { lines.push(`${p}: published workflows cannot be read: ${(e as Error).message}`); rows.push({ project: p, problem: (e as Error).message }); continue }
-      const src = pub.source
-      lines.push(`${p}  ${src.repository}@${src.commit.slice(0, 10)} (${src.branch}, ${src.fetch.state} ${src.fetch.at})`)
-      const { list } = await pub.workflowSummaries()
-      const shown = list.filter(w => !workflow || w.id === workflow || w.file === `${workflow}.yaml`)
-      if (workflow && !shown.length) lines.push(`  ${workflow}: not on the default branch at this revision`)
-      for (const w of shown) {
-        const errors = w.id ? (await pub.workflowResponse(w.file)).issues.filter(i => i.severity === 'error') : []
-        const ready = !!w.id && !w.problem && !errors.length && !!w.intake
-        lines.push(`  ${(w.id ?? w.file).padEnd(24)} ${ready ? 'ready' : 'NOT READY'}  valid: ${w.problem ? `unreadable (${w.problem.message})` : errors.length ? `${errors.length} error${errors.length === 1 ? '' : 's'} — ${errors.slice(0, 2).map(i => i.message).join('; ')}` : 'yes'}; requests: ${w.intake ? 'yes' : 'opted out'}`)
-        rows.push({ project: p, workflow: w.id ?? null, file: w.file, source: src, ready, problem: w.problem?.message ?? null, errors: errors.map(i => ({ code: i.code, message: i.message })), intake: !!w.intake })
-      }
+  for (const p of projects) {
+    const pc = await projectChoice(access, reg.workspaces.find(w => w.project === p)!, { validate: true })
+    if (pc.problem || !pc.source) { lines.push(`${p}: ${pc.problem ?? 'published workflows cannot be read'}`); rows.push({ project: p, problem: pc.problem ?? null }); continue }
+    const src = pc.source
+    lines.push(`${p}  ${src.repository}@${src.commit.slice(0, 10)} (${src.branch}, ${src.fetch.state} ${src.fetch.at})`)
+    const shown = pc.workflows.filter(w => !workflow || w.id === workflow || w.file === `${workflow}.yaml`)
+    if (workflow && !shown.length) lines.push(`  ${workflow}: not on the default branch at this revision`)
+    for (const w of shown) {
+      lines.push(`  ${(w.id ?? w.file).padEnd(24)} ${w.ready ? 'ready' : 'NOT READY'}  valid: ${w.problem ? `unreadable (${w.problem})` : w.errors.length ? `${w.errors.length} error${w.errors.length === 1 ? '' : 's'} — ${w.errors.slice(0, 2).map(i => i.message).join('; ')}` : 'yes'}; requests: ${w.requests ? 'yes' : 'opted out'}${w.own ? '' : `; shared r${w.shared?.revision}`}`)
+      if (w.requests) lines.push(`  ${' '.repeat(24)} serves: ${w.serves ? w.serves.when : '(does not say)'}`)
+      rows.push({ project: p, workflow: w.id, file: w.file, source: src, ready: w.ready, problem: w.problem, errors: w.errors, intake: w.requests, serves: w.serves, own: w.own })
     }
   }
+  if (!workflow) lines.push('', 'Which is for what, with the fragments and what to do when nothing fits: wfe workflows <project>.')
   c.out(lines.join('\n') || 'No project with a workspace here.', { targets: rows })
   return 0
 }
@@ -419,11 +421,18 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       const rec = await record(r)
       const res = await wrap(() => store.dispatch(ws, r, node, { request: text, original, predecessor: c.opt('replaces'), by: recorder(rec), via: 'cli', ...meta() }))
       const context = res.duplicate ? [] : await dispatchContext(store, res.delegation)
+      // workflow_oriented p1: what the chosen workflow serves, and the target project's others.
+      const access = store.ctx.exec?.ctx.gitea ? store.ctx.exec.accessContext() : undefined
+      if (access && !res.duplicate && !res.delegation.target.instance) context.push(...await (await import('../server/workflowChoice.ts')).choiceNote(access, res.delegation.target.project, res.delegation.target.workflow, { delegated: true }))
       const running = res.record.execution.active
       const next = running.length
         ? `Still recorded as running: ${running.join(', ')}. Ending the attempt now would hold this run as interrupted: complete ${running.length === 1 ? 'it' : 'them'} (or fail, or wait on something) first; work that needs the child's result belongs in a node after ${node}.`
         : 'When only the child\'s work remains, end your attempt: its questions and its result resume this run.'
-      return after(res.record, res.delegation, `${res.duplicate ? 'Already dispatched (same request); nothing changed.' : `Dispatched ${res.delegation.id}: ${node} → ${res.delegation.target.project}/${res.delegation.target.workflow} (workspace ${res.delegation.target.workspace}).`} WFE creates and binds the child directly.${res.notes.length ? `\n${res.notes.join('\n')}` : ''}${context.length ? `\n${context.join('\n')}` : ''}\n${next}`)
+      // workflow_oriented p3 ex1: a workflow with a consultation may ask where the request belongs; that
+      // question is the requester's to answer when it comes, not in the request (misc/freework/run-033).
+      const consults = access && !res.duplicate && !res.delegation.target.instance ? await (await import('../server/workflowChoice.ts')).workflowDetails(access, res.delegation.target.project, res.delegation.target.workflow).then(d => d.nodes.some(n => n.type === 'workflow__talk'), () => false) : false
+      const ask = consults ? `\n${res.delegation.target.project}/${res.delegation.target.workflow} has a consultation: the child may ask you where this request belongs (there or here). Answer it when it comes, with the requester's words; an answer written into the request in advance means it is never asked.` : ''
+      return after(res.record, res.delegation, `${res.duplicate ? 'Already dispatched (same request); nothing changed.' : `Dispatched ${res.delegation.id}: ${node} → ${res.delegation.target.project}/${res.delegation.target.workflow} (workspace ${res.delegation.target.workspace}).`} WFE creates and binds the child directly.${res.notes.length ? `\n${res.notes.join('\n')}` : ''}${context.length ? `\n${context.join('\n')}` : ''}\n${next}${ask}`)
     }
     case 'list': {
       const rec = await record(await ref())
@@ -445,12 +454,17 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       const d = delegation(rec, args[1])
       const ns = args.slice(2).map(Number)
       if (!ns.length || ns.some(n => !Number.isInteger(n) || n < 1)) throw c.usage('<n>... is required: the fact numbers (wfe delegate show)')
-      const res = await wrap(async () => runOp(await runSpace(ws, r), r, { op: 'delegation.take-up', delegation: d.id, events: ns, ...meta() } as never, { by: recorder(rec), via: 'cli' }))
+      const res = await wrap(async () => runOp(await runSpace(ws, r), r, { op: 'delegation.take-up', delegation: d.id, events: ns, notices: 'owed', ...meta() } as never, { by: recorder(rec), via: 'cli' }))
       // A result taken up comes with its assessment (fix6), once, with the take-up.
       const nd = res.record.delegations![d.id]
       const result = nd.events.find(e => ns.includes(e.n) && e.type === 'completed' && e.n === latestResult(nd)?.n)
       const a = result && !res.duplicate ? await wrap(() => assessDelegation(store, res.record, nd, result)) : null
-      return after(res.record, nd, [res.duplicate ? 'Already recorded (same receipt); nothing changed.' : `Taken up: ${ns.map(n => `#${n}`).join(', ')} of ${d.id}.`, ...(a ? [`Result event ${result!.n} of ${d.id}:`, ...assessmentLines(a), nextAfterAssessment(rec, d, a)] : [])].join('\n'))
+      // workflow_oriented p2 (from ponderer's conduct guide; cluster_building p1, agdev-PC conduct/run-077):
+      // said where it happens, to every parent, instead of in one project's guide.
+      const { owedAnswers } = await import('../shared/delegation.ts')
+      const asked = owedAnswers(nd).filter(o => ns.includes(o.event)).map(o => o.question)
+      const questionLine = asked.length && !res.duplicate ? [`${asked.join(', ')} ${asked.length === 1 ? 'is a question' : 'are questions'} of the child: taking it up does not answer it. Answer with wfe delegate answer ${runKey(r)} ${d.id} <q> --answer … (also when the child only presents its graph and says it proceeds: "agreed, go on" is an answer). While the answer is owed your node is running; an attempt that ends so is held interrupted, and the child's next question then wakes nobody. Once answered, the node waits again and you may end the attempt.`] : []
+      return after(res.record, nd, [res.duplicate ? 'Already recorded (same receipt); nothing changed.' : `Taken up: ${ns.map(n => `#${n}`).join(', ')} of ${d.id}.`, ...questionLine, ...(a ? [`Result event ${result!.n} of ${d.id}:`, ...assessmentLines(a), nextAfterAssessment(rec, d, a)] : [])].join('\n'))
     }
     case 'answer': {
       const r = await ref()

@@ -5,11 +5,9 @@
 // are never scanned for them. A record is appended once and never changed.
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { type Citation, type CitationPlace } from '../shared/views/citations.ts'
+export { type Citation, type CitationPlace } from '../shared/views/citations.ts'
 
-export type CitationPlace =
-  | { kind: 'conversation'; conversation: string; message: number }
-  | { kind: 'run'; workspace: string; project?: string; workflow: string; run: string }
-export interface Citation { braindump: string; commit: string; at: string; by: string; where: CitationPlace }
 
 const file = (area: string) => join(area, '.local', 'citations.jsonl')
 

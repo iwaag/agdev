@@ -96,7 +96,7 @@ export async function knowledgeCommand(c: KnowledgeCli): Promise<number> {
   switch (sub) {
     case 'collections': {
       const l = await x.listFindings(ctx, { ...o, project: c.opt('project') })
-      c.out(l.collections.map(r => `${r.id}  ${r.kind}, ${r.form}${r.declaration?.maintainer ? `, maintained by ${r.declaration.maintainer}${r.declaration.supplementer ? ` + ${r.declaration.supplementer}` : ''}` : ', no declaration'}\n  ${state(r, l.counts[r.id])}`).join('\n') || 'No collections.', l)
+      c.out(l.collections.map(r => `${r.id}  ${r.kind}, ${r.form}${r.follows ? `, follows ${r.follows}` : ''}${r.declaration?.maintainer ? `, maintained by ${r.declaration.maintainer}${r.declaration.supplementer ? ` + ${r.declaration.supplementer}` : ''}` : ', no declaration'}\n  ${state(r, l.counts[r.id])}`).join('\n') || 'No collections.', l)
       return 0
     }
     case 'list': {

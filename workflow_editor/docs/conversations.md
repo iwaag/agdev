@@ -37,7 +37,9 @@ presentation: which character stands for a participant, how a room looks.
 }
 ```
 
-- `person` is who a page's words are recorded as.
+- `person` is **the installation's one person** (expo p1 ex3): who a page's
+  words are recorded as, and whom everything addressed to "the person"
+  means. See *The person* below.
 - `projects` are the projects that can take part, each with the workflow it
   uses in a one-to-one room (`converse`) and among several (`discuss`); one
   of them is enough. A project with `converse` is offered for one-to-one
@@ -51,6 +53,29 @@ presentation: which character stands for a participant, how a room looks.
 
 Without the file (or with an invalid one) conversations are disabled (503
 with the reason); existing records stay readable through the CLI.
+
+## The person (expo p1 ex3)
+
+agdev is one person's cluster: `person` above names them, once, and
+`GET api/person` answers `{person}` to any origin (as `api/services`, which
+also carries `person`). Nothing else states who the person is:
+
+- **Pages do not ask for a name.** The editor reads `api/person` at start and
+  records what a page does as the person (its per-browser name fields hold
+  that name).
+- **A person named differently is that person.** A write's `author`, `by`,
+  `reviewer` or `onBehalfOf` (HTTP), a request's `--author`/`--on-behalf-of`,
+  and a run's question `to`, answer or instruction `from`, hand-off `to` and
+  `--reviewer` naming someone who is not an agent are recorded as the
+  installation's person; the spelling given is kept beside it (`givenAs` in
+  the run's input or the history entry). A different spelling is never a
+  reason to refuse, hide or misaddress work, and never a second person.
+- **Agents stay themselves**: a registered project or workspace, an
+  executor (`<project>-agent`), Omni Agent, the services and WFE's own
+  actors (`server/person.ts` `isAgentName`).
+- An installation with no `person` (a fixture) records names as given.
+
+Code: `server/person.ts`, `src/person.ts`.
 
 ## Records
 
@@ -146,7 +171,7 @@ on, and a request made from it says which braindump it stood on.
 | --- | --- |
 | New message to a project | one request per recipient, one bounded run by receipt |
 | Reply to an open run question | delivered to the asking run as its answer; no other run for that recipient |
-| Message to an active conductor | its one run continues with the answer or instruction, woken if it rests |
+| Message to an active conductor | its one run continues with the answer or instruction, woken if it rests — in either shape: an answer to a question no node waits on is a word like an instruction (fixes/chat_stall p1, [runs.md *Continuation*](runs.md#continuation-fixeschat_stall-p1)). The request's `started` event says what the delivery did: `job <n>` (`woke it (…)` for a wake) or `nothing queued: <why>` |
 | Explicit instruction | delivered to the run named, with words, source message and attachments; an ended run fails |
 | Agent contribution | speech with provenance; nobody is awakened |
 | Late result | settles the awaited request; the continuation follows `awaited_by` (*Conductor continuation*) |
@@ -162,7 +187,9 @@ conversation created as facilitated (`create … facilitate`, the conductor
 creating one from its attempt). It records the facilitator, who started it,
 the brief (the person's words to the conductor, a message of the
 conversation) and the horizon (the newest message before the brief), and
-the brief's request starts the conductor's run. The conversation keeps its
+the brief's request starts the conductor's run. What the brief attaches
+(challenges, cited braindumps) is checked first: a refused cite refuses the
+start and records nothing (cluster_building p3). The conversation keeps its
 id, messages, members, open questions, runs, links and attachments; joining
 a member, setting a default addressee or changing presentation starts
 nothing.
@@ -231,6 +258,12 @@ Closing neither completes nor approves work: a closed room's unfinished work
 stays in `status` (`working`, `owed`, `held`, `continuations`) and in
 `wfe conversation state`. Nothing closes a room by itself: no words of
 anyone, no inactivity.
+
+`status.held[]` names, as `recovery`, the recovery run on a held run now
+(submitted about it with `wfe submit --subject`; docs/submissions.md).
+`status.undelivered[]` lists the runs of the room whose saved work has not
+reached its branch: a checkpoint that keeps failing or a stuck integration,
+also once they are done (fixes/run-status-gaps).
 
 ## Archive
 
@@ -768,6 +801,12 @@ snapshot paths; every version's bytes are written once to
 `<path>/workflows/<sha256>.yaml`, which is what a fresh reader
 resolves a version from after its source branch moved or its project
 retired.
+
+## Manifest (big_long_task p3)
+
+A conversation may hold one manifest draft and its accepted versions: a long task's
+short English agreement, edited by the person beside the chat and revised by an agent.
+[manifests.md](manifests.md).
 
 ## Hand-off and reuse
 

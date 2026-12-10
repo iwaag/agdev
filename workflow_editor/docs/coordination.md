@@ -5,8 +5,10 @@ queued work proceeds — start on the run's node, place it on another worker,
 wait, look closer, or arrange a practical change — and WFE records the
 decision and carries it out. There is no slot count, no resource lock, no
 compatibility matrix and no load threshold in code: what a worker holds is
-what warden admitted. Mistaken judgments are tolerated and revised from what
-is observed; nothing here is a hidden fallback policy.
+what warden admitted, or what the one declared admission rule admitted
+(*Admission by rule*, controllable_run p3). Nothing else is automatic.
+Mistaken judgments are tolerated and revised from what is observed; nothing
+here is a hidden fallback policy.
 
 Code: `server/exec.ts` (admission, events, turns, decisions, the view),
 `server/workers.ts` (configuration), `cli/coordinate.ts` (`wfe coordinate`),
@@ -26,6 +28,7 @@ The agent's side (the warden project's guides) is not WFE's.
 - `workspace`/`workflow`: the registered workspace of the coordinating
   project and its coordination workflow, published on the project's default
   branch ([access.md](access.md)). WFE creates coordination runs of it.
+- `admit` (optional): the declared admission rule, below.
 - `worker`/`lane`: the worker and lane that carry them. The lane is declared
   on that worker; its executor serves it as a loop of its own.
 - Without `coordination`, an area keeps **one attempt per lane** as before
@@ -53,6 +56,36 @@ once by the run's latest standing decision, without asking warden again. A
 decision of scope **job** applies to the queued job only. A later decision
 on the run supersedes the earlier one for what comes after it.
 
+### Admission by rule
+
+`coordination.admit` in `workers.json` declares what is admitted without a
+turn (controllable_run p3):
+
+```json
+"admit": { "workflows": ["warden/recover"], "idle": true }
+```
+
+It acts once, when a job is queued, on a job whose run has no standing
+decision (a standing decision of warden's is never overridden):
+
+- `workflows`: a job of a listed `<workspace>/<workflow>` is admitted. The
+  decision names no worker, so it holds wherever the run is placed.
+- `idle`: a job is admitted when its worker is known, available (heard
+  within 45 s), open to new runs and not degraded, holds no ordinary attempt
+  (every lane but coordination counts), and has no other admitted job
+  queued or claimed. A burst therefore starts one job and leaves the rest
+  to warden's turn.
+
+Each such admission is a decision like warden's: `by: rule`, `start`, scope
+`run`, `detail: admit.<rule>`, the rule named in its reason. The `queued`
+event says `admitted by rule admit.<rule> (decision N)`; an event opens no
+turn, so the next turn reads it. `wfe coordinate view` names the rule in
+force; the decision lines and the run view say `by rule`. Removing the
+setting ends it; jobs it admitted keep their decision. Measured basis
+(controllable_run p3 report 1): 81 % of single-start turns had decided a
+job on such an idle worker, and no deferral of warden's would have been
+bypassed.
+
 Coordination runs themselves are admitted by their lane: the coordination
 lane claims the oldest queued coordination run while none is open there,
 without any decision. A decision about a coordination run is refused
@@ -73,6 +106,8 @@ What prompts warden to look is an **event** (`coordination_events`):
 | `queued` | an ordinary job was queued (with what its standing decision did, if any) |
 | `attempt-ended` | an ordinary attempt ended (outcome and situation) |
 | `worker-available` / `worker-unavailable` | a worker reported after silence, or fell silent (45 s) |
+| `worker-degraded` (failure_farming p3) | an agent's login is lost on a worker: its queued work for that agent waits there; a run whose placement is not a person's may be placed elsewhere. `worker-available` follows when the login check passes again ([workers.md](workers.md) *Agent login*) |
+| `worker-degraded` / `worker-available` (worker_gate p1) | a person closed a remote worker to new runs, or opened it ([workers.md](workers.md) *Accepting new runs*). A job waiting for a closed worker reads `servable: false` (note "closed to new runs"); a run that already worked there goes on |
 | `reconsider` | someone asked for another look (`wfe coordinate reconsider`): a working agent, recovery, a person |
 | `wake` | a deferral's time came (`--until`) |
 
@@ -160,7 +195,10 @@ warden decides from — small, with deeper reads on demand:
   and its open attempts with the run's request (first lines), active nodes,
   last recorded progress and log time;
 - every queued ordinary job: admission, its decision, why it was queued, its
-  request, what is ready, whether its worker can serve it now, the placement
+  request (its first 600 characters, whitespace collapsed — a requester that
+  has something for warden says it first: signaller heads a long task's
+  scheduled piece with whether it may wait and when it should start,
+  big_long_task p2), what is ready, whether its worker can serve it now, the placement
   constraint, the basis token;
 - recent decisions, pending events, the open turn, a stall, recent turns.
 
@@ -190,8 +228,9 @@ state`, the attempt's log, `wfe observe`. Missing facts are shown as missing
 
 ## Limits
 
-- Every turn is a model run and a run copy of the coordinating project. Measured in improve_wfrun p4:
-  about 20 s and US$0.13 per turn on `sonnet`. A run's first job costs a turn unless it joins one; a run's
+- Every turn is a model run; the rule above exists to open fewer of them. Measured in improve_wfrun p4: about 20 s and US$0.13 per turn on
+  `sonnet`. Since controllable_run p2, warden's `coordinate` declares `execution.copy: none`: a turn
+  makes no copy of the project and commits nothing ([storage.md](storage.md) *Runs without a copy*). A run's first job costs a turn unless it joins one; a run's
   later jobs are admitted by its standing decision without one.
 - The status reads `By warden` for any deferral, also one recorded by hand with `--by`; the decision names
   the actual actor.

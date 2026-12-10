@@ -39,11 +39,11 @@ export async function reversalFacts(ws: Workspace, ref: RunRef): Promise<Reversa
   const space = await runSpace(ws, ref)
   const record = (await readRun(space, ref)).record
   if (!record) throw new RequestError(409, `run ${runKey(ref)} cannot be read`)
-  // A retired run's Git facts are in its retention repository, not at hand: say
-  // what is known and how to read the rest.
+  // A run without its working copy (deleted, or its tree missing): its Git
+  // facts are not at hand; say what is known.
   if (space.copyOf?.treeless) return {
     ref: runKey(ref), state: 'kept', copy: null, saved: null, integrations: [], external: [], summary: `Run ${runKey(ref)}'s working copy is not in place, so its commits cannot be read here; its record stays readable.`,
-    steps: [`Restore the copy first (wfe run restore ${runKey(ref)}), then ask again.`],
+    steps: [`Read what it integrated on the project's default branch (its run branch ${space.copyOf.deleted ? 'was deleted with the run' : 'may still be on the remote'}).`],
   }
   const copy = space.copyOf ? await readCopy(ws, ref) : null
   const external = [

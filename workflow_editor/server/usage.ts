@@ -184,9 +184,17 @@ export class UsageReader {
     return data
   }
 
-  private async source(path: string, ttl: number, cache: 'budget' | 'history', reduce: (v: unknown) => unknown): Promise<SourceState<unknown>> {
+  // One read of a source at a time. Once a value exists it answers at once, and a value older than its
+  // window is renewed in the background (smoother_wfe p2: the relay's cold /budget takes ~10 s, and every
+  // Home page waited for it). The answer carries the time it was read.
+  private sourceReads: Partial<Record<'budget' | 'history', Promise<SourceState<unknown>>>> = {}
+  private source(path: string, ttl: number, cache: 'budget' | 'history', reduce: (v: unknown) => unknown): Promise<SourceState<unknown>> {
     const held = cache === 'budget' ? this.budgetCache : this.historyCache
-    if (held && Date.now() - held.at < ttl) return held.value
+    if (held && Date.now() - held.at < ttl) return Promise.resolve(held.value)
+    const read = this.sourceReads[cache] ??= this.readSource(path, cache, reduce).finally(() => { delete this.sourceReads[cache] })
+    return held ? Promise.resolve(held.value) : read
+  }
+  private async readSource(path: string, cache: 'budget' | 'history', reduce: (v: unknown) => unknown): Promise<SourceState<unknown>> {
     const at = new Date().toISOString()
     let value: SourceState<unknown>
     try {

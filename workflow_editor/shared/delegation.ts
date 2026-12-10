@@ -39,9 +39,19 @@ export type TransportRef = ZulipTransportRef | HttpTransportRef | DirectTranspor
 // what the parent waits for).
 // `declined` (improve_multinodes p1): another installation refused the
 // request explicitly; no child exists. Not a transport failure.
-export const EVENT_TYPES = ['question', 'withdrawn', 'answer-refused', 'completed', 'failed', 'held', 'resumed', 'decided', 'integrated', 'cancelled', 'correcting', 'declined'] as const
+// `review-ready` / `reviewed` (particlelives/freework/run-016): the child
+// handed its result to the person's human review, and the person decided it.
+// The parent is woken by the first, to tell the person where the review is
+// (ponderer/conduct/run-086 waited on "the child's result" while the round
+// sat unseen in the conversation); it never reviews or decides it itself.
+// `needs-person` (failure_farming p2): the child's hold was handed to a person (`run.handoff`):
+// who, what they must do and what to run afterwards. It wakes the parent.
+// `handed-back` (workflow_oriented p3): the requester answered *there* to the child's hand-back
+// question; the child ended and the request was made again in the workflow it named. The
+// delegation's child is that new run from this event on (`next`; the earlier one in `previous`).
+export const EVENT_TYPES = ['question', 'withdrawn', 'answer-refused', 'completed', 'failed', 'held', 'resumed', 'decided', 'integrated', 'cancelled', 'correcting', 'declined', 'review-ready', 'reviewed', 'handed-back', 'needs-person'] as const
 export type DelegationEventType = typeof EVENT_TYPES[number]
-export const WAKING: ReadonlySet<string> = new Set(['question', 'answer-refused', 'completed', 'failed', 'cancelled', 'declined'])
+export const WAKING: ReadonlySet<string> = new Set(['question', 'answer-refused', 'completed', 'failed', 'cancelled', 'declined', 'review-ready', 'handed-back', 'needs-person'])
 
 // What the parent receives with a completed child: its outcome, its final
 // report and artifacts by hash (and the published commit holding them, when
@@ -63,7 +73,9 @@ export interface ResultManifest {
   // acceptance of it.
   remote?: RemoteResult
 }
-export interface RemoteResult { instance: string; run: string; url: string | null; repository: string | null; commit: string | null; published: boolean | null; integrated: boolean; outputs?: RemoteOutput[] }
+// general_workflow p3: `shared` — the shared workflow the child run was made from (its
+// revision and the catalog commit it read: on a child, the parent's), from its record.
+export interface RemoteResult { instance: string; run: string; url: string | null; repository: string | null; commit: string | null; published: boolean | null; integrated: boolean; outputs?: RemoteOutput[]; shared?: { id: string; revision: number; catalog: string; source?: { kind: 'cluster'; repository: string; branch: string; commit: string } } }
 // cluster_teamwork p2: an output the remote run published to a share, as its
 // record had it when the result was sent (`wfe run publish`): the share
 // reference, the output manifest's digest (sha256 of its canonical body, the
@@ -93,8 +105,10 @@ export interface DelegationEvent {
   answer?: number // answer-refused: the parent's answer that was not applied
   revision?: number // answer-refused: the parent's correction request that was not applied; correcting: the one received (fix6)
   hold?: string
-  decision?: string
+  decision?: string // decided: the child's decision; reviewed: the person's outcome (approve | changes)
+  review?: { id: string; node: string; reviewer: string; subjects: string[] } // review-ready, reviewed
   manifest?: ResultManifest
+  next?: ChildRef // handed-back: the run the request was made again in
   takenUp: { at: string; by: string; attempt: string | null } | null
 }
 // What the parent's agent sent. `from` is whose words they are: the agent's
@@ -136,6 +150,7 @@ export interface Delegation {
   // route they had (their posts and the intake's records are the history).
   rerouted?: { from: 'notifier'; to: 'direct'; at: string; by: string; seq: number; reason: string }
   child: ChildRef | null
+  previous?: ChildRef[] // workflow_oriented p3: children handed back, in order (the current one is `child`)
   transport: TransportRef | null
   events: DelegationEvent[]
   answers: DelegationAnswer[]
@@ -170,6 +185,48 @@ export function delegationState(d: Delegation): DelegationState {
 export function questionEvent(d: Pick<Delegation, 'events'>, question: string): DelegationEvent | undefined {
   return [...d.events].reverse().find(e => e.type === 'question' && e.question === question)
 }
+// cluster_building p2: the child's questions this run took up and did not
+// answer — the latest question event is taken up, no answer was recorded
+// for it since, and the child neither withdrew it nor ended after it. An
+// attempt does not end silently while it owes one (shared/run.ts attempt.end).
+export interface OwedAnswer { delegation: string; question: string; event: number; takenUp: string }
+export function owedAnswers(d: Pick<Delegation, 'id' | 'events' | 'answers' | 'disposition' | 'closed'>): OwedAnswer[] {
+  if (!isOpenDelegation(d)) return []
+  const out: OwedAnswer[] = []
+  for (const q of new Set(d.events.filter(e => e.type === 'question' && e.question).map(e => e.question!))) {
+    const e = questionEvent(d, q)
+    if (!e?.takenUp) continue
+    if (d.answers.some(a => a.question === q && a.event >= e.n)) continue
+    if (d.events.some(x => x.n > e.n && ((x.type === 'withdrawn' && x.question === q) || ['completed', 'failed', 'cancelled', 'declined', 'handed-back'].includes(x.type)))) continue
+    out.push({ delegation: d.id, question: q, event: e.n, takenUp: e.takenUp.at })
+  }
+  return out
+}
+// fixes/delegate_node_state: what an open delegation asks of the parent's agent
+// once it has read the child's facts. The delegate node's state is settled
+// from this — running while a move is owed, waiting otherwise — and not from
+// which command happened to come last (ponderer/conduct/run-106: q1 answered
+// and then taken up left the node running with nothing owed; two notices taken
+// up later could not return it to waiting; three attempts were held
+// left-running and the child's next question woke nobody).
+//   answer: a question taken up and not answered (owedAnswers)
+//   result: the latest result read and neither judged nor returned
+//   stop:   the child's end (failed, cancelled, declined) read; the parent
+//           decides, or says it waits for the child's holder (wfe run wait)
+// Nothing is owed after a notice (review-ready, reviewed, handed-back, an
+// answer the child refused): the child still has the move.
+export type ParentMove = { owes: 'answer'; answers: OwedAnswer[] } | { owes: 'result'; event: number } | { owes: 'stop'; event: number }
+export function parentMove(d: Pick<Delegation, 'id' | 'events' | 'answers' | 'revisions' | 'disposition' | 'closed'>): ParentMove | null {
+  if (!isOpenDelegation(d)) return null
+  const answers = owedAnswers(d)
+  if (answers.length) return { owes: 'answer', answers }
+  const last = [...d.events].reverse().find(e => ['completed', 'failed', 'cancelled', 'declined', 'resumed'].includes(e.type))
+  if (!last?.takenUp) return null
+  if (last.type === 'completed') return openRevision(d) ? null : { owes: 'result', event: last.n }
+  if (last.type === 'resumed') return null
+  return { owes: 'stop', event: last.n }
+}
+export const owedText = (o: OwedAnswer[]) => o.map(x => `question ${x.question} of delegation ${x.delegation} (event ${x.event})`).join(', ')
 export const latestResult = (d: Pick<Delegation, 'events'>) => [...d.events].reverse().find(e => e.type === 'completed')
 // The correction request that returned the latest result and still stands
 // (fix6): no newer result came back, and the child did not refuse it.
@@ -214,7 +271,9 @@ export interface ChildFact { receipt: string; event: Omit<DelegationEvent, 'n' |
 // the execution within one attempt, and front/converse/run-027 was told the
 // one result of jevlab study/run-002 five times (project_migration p8 ex1).
 // Reopened and completed again after that is a new result.
-export function childFacts(uid: string, child: RunRecord, sinceSeq = 0): ChildFact[] {
+// `tag` (workflow_oriented p3): a child after a hand-back has its own receipts (its seqs start again).
+export function childFacts(uid: string, child: RunRecord, sinceSeq = 0, tag?: string): ChildFact[] {
+  const key = tag ? `${uid}:${tag}` : uid
   const out: ChildFact[] = []
   const graph = child.definition.revisions?.at(-1)?.effective ?? child.definition.effective
   let open = false // an attempt of the child is open
@@ -228,12 +287,12 @@ export function childFacts(uid: string, child: RunRecord, sinceSeq = 0): ChildFa
     else if (exec) completing = null
     if (completing && !open && completing.seq !== told) {
       told = completing.seq
-      if (h.seq > sinceSeq) out.push({ receipt: `delegation:${uid}:${completing.seq}:completed`, event: { type: 'completed', child: { seq: completing.seq, at: completing.at, by: completing.by }, text: completing.text }, due: h.at })
+      if (h.seq > sinceSeq) out.push({ receipt: `delegation:${key}:${completing.seq}:completed`, event: { type: 'completed', child: { seq: completing.seq, at: completing.at, by: completing.by }, text: completing.text }, due: h.at })
     }
     if (h.seq <= sinceSeq) continue
     const at = { seq: h.seq, at: h.at, by: h.by }
     const push = (type: DelegationEventType, text: string, extra: Partial<ChildFact['event']> = {}) =>
-      out.push({ receipt: `delegation:${uid}:${h.seq}:${type}`, event: { type, child: at, text, ...extra }, due: h.at })
+      out.push({ receipt: `delegation:${key}:${h.seq}:${type}`, event: { type, child: at, text, ...extra }, due: h.at })
     const e = h as unknown as Record<string, unknown>
     if (h.op === 'question.ask') {
       const q = child.questions[e.question as string]
@@ -247,13 +306,29 @@ export function childFacts(uid: string, child: RunRecord, sinceSeq = 0): ChildFa
         ...(q?.presentation ? { presentation: q.presentation } : {}),
       })
     }
+    // workflow_oriented p3: the hand-back question the service composed with the child's choice.
+    if (h.op === 'run.choice' && e.mode === 'other' && h.change.question?.[1]) {
+      const q = child.questions[h.change.question[1]]
+      if (q) push('question', q.text, { question: q.id, to: q.to })
+    }
     if (h.op === 'question.withdraw') push('withdrawn', String(e.reason ?? ''), { question: e.question as string })
     if (h.op === 'node.fail') push('failed', `${String(e.node)} failed: ${String(e.reason ?? '')}`)
     if (h.change.hold?.[1]) push('held', h.op === 'attempt.end' ? String(e.detail || e.outcome || '') : String(e.reason ?? ''), { hold: h.change.hold[1] })
     if (h.op === 'run.resume' || h.op === 'run.recover') push('resumed', String(e.reason ?? ''))
+    // failure_farming p2: the child's hold was handed to a person — the parent is woken to tell
+    // its own person or re-plan; it never does the person's part.
+    if ((h.op as string) === 'run.handoff') push('needs-person', `${String(e.to)} must act: ${String(e.needs ?? '')}${e.then ? ` — then: ${String(e.then)}` : ''}`)
     if (h.op === 'run.decide') push('decided', String(e.evidence ?? e.note ?? ''), { decision: e.decision as string })
     if (h.op === 'run.integrate') push('integrated', 'the accepted result was integrated into the child project\'s shared branches')
     if (h.op === 'run.cancel') push('cancelled', String(e.reason ?? ''))
+    if (h.op === 'review.prepare') {
+      const v = child.reviews?.[e.review as string]
+      push('review-ready', String(e.summary ?? ''), { review: { id: String(e.review), node: String(e.node), reviewer: v?.reviewer ?? child.input.onBehalfOf ?? 'the person', subjects: (v?.subjects ?? []).map(x => x.title) } })
+    }
+    if (h.op === 'review.decide' && h.change.review) {
+      const v = child.reviews?.[e.review as string]
+      push('reviewed', v?.decision?.feedback ?? String(e.feedback ?? ''), { decision: String(v?.decision?.outcome ?? e.outcome ?? ''), review: { id: String(e.review), node: v?.node ?? '', reviewer: v?.decision?.by ?? v?.reviewer ?? '', subjects: (v?.subjects ?? []).map(x => x.title) } })
+    }
     if (h.op === 'correction.receive') {
       const dl = e.delegation as { uid?: string; revision?: number } | undefined
       if (dl?.uid === uid) push('correcting', `the child received correction ${String(h.change.correction?.[1] ?? '')} and is open for it again`, { revision: dl.revision })

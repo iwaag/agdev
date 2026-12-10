@@ -3,8 +3,9 @@
 // bundles the same resolver produces, and a run's used-versus-next view.
 // Nothing here writes; edits go through ContextStore (set, check, refreshFailed, remove).
 import { contextChanges, renderContext, type AttemptContext, type BlockState, type ContextBundle, type ContextChange } from '../shared/context.ts'
-import { configChanges, currentSession, runKey, type AttemptSettings, type RunRecord, type RunRef } from '../shared/run.ts'
+import { configChanges, currentSession, givenMoments, runKey, type AttemptSettings, type RunRecord, type RunRef } from '../shared/run.ts'
 import { sessionPolicyOf, type Workflow } from '../shared/model.ts'
+import { methodSessionPolicy } from '../shared/method.ts'
 import type { AccessContext } from './access.ts'
 import { resolveContext } from './context.ts'
 import { ContextStore } from './contextStore.ts'
@@ -74,7 +75,11 @@ export interface RunContextView {
   // the session comparison makes of it.
   changes: ContextChange[]
   session: { policy: 'fresh' | 'run'; current: string | null; next: string }
+  // workflow_oriented p2: scope node — each node's guide, given at the start of that node
+  // (wfe run start), with whether and in which attempt it was given, by hash.
+  nodes: NodeSourceView[]
 }
+export interface NodeSourceView { node: string; key: string; guide: string; delivery: 'body' | 'error'; bytes: number; sha256?: string; note?: string; given: { at: string; attempt?: string; sha256?: string; moment: string }[]; completed?: { at: string; seconds: number | null; asGuided: boolean } }
 
 export async function runContextView(exec: ExecStore, ws: Workspace, ref: RunRef): Promise<RunContextView> {
   const store = new ContextStore(exec.ctx.area)
@@ -102,7 +107,7 @@ export async function runContextView(exec: ExecStore, ws: Workspace, ref: RunRef
   const next = await resolveContext(exec.accessContext(), { purpose: 'execution', ws: space, workflow: activeWorkflow(rec, reading.bundle) ?? null, run: rec, contract, host: exec.executor })
   const was = last?.snapshot?.sources ?? last?.recorded?.sources ?? []
   const changes = contextChanges(was.map(s => ({ ...s, title: 'title' in s ? (s as { title: string }).title : undefined })), next.sources.map(s => ({ key: s.key, delivery: s.delivery, sha256: s.sha256, title: s.title })))
-  const policy = sessionPolicyOf(reading.bundle.entries[rec.definition.root]?.workflow?.execution)
+  const policy = (((rec.definition.method ? methodSessionPolicy(rec.definition.method) : null)) ?? sessionPolicyOf(reading.bundle.entries[rec.definition.root]?.workflow?.execution))
   const cur = currentSession(rec)
   let nextSession: string
   if (policy === 'fresh') nextSession = 'a new session (the workflow\'s policy is fresh): the next attempt gets the whole bootstrap with this context'
@@ -112,5 +117,18 @@ export async function runContextView(exec: ExecStore, ws: Workspace, ref: RunRef
     const diff = configChanges(cur.config, now)
     nextSession = diff.length ? `a new session replaces ${cur.id ?? 'the current one'} (configuration changed: ${diff.join('; ')}); the next attempt gets the whole bootstrap with this context` : `resumes session ${cur.id ?? '(id not known)'}: the effective context is unchanged, so the next attempt gets a continuation`
   }
-  return { run: runKey(ref), attempts, next, nextRendered: renderContext(next), changes, session: { policy, current: cur?.id ?? null, next: nextSession } }
+  const nodes: NodeSourceView[] = []
+  const eff = activeWorkflow(rec, reading.bundle)
+  if (eff) {
+    const { nodeGuideSources } = await import('./nodeBrief.ts')
+    for (const g of await nodeGuideSources(exec.accessContext(), space, eff, rec)) {
+      // workflow_oriented p3 ex1: every moment it was given (ready, start, complete-check), and its completion.
+      const given = givenMoments(rec, g.node).map(m => ({ at: m.at, ...(m.attempt ? { attempt: m.attempt } : {}), ...(m.sha256 ? { sha256: m.sha256 } : {}), moment: m.moment }))
+      const done = [...rec.history].reverse().find(h => h.op === 'node.complete' && (h as unknown as { node: string }).node === g.node) as unknown as { at: string; seq: number; asGuided?: unknown } | undefined
+      const start = done ? [...rec.history].reverse().find(h => h.seq < done.seq && h.op === 'node.start' && (h as unknown as { node: string }).node === g.node) : undefined
+      const completed = done ? { at: done.at, seconds: start ? Math.round((Date.parse(done.at) - Date.parse(start.at)) / 1000) : null, asGuided: !!done.asGuided } : undefined
+      nodes.push({ node: g.node, key: `node/${g.node}/guide`, guide: g.ref, delivery: g.delivery, bytes: Buffer.byteLength(g.text ?? ''), ...(g.sha256 ? { sha256: g.sha256 } : {}), ...(g.note ? { note: g.note } : {}), given, ...(completed ? { completed } : {}) })
+    }
+  }
+  return { run: runKey(ref), attempts, next, nextRendered: renderContext(next), changes, session: { policy, current: cur?.id ?? null, next: nextSession }, nodes }
 }

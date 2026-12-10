@@ -3,8 +3,44 @@ project = "agautolab"
 
 [models."ollama/qwen3.8:27b-mlx-bf16"]
 
+# ochestration_knowledge p3: Inkling 2 Mini (26B-A5B, nvfp4, ollama's MLX runner) pinned on the author's workstation as
+# `inkling2mini-r1` (FROM inkling-2-mini:26b-a5b, weights 4645c417ab0f; temperature 1.0, top_p 1.0, top_k 0, min_p 0,
+# num_ctx 131072). The tag `:low` is the same pin; the id carries the options. effort "low": the replay of the
+# correction that stalled for 134 min finished in 12 min (report 3); max_tokens bounds one response, and the
+# executor's output_limit_repeated guard ends an attempt stuck at it.
+[models."ollama/inkling2mini-r1:low"]
+max_tokens = 32768
+effort = "low"
+
+# ochestration_knowledge p3: Ollama's MLX build of Qwen3.8-Flash-Next (qwen3.8-flash-next:125b-mlx, nvfp4) pinned as
+# `flashnext-mlx-131k` with the maker's sampling (temperature 1, top_p 0.95, top_k 20, min_p 0), num_ctx 131072;
+# effort unset (the model's default). Half the memory of the Q8_0 pin and one attempt instead of two (report 3).
+[models."ollama/flashnext-mlx-131k"]
+max_tokens = 32768
+
+# ponderer/long-task/run-a-011 (qwen4-profile): Qwen4 35B-A3B (nvfp4, ollama's MLX runner) pinned on the author's workstation as
+# `qwen4-r1` (FROM qwen4:35b-a3b-nvfp4; digest abf80d740594; temperature 1.0, top_p 0.95, top_k 20, min_p 0,
+# num_ctx 131072; Qwen's thinking-mode recommendation, cagent change/run-a-004 report). effort unset: the pin keeps the
+# model's default thinking mode and the maker offers no effort levels. max_tokens bounds one response.
+[models."ollama/qwen4-r1"]
+max_tokens = 32768
+
+# workflow/new_long_task p4: the owner asked for full precision. `qwen4-r2` = FROM qwen4:35b-a3b-mlx-bf16 (MLX BF16,
+# the build ultracheap_task p1 compared) with Qwen's official thinking-mode preset (HF card, Unsloth: temperature 1.0,
+# top_p 0.95, top_k 20, min_p 0, presence_penalty 0, repetition_penalty 1) and num_ctx 262144 (agentic runs; native
+# 1M). effort "high": Qwen's default, stated so each request records it; the card advises against lower effort for
+# multi-turn agentic work (more failed turns). max_tokens 65536: Qwen allows up to 262k reasoning tokens on agentic
+# tasks; 64k per response leaves room for long thinking while agcode's cut-off guard still bounds a runaway.
+# If it loops, raise presence_penalty (card: 0-2) before anything else.
+[models."ollama/qwen4-r2"]
+max_tokens = 65536
+effort = "high"
+
 # The Claude Code alias: the newest Sonnet the installed CLI knows.
 [models."anthropic/sonnet"]
+
+# Opus 5.5 by its exact id, so the profile does not drift with the CLI alias.
+[models."anthropic/claude-opus-5-5"]
 
 [models."google/gemini-2.5-flash"]
 
@@ -25,9 +61,32 @@ effort = "medium"
 harness = "agcode"
 model = "ollama/qwen3.8:27b-mlx-bf16"
 
+# The nightswarm task's implementation model (ultracheap_task p1). Used only where a task or a person names
+# it (docs/assignments.md); `local` stays as it was.
+[profiles.local-inkling]
+harness = "agcode"
+model = "ollama/inkling2mini-r1:low"
+
+# Qwen3.8-Flash-Next 125B-A6B on the author's workstation (MLX build since ochestration_knowledge p3; ultracheap_task p2: compared with
+# local-inkling on the same nightswarm request). Named only by a task or a person.
+[profiles.local-flashnext]
+harness = "agcode"
+model = "ollama/flashnext-mlx-131k"
+
+# Qwen4 35B-A3B on the author's workstation (cagent change/run-a-004; myrogue-cycles trial). Named only by a task or a person
+# (docs/assignments.md).
+[profiles.local-qwen4]
+harness = "agcode"
+model = "ollama/qwen4-r2"
+
 [profiles.sonnet]
 harness = "claude_code"
 model = "anthropic/sonnet"
+
+# ponderer's workflows run on this one (agdev_philosophy p7).
+[profiles.opus]
+harness = "claude_code"
+model = "anthropic/claude-opus-5-5"
 
 [profiles.stub]
 harness = "fake"

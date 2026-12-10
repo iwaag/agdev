@@ -26,6 +26,10 @@ services ([below](#http-delivery-cluster_teamwork-p2)).
 > first posted there that has to be told again (a repeated acceptance, a replay) goes over HTTP with
 > the envelope its post held.
 
+Installations linked this way are the installation layer; a node that only lends
+processes, disk and hardware to one installation is a worker of it instead
+([nodes.md](../../docs/nodes.md), [workers.md](workers.md)).
+
 ## Identity and configuration
 
 An installation is identified by its **instance id** (`config/instance-id`,
@@ -119,6 +123,40 @@ A delivery is acted on only when all hold, in order (`authorizeHttp`):
 A claimed identity in a message is never authentication. Failing 1–3, the
 delivery is refused or kept and ignored (`wfe peer status`: unauthorized, misaddressed).
 Failing 4 the peer is told explicitly (`declined: not-permitted`).
+
+### Two stated defaults (cluster_building p2)
+
+A project made on a child (plan state `created`, [summon.md](summon.md)) can be asked by the parent
+without an edit per project. Each side states it once per peer, in `peers.json`:
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `acceptCreated: true` | on the child, in the parent's entry | that peer's `accept` also holds `<project>/<workflow>` for every workflow that takes requests of every project this installation's advertisement lists as `created`; while any peer has it, those workflows are advertised as offers too (`derived: created`) |
+| `requestOffered: true` | on the parent, in the child's entry | this installation's `request` toward that peer also holds what the directory lists that peer offering of the projects it advertises as `created` (without a problem, accepting requests) |
+
+`wfe peer set <instance> --accept-created yes|no`, `--request-offered yes|no`. Both are read from the
+cluster caches (`<area>/.local/cluster/advertisement.json`, `members.json`; [cluster.md](cluster.md)),
+so every check above (4), the re-check of later operations and the requesting side's dispatch check see
+one list. Neither ever covers a `summoned` or `adopted` project, and the explicit lists keep their
+meaning. `wfe peer status` prints the listed targets and what each default adds; `GET …/peers/self`
+answers the effective `accept`, `acceptCreated` and the listed ones (`listed`). `wfe cluster resolve
+<project>/<workflow>` is then `ready` without further configuration.
+
+### `summoner/create` for the parent (cluster_building p3)
+
+Making a project on a child is asked by an explicit permission, not a default: the child lists
+`summoner/create` in the parent's `accept` and as an offer in its `cluster.json`; the parent lists
+it in that child's `request` ([cluster.md](cluster.md), *Making a project on another
+installation*). `acceptCreated` then covers each project it makes.
+
+### A presentation of a remote child (cluster_building p3)
+
+A presentation is served by the host whose run registered it, and its address is resolved there
+([presentations.md](presentations.md)). When a remote child asks about one, its relay appends the
+address to the question's text: "Presented at <url> (presentation p1, served by <installation>)" when
+`present.json` `publicBase` makes it reachable, else the child's run page. The parent cannot prepare a
+human review of it; the parent's agent says the address in its own conversation, and the person's
+judgment there is its answer to the child's question.
 
 ## What happens
 
@@ -221,7 +259,7 @@ with another payload (else ignored as a *conflict*, the first kept). Then the
 semantic operation is applied with receipt `peer-op:<op id>` and the
 delegation's original author (`from`) and the parent's recorder (`by`) as
 provenance (`via: peer`), the continuation queued as locally
-(`afterAnswer`, `afterInstruction`, `afterCorrection`, all keyed), and the
+(`ExecStore.continue`, keyed by each input's receipt), and the
 receipt queued. A crash after the run operation and before the receipt
 repeats nothing: the retry finds the history entry by its receipt.
 

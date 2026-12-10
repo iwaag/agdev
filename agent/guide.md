@@ -53,10 +53,16 @@ change touches stores or configuration, try it on a copy of a suitable state fir
 ## Checks
 
 This repository has no automated test suites; do not add any. Verify a change minimally: run
-`cd workflow_editor && npm ci --no-audit --no-fund && npm run build` when TypeScript or the UI
-changed, then check the affected behaviour directly once. Fix problems when they appear. Keep a
+`cd workflow_editor && npm ci --no-audit --no-fund && npm run check` when TypeScript changed
+(the browser UI is the project agdevgui: a change to `shared/` the page reads is taken there with
+its `scripts/sync-contract.sh`), then check the affected behaviour directly once. Fix problems when they appear. Keep a
 one-off verification script outside the repository, in your run envelope (`$AGDEV_WORKSPACE`),
 not in tracked source.
+
+Your run copy and its envelope are deleted about a day after the run finishes
+(`workflow_editor/docs/storage.md` *Lifetime*). What must last goes into the repository before the run
+ends (commit it; integration brings it to `main`), or into the shared area with `wfe run publish`. Of the
+run's own folder only what its record mode commits reaches `main` (your brief names the mode).
 
 `PROVENANCE.md` says what this repository came from. Contract documents live beside the code they
 describe and change in the same work. `docs/install.md` describes installations, updates, children

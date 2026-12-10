@@ -23,6 +23,7 @@ import { reviewStateText, subjectRun } from '../shared/humanReview.ts'
 import type { ExecStore } from './exec.ts'
 import { presenterOf, type Presenter } from './present.ts'
 import { nodeNames, readRun } from './runs.ts'
+import { hostFacts } from './statusFacts.ts'
 import { runStatus, type RunStatus } from '../shared/status.ts'
 import { creationOf } from './observe.ts'
 import { openStore, transaction } from './sqlite.ts'
@@ -56,11 +57,8 @@ export function parseTarget(text: string): ConversationTarget {
   if (rest.length || !NAME.test(workspace ?? '') || !NAME.test(workflow ?? '')) throw new RequestError(400, `"${text}" is not a workflow (<workspace>/<workflow>)`)
   return { workspace, workflow }
 }
-// Who a page's words are recorded as (conversations.json "person"), read
-// alone: clients that record as the person need nothing else configured.
-export function configuredPerson(area: string): string | null {
-  try { const p = (JSON.parse(readFileSync(join(area, 'conversations.json'), 'utf8')) as { person?: unknown }).person; return typeof p === 'string' && p ? p : null } catch { return null }
-}
+// Who a page's words are recorded as (conversations.json "person"): server/person.ts.
+export { configuredPerson } from './person.ts'
 export function loadConversationConfig(area: string): ConversationConfig | { disabled: string } {
   const file = join(area, 'conversations.json')
   if (!existsSync(file)) return { disabled: `no ${file}: conversations are not configured here` }
@@ -434,10 +432,9 @@ export class ConversationStore {
         // including satisfied delegations, rather than waiting for a result.
         if (delegated) for (const d of Object.values(rec.delegations ?? {})) {
           const c = d.child
-          if (c) queue.push({ key: `${c.workspace}/${c.workflow}/${c.run}`, relation: `delegated by ${key} (${d.id})`, uid: c.uid })
+          if (c && !d.target.instance && !c.workspace.startsWith('peer:')) queue.push({ key: `${c.workspace}/${c.workflow}/${c.run}`, relation: `delegated by ${key} (${d.id})`, uid: c.uid })
         }
-        const job = this.exec.runRows(workspace, ref).jobs.find(j => j.state === 'queued' || j.state === 'claimed') ?? null
-        const status = runStatus(rec, { names: nodeNames(reading.bundle, rec), job: job && { state: job.state as 'queued' | 'claimed', reason: job.reason, ...(this.exec.workers().coordination ? { decision: job.decision ?? null, deferUntil: job.defer_until ?? null } : {}) }, person })
+        const status = runStatus(rec, { names: nodeNames(reading.bundle, rec), ...hostFacts(this.exec, workspace, ref, rec), person })
         const presenter = rec.presentations ? this.presenter() : null
         const shown = presenter ? (await presenter.view(ws, rec).catch(() => [])).filter(p => p.live && p.url && !p.local).map(p => ({ id: p.id, title: p.title, url: p.url! })) : []
         const reviews = Object.values(rec.reviews ?? {}).map((v): ConversationReview => ({
@@ -474,7 +471,7 @@ export interface ConversationReview {
   page: string | null; api: string
 }
 export const reviewPage = (viewBase: string | null | undefined, workspace: string, ref: RunRef, id: string) => viewBase ? `${viewBase.replace(/\/?$/, '/')}#/ws/${encodeURIComponent(workspace)}/review/${encodeURIComponent(ref.workflow)}/${encodeURIComponent(ref.run)}/${encodeURIComponent(id)}` : null
-export const runUrl = (viewBase: string | null | undefined, run: string) => { if (!viewBase) return null; const { workspace, ref } = parseRunName(run); return `${viewBase.replace(/\/?$/, '/')}#/ws/${encodeURIComponent(workspace)}/run/${encodeURIComponent(ref.workflow)}/${encodeURIComponent(ref.run)}` }
+export const runUrl = (viewBase: string | null | undefined, run: string) => { if (!viewBase || run.startsWith('peer:')) return null; const { workspace, ref } = parseRunName(run); return `${viewBase.replace(/\/?$/, '/')}#/ws/${encodeURIComponent(workspace)}/run/${encodeURIComponent(ref.workflow)}/${encodeURIComponent(ref.run)}` }
 
 // The destination's questions not yet answered by the person: named by a later
 // message's `re`, or followed by the person's next message when it was the

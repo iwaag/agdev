@@ -59,6 +59,19 @@ Contract (TOML, schema agdev.publication.v1; forge.publication.v1 is read for ol
                                                refused. Needs an adopted `runs` rule suggest-publish for the project
   [[local]] path, because                      a source path kept local by a decision: a [[tree]] leaves it out, a
                                                [[file]] or [[run]] at or below it is refused
+  [[node]] id, revision, because, [include], [wording]
+                                               a catalog's node template as node-examples/<id>.json, derived at
+                                               build time from node-catalog.json at the pinned revision (portable
+                                               content only; wording replaces reviewed fields; include = target,
+                                               knowledge). node-catalog.json itself is never selected (bd-to-wfnode p3)
+  [[workflow]] / [[fragment]] id, revision, because, [wording]
+                                               a catalog's shared workflow or fragment as workflow-examples/<id>.yaml
+                                               or workflow-examples/fragments/<id>.yaml (ag.workflow-example.v1),
+                                               derived at build time from workflows/ at the pinned revision: the file
+                                               without grounds, with requires (its templates and fragments, each
+                                               selected at its present revision) and cited; wording replaces name,
+                                               intent, nodes.<id>.name|description|note, parameters.<p>.description|
+                                               default. workflows/ itself is never selected (general_workflow p5)
   [runs] judged = "<commit>"                   how far the publisher judged the runs (read by `runs`)
   because = "<ground>"                         top level (the project's own ground) and on every [[tree]]/[[file]]
                                                from source:/workspace:, [[submodule]], [[run]], [[local]]:
@@ -101,6 +114,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -741,15 +755,62 @@ def is_catalog(repo: Path, rev: str) -> bool:
     return git_ok(repo, "cat-file", "-e", f"{rev}:mycatalog.yaml")
 
 
+def metadata_lists(repo: Path, rev: str, path: str) -> tuple[set[str], list[str]]:
+    """The tags (lower case) and the attachments (attach_to_braindump p1: sibling filenames) a metadata.yaml lists."""
+    import unicodedata
+    try:
+        doc = import_yaml().safe_load(git(repo, "cat-file", "blob", f"{rev}:{path}").decode("utf-8")) or {}
+    except Exception:
+        doc = {}
+    if not isinstance(doc, dict):
+        doc = {}
+    tags = {str(t).lower() for t in (doc.get("tags") or []) if isinstance(doc.get("tags"), list)}
+    names = [unicodedata.normalize("NFC", str(a)).strip() for a in (doc.get("attachments") or [])] \
+        if isinstance(doc.get("attachments"), list) else []
+    return tags, [n for n in names if n and "/" not in n and "\\" not in n and not n.startswith(".")]
+
+
+def attachment_notices(repo: Path, rev: str, contract: dict) -> list[str]:
+    """attach_to_braindump p1: a selected braindump.md that links to one of its registered attachments the
+    contract leaves out. Reported, never refused: the owner decides whether to include it."""
+    import re
+    from urllib.parse import unquote
+    if not is_catalog(repo, rev):
+        return []
+    listing, selected = selected_sources(repo, rev, contract)
+    out = []
+    for path in listing:
+        if not (path.startswith(EPISODES) and path.endswith("/metadata.yaml")):
+            continue
+        folder = path[:-len("metadata.yaml")]
+        if folder + "braindump.md" not in selected:
+            continue
+        names = metadata_lists(repo, rev, path)[1]
+        if not names:
+            continue
+        text = git(repo, "cat-file", "blob", f"{rev}:{folder}braindump.md", check=False).decode("utf-8", errors="replace")
+        for m in re.finditer(r"\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)", text):
+            target = re.sub(r"[#?].*$", "", m.group(1))
+            target = target[2:] if target.startswith("./") else target
+            name = unquote(target)
+            if name in names and folder + name in listing and folder + name not in selected:
+                line = (f"{folder}braindump.md links to its attachment {name}, which the contract leaves out "
+                        f"({folder}{name}): add it, or publish the text without it")
+                if line not in out:
+                    out.append(line)
+    return out
+
+
 def rule_refusals(repo: Path, rev: str, contract: dict) -> None:
     """A catalog's adopted rules (rules.yaml at its root, ag.catalog-rules.v1; agdev docs/mycatalog.md, Rules).
     `never-publish` on a tag: no candidate may hold the braindump.md or review.md of a braindump whose
-    metadata.yaml carries that tag at the pinned revision. A repository without that file is not affected."""
+    metadata.yaml carries that tag at the pinned revision, nor one of its registered attachments (its
+    metadata.yaml `attachments`; attach_to_braindump p1), whether a [[file]] or a [[tree]] selects it.
+    A repository without that file is not affected."""
     raw = git(repo, "cat-file", "blob", f"{rev}:{RULES_FILE}", check=False)
     if not raw or not any(schema in raw.decode("utf-8", errors="replace") for schema in RULES_SCHEMAS):
         return
     doc = read_yaml_rules(raw, f"{RULES_FILE} at {rev[:12]}")
-    yaml = import_yaml()
     rules = [r for r in doc.get("rules") or [] if isinstance(r, dict) and r.get("follows") == "never-publish" and r.get("tag")]
     if doc.get("schema") not in RULES_SCHEMAS or not rules:
         return
@@ -758,15 +819,12 @@ def rule_refusals(repo: Path, rev: str, contract: dict) -> None:
         if not (path.startswith(EPISODES) and path.endswith("/metadata.yaml")):
             continue
         folder = path[:-len("metadata.yaml")]
-        try:
-            tags = (yaml.safe_load(git(repo, "cat-file", "blob", f"{rev}:{path}").decode("utf-8")) or {}).get("tags") or []
-        except Exception:
-            tags = []
-        tags = {str(t).lower() for t in tags}
+        tags, attachments = metadata_lists(repo, rev, path)
         for rule in rules:
             if str(rule["tag"]).lower() not in tags:
                 continue
-            held = [f for f in (folder + "braindump.md", folder + "review.md") if f in selected]
+            held = [f for f in (folder + "braindump.md", folder + "review.md", *(folder + a for a in attachments))
+                    if f in selected]
             if held:
                 source = rule.get("source") or {}
                 raise Refusal.coded("rule", f"{', '.join(held)}: braindump {folder[len(EPISODES):-1]} is tagged "
@@ -780,6 +838,379 @@ def rule_refusals(repo: Path, rev: str, contract: dict) -> None:
                 raise Refusal.coded("rule", f"projects.yaml: a because names braindump {folder[len(EPISODES):-1]}, tagged "
                                     f"#{rule['tag']}, which is never published (rule {rule.get('id')}). Take the link "
                                     "out of the shared project, or keep projects.yaml out of the contract")
+
+
+# ---------------------------------------------------------------- node examples (bd-to-wfnode p3)
+
+NODE_CATALOG, NODE_EXAMPLES, NODE_EXAMPLE_SCHEMA = "node-catalog.json", "node-examples", "ag.node-example.v1"
+NODE_TYPES = ("study", "do", "talk", "workflow__talk", "delegate", "review")
+NODE_WORDING = ("name", "description", "expectation", "expectations")
+NODE_OPTIONAL = ("target", "knowledge")  # left out unless the [[node]] names them in `include`
+NODE_ID_RE = r"^[a-z0-9][a-z0-9_-]*$"
+# References a reader of the public catalog cannot resolve: a repository of the installation's Gitea, a share.
+# A bare mention of the scheme ("shared:// references") names no share (general_workflow p5).
+NODE_INTERNAL_RE = r"\brepo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|shared://[A-Za-z0-9][^\s\"'`)]*"
+
+
+def node_example_path(node_id: str) -> str:
+    return f"{NODE_EXAMPLES}/{node_id}.json"
+
+
+def node_entries(contract: dict) -> list[dict]:
+    import re
+    seen, out = set(), []
+    for e in contract.get("node", []):
+        nid = str(e.get("id", ""))
+        if not re.match(NODE_ID_RE, nid):
+            raise Refusal.coded("contract", f"[[node]] id {e.get('id')!r} is not a template id")
+        if nid in seen:
+            raise Refusal.coded("contract", f"[[node]] {nid} is selected twice")
+        seen.add(nid)
+        if not isinstance(e.get("revision"), int) or e["revision"] < 1:
+            raise Refusal.coded("contract", f"[[node]] {nid}: revision = <the template revision whose public wording "
+                                "was reviewed> is required")
+        bad = [k for k in (e.get("include") or []) if k not in NODE_OPTIONAL]
+        if bad:
+            raise Refusal.coded("contract", f"[[node]] {nid}: include takes {', '.join(NODE_OPTIONAL)}, not {', '.join(bad)}")
+        bad = [k for k in (e.get("wording") or {}) if k not in NODE_WORDING]
+        if bad:
+            raise Refusal.coded("contract", f"[[node]] {nid}: wording replaces {', '.join(NODE_WORDING)}, not {', '.join(bad)}")
+        out.append(e)
+    return out
+
+
+def node_content_problems(c: dict) -> list[str]:
+    """The shared template validation (workflow_editor/shared/nodeCatalog.ts contentProblems), as far as a portable
+    example needs it."""
+    import re
+    out = []
+    txt = lambda v: isinstance(v, str) and v.strip() != ""
+    for k in ("name", "description", "expectation"):
+        if not txt(c.get(k)):
+            out.append(f"{k} is required")
+    if c.get("type") not in NODE_TYPES:
+        out.append(f"type must be one of {', '.join(NODE_TYPES)}")
+    if "target" in c:
+        g = c["target"]
+        if c.get("type") != "delegate" or not isinstance(g, dict):
+            out.append("target belongs to delegate templates only, as {project?, workflow?, accepts?}")
+        else:
+            for k in ("project", "workflow"):
+                if k in g and not (isinstance(g[k], str) and re.match(NODE_ID_RE, g[k])):
+                    out.append(f"target.{k} must be a valid id")
+            if "accepts" in g and g["accepts"] not in ("person", "parent"):
+                out.append("target.accepts is person or parent")
+    if "expectations" in c:
+        xs = c["expectations"]
+        if not isinstance(xs, list) or not all(isinstance(x, dict) and isinstance(x.get("key"), str) and
+                                               re.match(NODE_ID_RE, x["key"]) for x in xs):
+            out.append("expectations must be a list of {key, strength?, note?}")
+    if "appearance" in c and not (isinstance(c["appearance"], dict) and isinstance(c["appearance"].get("icon"), str)
+                                  and isinstance(c["appearance"].get("color"), str)):
+        out.append("appearance must be {icon, color}")
+    if "example" in c and not isinstance(c["example"], bool):
+        out.append("example must be true or false")
+    if "knowledge" in c and not (isinstance(c["knowledge"], list) and all(isinstance(a, dict) for a in c["knowledge"])):
+        out.append("knowledge must be a list of {category?, note?, findings?}")
+    return out
+
+
+def node_example(repo: Path, rev: str, contract: dict, entry: dict, selected: set[str] | None = None) -> tuple[str, bytes, dict]:
+    """The public form of one selected template: its portable content at the pinned revision of the internal
+    node-catalog.json, with the reviewed public wording, the optional fields only when included, and a citation only
+    of a braindump the same candidate selects. Never: authors, dates, origin, grounds' commits and adopters, retired
+    ids, the other templates. (public path, bytes, a summary for facts)."""
+    nid = entry["id"]
+    raw = git(repo, "cat-file", "blob", f"{rev}:{NODE_CATALOG}", check=False)
+    if not raw:
+        raise Refusal.coded("contract", f"[[node]] {nid}: there is no {NODE_CATALOG} at {rev[:12]}")
+    try:
+        catalog = json.loads(raw.decode("utf-8"))
+    except ValueError as e:
+        raise Refusal.coded("contract", f"{NODE_CATALOG} at {rev[:12]} is not JSON: {e}")
+    if catalog.get("schema") != "ag.node-catalog.v1":
+        raise Refusal.coded("contract", f"{NODE_CATALOG} at {rev[:12]} is not ag.node-catalog.v1")
+    t = next((x for x in catalog.get("templates") or [] if isinstance(x, dict) and x.get("id") == nid), None)
+    if t is None:
+        gone = any(isinstance(d, dict) and d.get("id") == nid for d in catalog.get("deleted") or [])
+        raise Refusal.coded("contract", f"[[node]] {nid}: the template is {'retired' if gone else 'not in the catalog'} "
+                            f"at {rev[:12]}; take the [[node]] out")
+    if t.get("revision") != entry["revision"]:
+        raise Refusal.coded("contract", f"[[node]] {nid}: the template is at revision {t.get('revision')}, its public "
+                            f"wording was reviewed for revision {entry['revision']}. Read revision {t.get('revision')} "
+                            "as a recipient would, then set revision (and wording) to it")
+    include = set(entry.get("include") or [])
+    content = {k: t[k] for k in ("name", "type", "description", "expectation", "appearance", "expectations", "example")
+               if k in t}
+    content.update({k: t[k] for k in NODE_OPTIONAL if k in t and k in include})
+    for k, v in (entry.get("wording") or {}).items():
+        content[k] = v
+    if content.get("appearance") and not (content["appearance"].get("icon") or content["appearance"].get("color")):
+        content.pop("appearance")
+    problems = node_content_problems(content)
+    if problems:
+        raise Refusal.coded("contract", f"[[node]] {nid}: the public content is not a valid template: {'; '.join(problems)}")
+    target = content.get("target") or {}
+    if target.get("project") and str(target["project"]) in private_projects():
+        raise Refusal.coded("rule", f"[[node]] {nid}: target.project {target['project']} is a project kept private")
+    if selected is None:
+        _, selected = selected_sources(repo, rev, contract)
+    cited = []
+    for g in t.get("grounds") or []:
+        if isinstance(g, dict) and g.get("revision") == t["revision"] and not g.get("replaced") and \
+                f"{EPISODES}{g.get('braindump')}/braindump.md" in selected:
+            cited.append({"braindump": g["braindump"], "passage": g.get("passage", "")})
+    doc = {"schema": NODE_EXAMPLE_SCHEMA, "template": nid, "revision": t["revision"], "content": content,
+           **({"cited": cited} if cited else {})}
+    data = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    uncited = len([g for g in t.get("grounds") or [] if isinstance(g, dict)]) - len(cited)
+    left = sorted(k for k in NODE_OPTIONAL if k in t and k not in include) + \
+        ([f"{uncited} ground(s) on braindumps this candidate does not select"] if uncited > 0 else [])
+    return node_example_path(nid), data, {"id": nid, "revision": t["revision"], "content": content,
+                                          "cited": [c["braindump"] for c in cited], "left_out": left,
+                                          "wording": sorted((entry.get("wording") or {}).keys())}
+
+
+def node_selection(repo: Path, rev: str, contract: dict, locals_: list[str]) -> list[tuple[str, bytes, dict]]:
+    """Every [[node]]'s derived file. A [[node]] whose public path is at or below a [[local]] is refused."""
+    out = []
+    entries_ = node_entries(contract)
+    if not entries_:
+        return out
+    _, selected = selected_sources(repo, rev, contract)
+    for e in entries_:
+        path = node_example_path(e["id"])
+        for l in locals_:
+            if under(path, l):
+                raise Refusal.coded("contract", f"[[node]] {e['id']}: {path} is kept local ([[local]] {l})")
+        out.append(node_example(repo, rev, contract, e, selected))
+    return out
+
+
+# ---------------------------------------------------------------- workflow examples (general_workflow p5)
+
+SHARED_DIR, SHARED_FRAGMENTS = "workflows", "workflows/fragments"
+WORKFLOW_EXAMPLES, WORKFLOW_EXAMPLE_SCHEMA = "workflow-examples", "ag.workflow-example.v1"
+SHARED_SCHEMA = "ag.shared-workflow.v1"
+# What [[workflow]]/[[fragment]] wording may replace: top-level texts, a node's texts, a parameter's texts.
+WORKFLOW_WORDING_RE = r"^(name|intent|nodes\.[a-z0-9][a-z0-9_-]*\.(name|description|note)|" \
+                      r"parameters\.[a-z][a-z0-9_]*\.(description|default))$"
+
+
+def workflow_example_path(kind: str, wid: str) -> str:
+    return f"{WORKFLOW_EXAMPLES}/fragments/{wid}.yaml" if kind == "fragment" else f"{WORKFLOW_EXAMPLES}/{wid}.yaml"
+
+
+def shared_path(kind: str, wid: str) -> str:
+    return f"{SHARED_FRAGMENTS}/{wid}.yaml" if kind == "fragment" else f"{SHARED_DIR}/{wid}.yaml"
+
+
+def workflow_entries(contract: dict, kind: str) -> list[dict]:
+    import re
+    seen, out = set(), []
+    for e in contract.get(kind, []):
+        wid = str(e.get("id", ""))
+        if not re.match(NODE_ID_RE, wid):
+            raise Refusal.coded("contract", f"[[{kind}]] id {e.get('id')!r} is not a {kind} id")
+        if wid in seen:
+            raise Refusal.coded("contract", f"[[{kind}]] {wid} is selected twice")
+        seen.add(wid)
+        if not isinstance(e.get("revision"), int) or e["revision"] < 1:
+            raise Refusal.coded("contract", f"[[{kind}]] {wid}: revision = <the revision whose public text was reviewed> "
+                                "is required")
+        bad = [k for k in (e.get("wording") or {}) if not re.match(WORKFLOW_WORDING_RE, k)]
+        if bad:
+            raise Refusal.coded("contract", f"[[{kind}]] {wid}: wording replaces name, intent, nodes.<id>.name|description|"
+                                f"note, parameters.<name>.description|default; not {', '.join(bad)}")
+        out.append(e)
+    return out
+
+
+def shared_at(repo: Path, rev: str, kind: str, wid: str) -> dict | None:
+    raw = git(repo, "cat-file", "blob", f"{rev}:{shared_path(kind, wid)}", check=False)
+    if not raw:
+        return None
+    yaml = import_yaml()
+    if yaml is None:
+        raise Refusal.coded("infrastructure", "PyYAML is needed to read the catalog's shared workflows")
+    try:
+        doc = yaml.safe_load(raw.decode("utf-8"))
+    except Exception as e:
+        raise Refusal.coded("contract", f"{shared_path(kind, wid)} at {rev[:12]} is not YAML: {e}")
+    if not isinstance(doc, dict) or doc.get("schema") != SHARED_SCHEMA:
+        raise Refusal.coded("contract", f"{shared_path(kind, wid)} at {rev[:12]} is not {SHARED_SCHEMA}")
+    return doc
+
+
+def named_by(doc: dict) -> tuple[set[str], set[str]]:
+    """The node templates and fragments a shared file names: its nodes, and what its positions' replace nodes name."""
+    templates, fragments = set(), set()
+
+    def node(n):
+        if not isinstance(n, dict):
+            return
+        if isinstance(n.get("template"), str):
+            templates.add(n["template"])
+        if isinstance(n.get("fragment"), str):
+            fragments.add(n["fragment"])
+        for r in (n.get("replace") or {}).values() if isinstance(n.get("replace"), dict) else []:
+            node(r)
+    for n in (doc.get("nodes") or {}).values():
+        node(n)
+    return templates, fragments
+
+
+def texts_of(value, where: str = ""):
+    """Every string of a definition with where it is (for refusals that name the place)."""
+    if isinstance(value, str):
+        yield where, value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from texts_of(v, f"{where}.{k}" if where else str(k))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from texts_of(v, f"{where}[{i}]")
+
+
+def public_project_ids(repo: Path, rev: str, selected: set[str]) -> set[str]:
+    """The projects a reader of this candidate knows: those of projects.yaml when the candidate selects it."""
+    if "projects.yaml" not in selected:
+        return set()
+    yaml = import_yaml()
+    raw = git(repo, "cat-file", "blob", f"{rev}:projects.yaml", check=False)
+    try:
+        doc = yaml.safe_load(raw.decode("utf-8")) if raw and yaml else {}
+    except Exception:
+        doc = {}
+    return {str(p.get("project")) for p in (doc or {}).get("projects") or [] if isinstance(p, dict) and p.get("project")} - \
+        set(private_projects())
+
+
+def workflow_example(repo: Path, rev: str, contract: dict, kind: str, entry: dict,
+                     selected: set[str] | None = None) -> tuple[str, bytes, dict]:
+    """The public form of one selected shared workflow or fragment: the stored file at the pinned revision without
+    grounds, with the reviewed wording, `requires` (every template and fragment it names, at the revisions the
+    candidate selects them) and `cited` (a ground on a braindump the same candidate selects). Refused, naming the
+    reason: another revision than the selected one; a required template or fragment not selected as an example at
+    its present revision; a guide of a project that is not public; a repo: or shared:// reference, a forbidden word
+    or the name of a private project in any text (a parameter's default included)."""
+    import re
+    wid = entry["id"]
+    label = f"[[{kind}]] {wid}"
+    doc = shared_at(repo, rev, kind, wid)
+    if doc is None:
+        raise Refusal.coded("contract", f"{label}: there is no {shared_path(kind, wid)} at {rev[:12]}; take the [[{kind}]] out")
+    if doc.get("revision") != entry["revision"]:
+        raise Refusal.coded("contract", f"{label}: the {kind} is at revision {doc.get('revision')}, its public text was "
+                            f"reviewed for revision {entry['revision']}. Read revision {doc.get('revision')} as a recipient "
+                            "would, then set revision (and wording) to it")
+    # workflow_oriented p3 ex2: origin (a list of what it stands on) stays home; only braindump passages the same
+    # candidate publishes are cited.
+    origin = doc.pop("origin", None) or []
+    doc.pop("grounds", None)
+    grounds = [o for o in origin if isinstance(o, dict) and o.get("kind") == "braindump"] if isinstance(origin, list) else []
+    body = {k: v for k, v in doc.items() if k != "schema"}
+    for key, value in (entry.get("wording") or {}).items():
+        parts = key.split(".")
+        at = body
+        for p in parts[:-1]:
+            at = at.get(p) if isinstance(at, dict) else None
+            if at is None:
+                break
+        if not isinstance(at, dict) or not isinstance(at.get(parts[-1]), str):
+            raise Refusal.coded("contract", f"{label}: wording {key}: there is no such text in revision {doc.get('revision')}")
+        if not isinstance(value, str) or not value.strip():
+            raise Refusal.coded("contract", f"{label}: wording {key} must be a text")
+        at[parts[-1]] = value
+    # What it is made of, each selected at its present revision.
+    templates, fragments = named_by(body)
+    nodes_sel = {str(e.get("id")): e.get("revision") for e in contract.get("node", [])}
+    frags_sel = {str(e.get("id")): e.get("revision") for e in contract.get("fragment", [])}
+    raw = git(repo, "cat-file", "blob", f"{rev}:{NODE_CATALOG}", check=False)
+    catalog = json.loads(raw.decode("utf-8")) if raw else {}
+    present = {t.get("id"): t.get("revision") for t in catalog.get("templates") or [] if isinstance(t, dict)}
+    requires: dict = {}
+    for t in sorted(templates):
+        if t not in present:
+            raise Refusal.coded("contract", f"{label}: names node template {t}, which the catalog does not have at {rev[:12]}")
+        if t not in nodes_sel:
+            raise Refusal.coded("contract", f"{label}: requires node template {t} (r{present[t]}), which is not selected as an "
+                                f"example: add [[node]] id = \"{t}\", revision = {present[t]}, because = …")
+        if nodes_sel[t] != present[t]:
+            raise Refusal.coded("contract", f"{label}: requires node template {t} at its present revision {present[t]}; its "
+                                f"[[node]] selects revision {nodes_sel[t]}")
+        requires.setdefault("templates", []).append({"id": t, "revision": present[t]})
+    for f in sorted(fragments):
+        fdoc = shared_at(repo, rev, "fragment", f)
+        if fdoc is None:
+            raise Refusal.coded("contract", f"{label}: names fragment {f}, which the catalog does not have at {rev[:12]}")
+        if f not in frags_sel:
+            raise Refusal.coded("contract", f"{label}: requires fragment {f} (r{fdoc.get('revision')}), which is not selected "
+                                f"as an example: add [[fragment]] id = \"{f}\", revision = {fdoc.get('revision')}, because = …")
+        if frags_sel[f] != fdoc.get("revision"):
+            raise Refusal.coded("contract", f"{label}: requires fragment {f} at its present revision {fdoc.get('revision')}; "
+                                f"its [[fragment]] selects revision {frags_sel[f]}")
+        requires.setdefault("fragments", []).append({"id": f, "revision": fdoc.get("revision")})
+    if selected is None:
+        _, selected = selected_sources(repo, rev, contract)
+    # Guides of other projects: only of a project a reader of this candidate knows.
+    public = public_project_ids(repo, rev, selected)
+    for g in body.get("guides") or []:
+        m = re.match(r"^([a-z0-9][a-z0-9_.-]*):(.+)$", str(g))
+        if m and m.group(1) not in public:
+            raise Refusal.coded("contract", f"{label}: guide {g} is of project {m.group(1)}, which this candidate does not "
+                                "publish (projects.yaml): a recipient cannot be given it. Take the guide out of a public "
+                                "revision, or say in the intent what it holds")
+    forbidden = [str(w) for w in contract.get("forbidden", [])]
+    private = [(p, private_name_re(p)) for p in sorted(private_projects())]
+    for where, text in texts_of(body):
+        what = f"{label}: {where}" + (" (a parameter's default)" if where.startswith("parameters.") and where.endswith(".default") else "")
+        refs = re.findall(NODE_INTERNAL_RE, text)
+        if refs:
+            raise Refusal.coded("contract", f"{what}: names {refs[0]}, which a recipient cannot resolve; say it in words")
+        low = text.lower()
+        word = next((w for w in forbidden if w.lower() in low), None)
+        if word:
+            raise Refusal.coded("contract", f"{what}: holds the forbidden word {word!r}")
+        hit = next((p for p, pat in private if pat.search(text)), None)
+        if hit:
+            raise Refusal.coded("rule", f"{what}: names project {hit}, which is kept private")
+    cited = [{"braindump": g["braindump"], "passage": g.get("passage", "")} for g in grounds
+             if isinstance(g, dict) and f"{EPISODES}{g.get('braindump')}/braindump.md" in selected]
+    out = {"schema": WORKFLOW_EXAMPLE_SCHEMA, "kind": kind, "id": wid, "revision": doc["revision"],
+           **({"requires": requires} if requires else {}), **({"cited": cited} if cited else {}),
+           "definition": {"schema": SHARED_SCHEMA, **body}}
+    yaml = import_yaml()
+    head = (f"# A {'fragment' if kind == 'fragment' else 'shared workflow'} published as an example "
+            f"({WORKFLOW_EXAMPLE_SCHEMA}; agdev workflow_editor/docs/shared-workflows.md, Published examples).\n")
+    class Dumper(yaml.SafeDumper):
+        pass
+
+    def text(dumper, value):  # a text of several lines stays readable: a literal block
+        return dumper.represent_scalar("tag:yaml.org,2002:str", value, style="|" if "\n" in value else None)
+    Dumper.add_representer(str, text)
+    data = (head + yaml.dump(out, Dumper=Dumper, allow_unicode=True, sort_keys=False, width=110)).encode("utf-8")
+    uncited = len([g for g in grounds if isinstance(g, dict)]) - len(cited)
+    return workflow_example_path(kind, wid), data, {
+        "kind": kind, "id": wid, "revision": doc["revision"], "name": body.get("name"), "requires": requires,
+        "cited": [c["braindump"] for c in cited], "wording": sorted((entry.get("wording") or {}).keys()),
+        "left_out": ([f"{uncited} ground(s) on braindumps this candidate does not select"] if uncited > 0 else [])}
+
+
+def workflow_selection(repo: Path, rev: str, contract: dict, locals_: list[str]) -> list[tuple[str, bytes, dict]]:
+    """Every [[workflow]]'s and [[fragment]]'s derived file."""
+    out = []
+    pairs = [(k, e) for k in ("fragment", "workflow") for e in workflow_entries(contract, k)]
+    if not pairs:
+        return out
+    _, selected = selected_sources(repo, rev, contract)
+    for kind, e in pairs:
+        path = workflow_example_path(kind, e["id"])
+        for l in locals_:
+            if under(path, l):
+                raise Refusal.coded("contract", f"[[{kind}]] {e['id']}: {path} is kept local ([[local]] {l})")
+        out.append(workflow_example(repo, rev, contract, kind, e, selected))
+    return out
 
 
 def local_paths(contract: dict) -> list[str]:
@@ -855,12 +1286,12 @@ def ground_ok(value) -> bool:
     import re
     global GROUND_RE
     GROUND_RE = GROUND_RE or re.compile(r"^(rule:[A-Za-z0-9][A-Za-z0-9_.-]*|answer:[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*/"
-                                        r"run-[0-9]+|answer:before-improve_publish|project|owner:\S.*)$")
+                                        r"run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?|answer:before-improve_publish|project|owner:\S.*)$")
     return isinstance(value, str) and bool(GROUND_RE.match(value))
 
 
 def needs_ground(kind: str, entry: dict) -> bool:
-    if kind in ("submodule", "run", "local"):
+    if kind in ("submodule", "run", "local", "node", "workflow", "fragment"):
         return True
     return str(entry.get("from", "")).split(":", 1)[0] in ("source", "workspace")
 
@@ -873,7 +1304,7 @@ def grounds(contract: dict) -> dict:
     """What names no ground (or a malformed one), and the rule grounds no longer in the catalog."""
     missing, stale = [], []
     rules_known = {r.get("id") for r in catalog_state()[0]}
-    pairs = [("contract", contract)] + [(k, e) for k in ("tree", "file", "submodule", "run", "local") for e in contract.get(k, [])]
+    pairs = [("contract", contract)] + [(k, e) for k in ("tree", "file", "submodule", "run", "local", "node", "workflow", "fragment") for e in contract.get(k, [])]
     for kind, e in pairs:
         if kind != "contract" and not needs_ground(kind, e):
             continue
@@ -902,6 +1333,11 @@ def scope_items(repo: Path, rev: str, contract: dict) -> list[dict]:
     for r in contract.get("run", []):
         run_id, names = run_files(r)
         items.append({"kind": "run", "id": run_id, "files": names, "because": r.get("because")})
+    for n in contract.get("node", []):  # bd-to-wfnode p3: one derived example per selected template
+        items.append({"kind": "node", "id": str(n.get("id", "")), "revision": n.get("revision"), "because": n.get("because")})
+    for k in ("workflow", "fragment"):  # general_workflow p5: one derived example per selected shared workflow / fragment
+        for n in contract.get(k, []):
+            items.append({"kind": k, "id": str(n.get("id", "")), "revision": n.get("revision"), "because": n.get("because")})
     return items
 
 
@@ -911,6 +1347,10 @@ def item_paths(item: dict, listing: list[str], locals_: list[str]) -> list[str]:
         return [rel.strip("/") if kind == "source" else f"workspace:{rel}"]
     if item["kind"] == "submodule":
         return [item["path"]]
+    if item["kind"] == "node":
+        return [node_example_path(item["id"])]
+    if item["kind"] in ("workflow", "fragment"):
+        return [workflow_example_path(item["kind"], item["id"])]
     if item["kind"] == "run":
         return [f"{RUNS_DIR}/{item['id']}/{n}" for n in item["files"]]
     base = item["from"].partition(":")[2].strip("/")
@@ -964,12 +1404,20 @@ def scope_compare(repo: Path, rev: str, contract: dict, answered: list[dict]) ->
         elif item["kind"] == "submodule":
             adds = [] if same else [item["path"]]
             answer = same.get("answer") if same else None
+        elif item["kind"] == "node":  # another template is a scope change; a new revision of an answered one is not
+            adds = [] if same else [node_example_path(item["id"])]
+            answer = same.get("answer") if same else None
+        elif item["kind"] in ("workflow", "fragment"):  # the same for shared workflows and fragments (a delta when answered)
+            adds = [] if same else [workflow_example_path(item["kind"], item["id"])]
+            answer = same.get("answer") if same else None
         else:
             paths = item_paths(item, listing, locals_)
             adds = [x for x in paths if covering(x) is None]
             answer = (same.get("answer") if same else None) or (covering(paths[0]) if paths and not adds else None)
         if adds:
-            group = "run records" if item["kind"] == "run" else "workflows" if all(under(x, WORKFLOWS_DIR) for x in adds) else "the rest"
+            group = "run records" if item["kind"] == "run" else "node examples" if item["kind"] == "node" else \
+                "workflow examples" if item["kind"] in ("workflow", "fragment") else \
+                "workflows" if all(under(x, WORKFLOWS_DIR) for x in adds) else "the rest"
             change.append({**item, "group": group, "adds": adds})
         items.append({**item, "answer": answer if not adds else None})
     return items, change
@@ -1028,7 +1476,7 @@ def scope_of(ctx: "Ctx", node: "Node", journal: dict) -> dict:
 
 def change_lines(scope: dict) -> list[str]:
     out = []
-    for group in ("run records", "workflows", "the rest"):
+    for group in ("run records", "node examples", "workflow examples", "workflows", "the rest"):
         items = [c for c in scope["change"] if c["group"] == group]
         if items:
             out.append(f"{group}:")
@@ -1044,6 +1492,9 @@ def build(ctx: Ctx, repo: Path, rev: str, contract: dict, out: Path, links: dict
     if out.exists() and any(out.iterdir()):
         raise Refusal.coded("usage", f"{out} is not empty")
     rule_refusals(repo, rev, contract)
+    notices = attachment_notices(repo, rev, contract)
+    for line in notices:
+        print(f"agdev-external-publish: notice: {line}", file=sys.stderr)
     project = project_of(ctx)
     locals_ = local_paths(contract)
     runs = run_selection(repo, rev, contract, project, locals_)
@@ -1058,6 +1509,16 @@ def build(ctx: Ctx, repo: Path, rev: str, contract: dict, out: Path, links: dict
             content_check(source_path, project, f"[[tree]] {origin.split(' ')[0]}: {source_path}")
         if catalog and source_path == RULES_FILE:
             content = public_rules(repo, rev, contract, content)
+        if catalog and source_path and (under(source_path, SHARED_DIR) or under(public, WORKFLOW_EXAMPLES)):
+            raise Refusal.coded("contract", f"[[tree]] {origin.split(' ')[0]}: selects {source_path}. The internal "
+                                f"{SHARED_DIR}/ is never published; a shared workflow or fragment is published by its own "
+                                f"[[workflow]] or [[fragment]] (id, revision, because) as {WORKFLOW_EXAMPLES}/, derived at "
+                                "build time. Exclude it from the tree")
+        if catalog and (source_path == NODE_CATALOG or under(public, NODE_EXAMPLES)):
+            raise Refusal.coded("contract", f"[[tree]] {origin.split(' ')[0]}: selects {source_path or public}. The internal "
+                                f"{NODE_CATALOG} is never published; a template is published by its own [[node]] "
+                                f"(id, revision, because) as {NODE_EXAMPLES}/<id>.json, derived at build time. "
+                                f"Exclude it from the tree")
         target = out / public
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
@@ -1075,6 +1536,12 @@ def build(ctx: Ctx, repo: Path, rev: str, contract: dict, out: Path, links: dict
                 if under(path, l):
                     raise Refusal.coded("contract", f"[[file]] {entry['public']}: {path} is kept local ([[local]] {l})")
             content_check(path, project, f"[[file]] {entry['public']}")
+            if catalog and under(path, SHARED_DIR):
+                raise Refusal.coded("contract", f"[[file]] {entry['public']}: the internal {SHARED_DIR}/ is never published; "
+                                    "select a shared workflow with [[workflow]] or a fragment with [[fragment]]")
+            if catalog and path == NODE_CATALOG:
+                raise Refusal.coded("contract", f"[[file]] {entry['public']}: the internal {NODE_CATALOG} is never published; "
+                                    f"select a template with [[node]] (id, revision, because)")
             content, mode = blob(repo, rev, rel)
             if rel.strip("/") == RULES_FILE and is_catalog(repo, rev):
                 if entry.get("edit"):
@@ -1095,12 +1562,41 @@ def build(ctx: Ctx, repo: Path, rev: str, contract: dict, out: Path, links: dict
                 raise Refusal.coded("contract", f"{entry['public']}: edit expects {edit.get('count', 1)} occurrence(s) of "
                               f"{edit['old'][:60]!r}, found {found}")
             content = text.replace(edit["old"], edit["new"]).encode("utf-8")
+        if catalog and under(entry["public"], WORKFLOW_EXAMPLES):
+            raise Refusal.coded("contract", f"[[file]] {entry['public']}: {WORKFLOW_EXAMPLES}/ holds only the examples "
+                                "derived from [[workflow]] and [[fragment]] selections")
+        if catalog and under(entry["public"], NODE_EXAMPLES):
+            raise Refusal.coded("contract", f"[[file]] {entry['public']}: {NODE_EXAMPLES}/ holds only the examples derived "
+                                "from [[node]] selections")
         target = out / entry["public"]
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         target.chmod(0o755 if mode == "100755" else 0o644)
         files.append({"path": entry["public"], "from": entry["from"], "sha256": hashlib.sha256(content).hexdigest(),
                       "edits": len(entry.get("edit", []))})
+    if contract.get("node") and not catalog:
+        raise Refusal.coded("contract", "[[node]] selects a node template of a catalog; this repository has no mycatalog.yaml")
+    for public, content, info in node_selection(repo, rev, contract, locals_) if catalog else []:
+        if public in named or (out / public).exists():
+            raise Refusal.coded("contract", f"[[node]] {info['id']}: {public} is selected twice")
+        target = out / public
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        target.chmod(0o644)
+        files.append({"path": public, "from": f"node:{info['id']}@{info['revision']}",
+                      "sha256": hashlib.sha256(content).hexdigest(), "edits": len(info["wording"])})
+    if (contract.get("workflow") or contract.get("fragment")) and not catalog:
+        raise Refusal.coded("contract", "[[workflow]]/[[fragment]] selects a shared workflow of a catalog; this repository "
+                            "has no mycatalog.yaml")
+    for public, content, info in workflow_selection(repo, rev, contract, locals_) if catalog else []:
+        if public in named or (out / public).exists():
+            raise Refusal.coded("contract", f"[[{info['kind']}]] {info['id']}: {public} is selected twice")
+        target = out / public
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        target.chmod(0o644)
+        files.append({"path": public, "from": f"{info['kind']}:{info['id']}@{info['revision']}",
+                      "sha256": hashlib.sha256(content).hexdigest(), "edits": len(info["wording"])})
     for public, content, mode, run_id in runs:
         if public in named or (out / public).exists():
             raise Refusal.coded("contract", f"[[run]] {run_id}: {public} is selected twice")
@@ -1121,7 +1617,7 @@ def build(ctx: Ctx, repo: Path, rev: str, contract: dict, out: Path, links: dict
         (out / ".gitmodules").write_text(text, encoding="utf-8")
         files.append({"path": ".gitmodules", "from": "generated", "sha256": hashlib.sha256(text.encode()).hexdigest(),
                       "edits": 0})
-    return {"files": files, "inputs": inputs, "gitlinks": gitlinks}
+    return {"files": files, "inputs": inputs, "gitlinks": gitlinks, "notices": notices}
 
 
 def secret_values(ctx: Ctx, contract: dict, extra: list[str]) -> list[tuple[str, str]]:
@@ -1156,6 +1652,8 @@ def check(ctx: Ctx, out: Path, contract: dict, extra_secrets: list[str], kept: l
         found = [word for word in contract.get("forbidden", []) if word.lower() in lower]
         found += [label for label, value in secrets if value in text]
         found += [label for label, pattern in private if pattern.search(text)]
+        if under(rel, NODE_EXAMPLES) or under(rel, WORKFLOW_EXAMPLES):  # a reference the recipient cannot resolve
+            found += sorted({f"internal-ref:{m}" for m in re.findall(NODE_INTERNAL_RE, text)})
         for label in found:
             allow = next((a for a in allowed if fnmatch(rel, a["file"]) and a["found"] == label), None)
             if not allow:
@@ -1396,7 +1894,7 @@ def cmd_stage(ctx: Ctx, rev: str, message: str, extra_secrets: list[str], owner:
             raise Refusal.coded("graph", "graph problems: " + "; ".join(problems))
         if scope_answer:
             import re
-            if not re.match(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*/run-[0-9]+#[A-Za-z0-9_.-]+$", scope_answer):
+            if not re.match(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?#[A-Za-z0-9_.-]+$", scope_answer):
                 raise Refusal.coded("usage", f"--scope-answer {scope_answer!r}: <project>/<workflow>/<run>#<question>, the run "
                                     "and its question the owner or Omni answered (e.g. publisher/publish/run-031#q1)")
         # improve_publish p2: the scope change of every repository of the graph, before anything is written.
@@ -1664,6 +2162,10 @@ def public_holds(repo: Path, journal_state: dict | None, contract_path: str, pat
                 hit = any(under(f"{RUNS_DIR}/{item['id']}/{n}", path) for n in item.get("files", RUN_FILES))
             elif item["kind"] == "submodule":
                 hit = under(item["path"], path) or under(path, item["path"])
+            elif item["kind"] == "node":
+                hit = under(node_example_path(item["id"]), path)
+            elif item["kind"] in ("workflow", "fragment"):
+                hit = under(workflow_example_path(item["kind"], item["id"]), path)
             else:
                 hit = any(under(x, path) for x in item_paths(item, listing, locals_))
             if hit:
@@ -1754,6 +2256,10 @@ def group_of(item: dict, paths: list[str]) -> str:
     """Display only: run records, workflows, code, other files."""
     if item["kind"] == "run":
         return "run records"
+    if item["kind"] == "node":
+        return "node examples"
+    if item["kind"] in ("workflow", "fragment"):
+        return "workflow examples"
     if paths and all(under(p, WORKFLOWS_DIR) for p in paths):
         return "workflows"
     if item["kind"] == "submodule" or item["kind"] == "tree":
@@ -1788,6 +2294,49 @@ def rule_publicity(repo: Path, rev: str, contract: dict) -> list[dict]:
         else:
             public, why = True, f"its braindump {source.get('braindump')} is selected"
         out.append({"id": r.get("id"), "share": r.get("share") or "default", "public": public, "why": why})
+    return out
+
+
+def node_facts(ctx: Ctx, root: "Node", node: "Node", journal: dict, last: dict | None, item: dict) -> dict:
+    """bd-to-wfnode p3: what one [[node]] makes public, exactly as build writes it, and the change from the file the
+    last publication holds (read from the public checkout at its public commit)."""
+    entry = next((e for e in node.contract.get("node", []) if str(e.get("id")) == item["id"]), {})
+    out: dict = {"path": node_example_path(item["id"])}
+    try:
+        path, data, info = node_example(node.repo, node.rev, node.contract, {**entry, "include": entry.get("include") or []})
+        out.update({**info, "sha256": hashlib.sha256(data).hexdigest(), "text": data.decode("utf-8")})
+    except Refusal as refusal:
+        out["problem"] = str(refusal).split(": ", 1)[-1]
+    previous = None
+    if last:
+        checkout = checkout_of(ctx, root, node, journal)
+        if (checkout / ".git").exists():
+            raw = git(checkout, "cat-file", "blob", f"{last['public_commit']}:{out['path']}", check=False)
+            previous = raw.decode("utf-8") if raw else None
+    out["previous"] = previous
+    out["change"] = "new" if previous is None else "unchanged" if previous == out.get("text") else "changed"
+    return out
+
+
+def workflow_facts(ctx: Ctx, root: "Node", node: "Node", journal: dict, last: dict | None, item: dict) -> dict:
+    """general_workflow p5: what one [[workflow]] or [[fragment]] makes public, exactly as build writes it, and the
+    change from the file the last publication holds."""
+    kind = item["kind"]
+    entry = next((e for e in node.contract.get(kind, []) if str(e.get("id")) == item["id"]), {})
+    out: dict = {"path": workflow_example_path(kind, item["id"])}
+    try:
+        path, data, info = workflow_example(node.repo, node.rev, node.contract, kind, entry)
+        out.update({**info, "sha256": hashlib.sha256(data).hexdigest(), "text": data.decode("utf-8")})
+    except Refusal as refusal:
+        out["problem"] = str(refusal).split(": ", 1)[-1] if str(refusal).startswith("[[") else str(refusal)
+    previous = None
+    if last:
+        checkout = checkout_of(ctx, root, node, journal)
+        if (checkout / ".git").exists():
+            raw = git(checkout, "cat-file", "blob", f"{last['public_commit']}:{out['path']}", check=False)
+            previous = raw.decode("utf-8") if raw else None
+    out["previous"] = previous
+    out["change"] = "new" if previous is None else "unchanged" if previous == out.get("text") else "changed"
     return out
 
 
@@ -1836,10 +2385,17 @@ def cmd_facts(ctx: Ctx, rev: str, with_runs: bool) -> dict:
             edits = 0
             if item["kind"] == "file":
                 edits = next((len(f.get("edit", [])) for f in node.contract.get("file", []) if f.get("public") == item.get("public")), 0)
+            extra = {}
+            if item["kind"] == "node":
+                extra["example"] = node_facts(ctx, root, node, journal, last, item)
+                edits = len(extra["example"].get("wording") or [])
+            if item["kind"] in ("workflow", "fragment"):
+                extra["example"] = workflow_facts(ctx, root, node, journal, last, item)
+                edits = len(extra["example"].get("wording") or [])
             selections.append({**{k2: v for k2, v in item.items() if k2 != "answer"}, "key": label_of(item["kind"], item),
                                "group": group_of(item, paths), "status": status, "answer": item.get("answer"),
                                "paths": paths[:50], "count": len(paths), "edits": edits,
-                               **({"adds": widen[k]["adds"][:50]} if k in widen else {})})
+                               **({"adds": widen[k]["adds"][:50]} if k in widen else {}), **extra})
         local = []
         for e in node.contract.get("local", []):
             p = str(e.get("path", "")).strip("/")
@@ -1933,7 +2489,8 @@ def cmd_build(ctx: Ctx, rev: str, out: Path, extra_secrets: list[str]) -> dict:
                                        "private_names": {"searched": sorted(private_projects()), "allowed": kept},
                                        "scope_change": scope["change"], "scope_change_lines": change_lines(scope),
                                        "answered_by": scope["answered_by"], "not_grounded": scope["not_grounded"],
-                                       "grounds_stale": scope["grounds_stale"], "local": scope["local"]})
+                                       "grounds_stale": scope["grounds_stale"], "local": scope["local"],
+                                       "notices": info.get("notices", [])})
         if GROUNDS_REQUIRED and scope["not_grounded"]:
             raise Refusal.coded("contract", f"{node.id} is not grounded: " + "; ".join(scope["not_grounded"]))
         held = held_selection(ctx.read_holds(), node.id, selected_source_paths(node.repo, node.rev, node.contract))
@@ -1945,7 +2502,7 @@ def cmd_build(ctx: Ctx, rev: str, out: Path, extra_secrets: list[str]) -> dict:
 def run_changes(repo: Path, rev: str) -> dict[str, set[str]]:
     """Per run (<workflow>/<run>) the files outside devdocs/runs/ changed by the commits whose message names it."""
     import re
-    names = re.compile(r"(?<![A-Za-z0-9_.-])([a-z0-9][a-z0-9_.-]*/run-[0-9]+)(?![0-9A-Za-z])")
+    names = re.compile(r"(?<![A-Za-z0-9_.-])([a-z0-9][a-z0-9_.-]*/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)(?![0-9A-Za-z])")
     out: dict[str, set[str]] = {}
     log = git(repo, "log", "--no-merges", "--name-only", "--format=%x01%B%x02", rev).decode("utf-8", errors="replace")
     for record in log.split("\x01")[1:]:

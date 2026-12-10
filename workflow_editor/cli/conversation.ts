@@ -48,6 +48,9 @@ A question is your run's question (\`wfe run ask <run> <node> --to <whom>
 conversation there, and the person's reply naming it comes back to that run
 as its answer. There is no other way to ask.
 
+Manifests of a long task (big_long_task p4): wfe manifest help. A conversation may hold several,
+each addressed by its id.
+
 Speaking (from your executing attempt):
 reply | contribute [<id>] (--text <t> | --file <f|->) --re <msg>… [--kind reply|progress|result|synthesis]
            [--key <k>] [--completing <node>] [--workflow <record>]…
@@ -306,6 +309,7 @@ export async function conversationCommand(c: ConversationCli): Promise<number> {
     switch (sub) {
       case 'attachments': case 'fetch': return await filesRead(filesCli, { store: () => cs })
       case 'uploads': case 'export': case 'restore': case 'backup': return await filesAdmin(filesCli, cs, ds)
+      case 'manifest': case 'manifests': if (args[0] === 'help') { c.out(MANIFEST_HELP, { help: MANIFEST_HELP }); return 0 } return await manifestCommand(c, args, { disc, own, text, area: c.area(), who })
       case 'participants': {
         const rows = await ds.participants()
         const cfg = ds.config()
@@ -401,6 +405,21 @@ export async function conversationCommand(c: ConversationCli): Promise<number> {
         if (await own()) throw c.refused('starting facilitation is the person\'s act (the conductor creating a conversation from its attempt leads it from creation: wfe conversation create)', { code: 'not-person' })
         const r = await ds.startFacilitation(id, { text: text(), author, token: c.opt('token') ?? `cli-${Date.now()}-${process.pid}`, re: ids('re'), via: c.opt('via'), challenges: attachRequests(c.opts('challenge')), cites: citeRequests(c.opts('cite')) })
         c.out(`${r.duplicate ? 'Already started (same token)' : 'Facilitation started'}: ${r.facilitation.workspace}/${r.facilitation.workflow} leads ${id} from #${r.facilitation.horizon}; brief #${r.posted.message.id}; ${r.posted.invitations.map(i => `request ${i.id} (${i.role}): ${i.state}${i.run ? ` ${i.run}` : ''}${i.error ? ` — ${i.error}` : ''}`).join('; ')}.`, { ok: true, ...r })
+        return 0
+      }
+      case 'assign': {
+        // ultracheap_task p1 (docs/assignments.md): the task this room prepares and its profiles, for every run it starts.
+        const id = args[0]; if (!id) throw c.usage('assign needs <id> --task <task> [--profile <p>] [--profile-for <project>=<p>]… | --none')
+        const by = await who(); if (!by) throw c.usage('--author <who> is required outside an executing attempt')
+        let a: import('../shared/run.ts').RunAssignment | null = null
+        if (!c.flag('none')) {
+          const projects: Record<string, string> = {}
+          for (const x of c.opts('profile-for')) { const m = /^([^=]+)=(.+)$/.exec(x); if (!m) throw c.usage(`--profile-for ${x}: expected <project>=<profile>`); projects[m[1]!.trim()] = m[2]!.trim() }
+          const { validAssignment } = await import('../shared/run.ts')
+          try { a = validAssignment({ task: c.opt('task'), profiles: { ...(c.opt('profile') ? { default: c.opt('profile') } : {}), ...(Object.keys(projects).length ? { projects } : {}) }, by, at: new Date().toISOString() }) } catch (e) { throw c.usage((e as Error).message) }
+        }
+        const r = ds.assign(id, a, { by, run: (await own())?.run ?? null, note: c.opt('note') })
+        c.out(r ? `Runs ${id} starts from now on serve task ${r.task}: ${[...(r.profiles.default ? [`default ${r.profiles.default}`] : []), ...Object.entries(r.profiles.projects ?? {}).map(([k, v]) => `${k} ${v}`)].join(', ')}.` : `Runs ${id} starts from now on are given no task assignment.`, { ok: true, assignment: r })
         return 0
       }
       case 'end': {
@@ -809,4 +828,138 @@ async function workflowCommand(c: ConversationCli, ds: ConversationService, args
     }
   }
   throw c.usage('workflow needs attach, link, list, show or repair (see: wfe conversation help)')
+}
+
+// big_long_task p3, p4: `wfe manifest list|show|new|link|title|propose|withdraw|get` (server/manifests.ts).
+// Each manifest has its own id; a conversation may hold several. Nothing here starts a run.
+export const MANIFEST_HELP = `A manifest (big_long_task p3, p4; docs/manifests.md): one short English agreement for a long task,
+with its own id. A conversation may hold several; the person edits each beside the chat, an agent
+revises it, the person accepts it (one catalog commit). Accepting, editing and looking up start nothing.
+
+wfe manifest list [--conversation <c>]   the manifests (of a room: those linked to it), with state and accepted version
+wfe manifest show <id> [--no-text]       the draft (revision, text), pending proposals, accepted versions
+wfe manifest new --title <t> [--id <id>] [--conversation <c>] [--wish <msg>] (--text <t> | --file <f|->)
+                              a new manifest (from your attempt: linked to your conversation); its first draft
+wfe manifest link <id> --conversation <c>
+                              open an existing manifest in another room (nothing else changes)
+wfe manifest title <id> --title <t>       rename its display title (the id never changes)
+wfe manifest propose <id> --base <revision> (--text <t> | --file <f|->) --note <what changed>
+                              revise the draft of <id> you read at <revision>: applied when it is still the
+                              current one, else kept as a proposal shown against the current text
+wfe manifest withdraw <id> --proposal <p-…>
+                              take back your own pending proposal
+wfe manifest get <id>@v<N> [--out <f>]
+                              an accepted version's bytes, read from its catalog commit and checked
+wfe manifest policy <id> (--file <json|-> | --clear)
+                              the review policy proposed with the draft (situation_aware_workflow p1; docs/cycles.md):
+                              {ordinaryCycle: delegated|required, clause, points: [{id, kind: milestone|reserved, clause, needs}]};
+                              every clause is the draft's own words. The person sees it on the page and accepts it with the text.
+wfe manifest policy <id>@v<N> --file <json|->
+                              bind a policy to an already accepted version by its clause (every clause must be in its bytes;
+                              a version that has one keeps it — a different agreement is a new version)
+Accepting is the person's (the page). A run is given an accepted version with
+wfe request <workflow> --manifest <id>@v<N>; its delegations carry it on.`
+
+async function manifestCommand(c: ConversationCli, args: string[], h: { disc: (given?: string) => Promise<string>; own: () => Promise<{ run: string; agent: string; discussion: string | null } | null>; text: (o?: { optional?: boolean }) => string; area: string; who: () => Promise<string | undefined> }): Promise<number> {
+  const mx = await import('../server/manifests.ts')
+  const { viewBaseOf } = await import('../server/conversations.ts')
+  const { catalogContextOf } = await import('../server/nodeCatalog.ts')
+  const [verb, target] = args
+  const vb = viewBaseOf(h.area)
+  const ctx = () => catalogContextOf(h.area)
+  const line = (v: ReturnType<typeof mx.manifestSummary>) => `${v.id}  "${v.title}"  ${v.state === 'accepted' ? 'accepted' : `drafting r${v.draft.revision}`}${v.accepted ? `  ${v.accepted.ref} (sha256 ${v.accepted.sha256.slice(0, 12)}…, ${v.accepted.by} ${v.accepted.at})` : '  not accepted'}${v.pendingProposals ? `  ${v.pendingProposals} proposal(s) pending` : ''}${v.rooms.length ? `  rooms: ${v.rooms.join(', ')}` : ''}`
+  const describe = (v: ReturnType<typeof mx.manifestView>, withText: boolean) => [
+    `Manifest ${v.id} "${v.title}": ${v.state === 'accepted' ? 'accepted, drafting closed' : 'drafting'}; draft revision ${v.draft.revision} (${v.draft.by}, ${v.draft.at}, sha256 ${v.draft.sha256.slice(0, 12)}…${v.draft.accepted ? ', the accepted text' : ''})`,
+    ...(v.page ? [`Page: ${v.page}`] : []),
+    ...(v.rooms.length ? [`Rooms: ${v.rooms.join(', ')}`] : []),
+    ...(v.wish ? [`Wish: ${v.wish.conversation ? `${v.wish.conversation}${v.wish.message ? ` #${v.wish.message}` : ''}` : `${v.wish.braindump}${v.wish.commit ? `@${v.wish.commit.slice(0, 12)}` : ''}`}`] : []),
+    ...v.proposals.filter(p => p.state === 'pending').map(p => `Pending proposal ${p.id} by ${p.by} on revision ${p.base}: ${p.note}`),
+    ...v.versions.map(x => `Accepted ${x.ref}: sha256 ${x.sha256}, ${x.bytes} bytes, by ${x.by} at ${x.at} (draft revision ${x.revision}; catalog ${x.catalog.path} at ${x.catalog.commit.slice(0, 12)})${x.raw ? ` — ${x.raw}` : ''}${x.reviewPolicy ? `; review policy ${x.reviewPolicy.ordinaryCycle} (${x.reviewPolicy.basis} by ${x.reviewPolicy.by}: "${x.reviewPolicy.clause}")${x.reviewPolicy.points.length ? `, reserved: ${x.reviewPolicy.points.map(p => p.id).join(', ')}` : ''}` : '; no review policy (cycles: unspecified)'}`),
+    ...(v.policy ? [`Draft review policy (accepted with the text): ${v.policy.policy.ordinaryCycle} ("${v.policy.policy.clause}")`] : []),
+    ...(withText ? ['', `--- draft revision ${v.draft.revision} ---`, v.draft.text] : []),
+  ].join('\n')
+  if (verb === 'list' || verb === undefined) {
+    const conv = c.opt('conversation') ?? (verb === undefined ? (await h.own())?.discussion ?? undefined : undefined)
+    const all = await mx.listManifests(h.area, conv ? { conversation: conv } : {})
+    const rows = all.map(r => mx.manifestSummary(r, vb))
+    c.out(rows.length ? rows.map(line).join('\n') : conv ? `Conversation ${conv} has no manifest. A new one: wfe manifest new --title <t> --conversation ${conv} --file <first draft>.` : 'No manifests.', { ...(conv ? { conversation: conv } : {}), manifests: rows })
+    return 0
+  }
+  if (verb === 'get') {
+    if (!target) throw c.usage('manifest get <id>@v<N>')
+    const { ref, text } = await mx.resolveManifest(await ctx(), target)
+    const out = c.opt('out')
+    if (out) { const { writeFile } = await import('node:fs/promises'); await writeFile(out, text); c.out(`Wrote ${mx.refName(ref)} (${ref.bytes} bytes, sha256 ${ref.sha256}) to ${out}.`, { ok: true, ...ref }); return 0 }
+    c.out(text.trimEnd(), { ...ref, text })
+    return 0
+  }
+  if (verb === 'show') {
+    if (!target) throw c.usage('manifest show <id> (wfe manifest list)')
+    const r = await mx.readManifest(h.area, target)
+    if (!r) {
+      const al = await mx.aliasOf(h.area, target)
+      const linked = (await mx.listManifests(h.area, { conversation: target })).map(x => x.id)
+      throw c.usage(`there is no manifest ${target}${al && 'manifests' in al ? `; conversation ${target} holds ${al.manifests.join(', ')}` : linked.length ? `; conversation ${target} holds ${linked.join(', ')}` : ''} (wfe manifest list)`)
+    }
+    c.out(describe(mx.manifestView(r, vb), !c.flag('no-text')), { manifest: mx.manifestView(r, vb) })
+    return 0
+  }
+  const o = await h.own()
+  const by = o?.agent ?? c.opt('by') ?? (await h.who())
+  if (!by) throw c.usage('say who writes: run it from your executing attempt, or give --by <agent>')
+  if (verb === 'new') {
+    const conv = c.opt('conversation') ?? o?.discussion ?? undefined
+    const wish = c.opt('wish')
+    const t = h.text({ optional: true })
+    const r = await mx.createManifest(h.area, { title: c.opt('title'), by, ...(c.opt('id') ? { id: c.opt('id') } : {}), ...(t ? { text: t } : {}), ...(conv ? { conversation: conv } : {}), ...(wish ? { wish: { ...(conv ? { conversation: conv } : {}), message: Number(wish.replace(/^#/, '')) } } : {}), ...(o ? { run: o.run } : {}) })
+    const v = mx.manifestView(r.record, vb)
+    c.out(`${r.created ? 'Created' : 'Already there:'} manifest ${v.id} "${v.title}", draft revision ${v.draft.revision}${conv ? `, in conversation ${conv}` : ''}.${v.page ? ` The person edits it at ${v.page} (link it in your reply).` : ''}`, { created: r.created, manifest: v })
+    return 0
+  }
+  if (!target) throw c.usage(`manifest ${verb ?? ''} <id> (wfe manifest list)`)
+  if (verb === 'link') {
+    const conv = c.opt('conversation') ?? o?.discussion
+    if (!conv) throw c.usage('manifest link <id> --conversation <c>')
+    const r = await mx.linkManifest(h.area, target, conv, by)
+    c.out(`Manifest ${target} is in conversation ${conv} too.`, { manifest: mx.manifestView(r, vb) })
+    return 0
+  }
+  if (verb === 'title') {
+    const r = await mx.renameManifest(h.area, target, c.opt('title'), by)
+    c.out(`Manifest ${target} is titled "${r.title}" (its id and versions are unchanged).`, { manifest: mx.manifestView(r, vb) })
+    return 0
+  }
+  if (verb === 'propose') {
+    const base = Number(c.opt('base'))
+    if (!Number.isInteger(base)) throw c.usage(`manifest propose ${target} --base <the revision you read> (wfe manifest show ${target})`)
+    const note = c.opt('note')
+    if (!note?.trim()) throw c.usage('--note <what changed and why> is required')
+    const r = await mx.proposeDraft(h.area, target, { text: h.text(), base, by, note, ...(o ? { run: o.run } : {}) })
+    c.out(r.applied ? `Revised the draft of ${target} "${r.record.title}": now revision ${r.record.draft.revision}.` : `The draft of ${target} moved on (now revision ${r.record.draft.revision}, by ${r.record.draft.by}): your revision is kept as proposal ${r.proposal!.id}, which the person sees against the current text and applies or dismisses. Say so in your reply.`, { applied: r.applied, proposal: r.proposal ?? null, manifest: mx.manifestView(r.record, vb) })
+    return 0
+  }
+  if (verb === 'withdraw') {
+    const id = c.opt('proposal')
+    if (!id) throw c.usage(`manifest withdraw ${target} --proposal <p-…>: your own pending proposal`)
+    const r = await mx.dismissProposal(h.area, target, id, by, { own: true })
+    c.out(`Withdrew proposal ${id} of ${target}; the page no longer offers it.`, { manifest: mx.manifestView(r, vb) })
+    return 0
+  }
+  if (verb === 'policy') {
+    const { readFileSync } = await import('node:fs')
+    const f = c.opt('file')
+    const policy = c.flag('clear') ? null : f ? JSON.parse(readFileSync(f === '-' ? 0 : f, 'utf8')) as unknown : undefined
+    if (policy === undefined) throw c.usage(`manifest policy ${target} --file <json|-> (or --clear)`)
+    const m = /^([a-z0-9][a-z0-9-]{0,47})@v?(\d+)$/.exec(target)
+    if (m) {
+      const r = await mx.bindPolicy(await ctx(), m[1]!, Number(m[2]), { policy, by })
+      const p = r.version.reviewPolicy!
+      c.out(`${r.duplicate ? 'Already bound:' : 'Bound to'} ${m[1]}@v${m[2]}: ordinary cycle ${p.ordinaryCycle} ("${p.clause}")${p.points.length ? `; reserved for the person: ${p.points.map(x => x.id).join(', ')}` : ''}. Cycles claimed from now on carry it.`, { duplicate: r.duplicate, version: r.version, manifest: mx.manifestView(r.record, vb) })
+      return 0
+    }
+    const r = await mx.setDraftPolicy(h.area, target, { policy, by })
+    c.out(r.policy ? `The draft of ${target} carries review policy ${r.policy.policy.ordinaryCycle} ("${r.policy.policy.clause}"); the person sees it on the page and accepts it with the text.` : `The draft of ${target} carries no review policy.`, { manifest: mx.manifestView(r, vb) })
+    return 0
+  }
+  throw c.usage('manifest list|show|new|link|title|propose|withdraw|get|policy (wfe manifest help)')
 }

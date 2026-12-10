@@ -110,24 +110,27 @@ export class Watcher {
   // manifest (a copy being created, damaged or gone changes what is shown);
   // the project tree's folder of the same run is a snapshot and not watched.
   private async runs(prev: Snapshot | null, next: Snapshot, ws: Workspace) {
+    // Every run folder is a candidate; the MAX_RUNS whose run.json changed last are watched (failure_farming p3:
+    // the first 500 by name left warden's newer runs unwatched).
+    const cands: { key: string; dir: string; extra: string[] }[] = []
     const seen = new Set<string>()
-    let count = 0
     for (const c of await listCopies(ws)) {
-      if (count++ >= MAX_RUNS) return
       const key = `${c.ref.workflow}/${c.ref.run}`
       seen.add(key)
-      await this.runFolder(prev, next, key, c.manifest?.record === 'durable' ? recordFolderOf(c.dir, c.ref) : join(c.tree, runFolder(c.ref)), [`copy.json ${await sigOf(join(c.dir, 'copy.json'))}`])
+      cands.push({ key, dir: c.manifest?.record === 'durable' ? recordFolderOf(c.dir, c.ref) : join(c.tree, runFolder(c.ref)), extra: [`copy.json ${await sigOf(join(c.dir, 'copy.json'))}`] })
     }
     const runsDir = await inside(ws.root, 'devdocs/runs')
     const tops = (await readdir(runsDir, { withFileTypes: true }).catch(() => [])).filter(d => d.isDirectory() && ID_PATTERN.test(d.name)).map(d => d.name).sort()
     for (const wf of tops) {
       const runs = (await readdir(join(runsDir, wf), { withFileTypes: true }).catch(() => [])).filter(d => d.isDirectory() && RUN_ID.test(d.name)).map(d => d.name).sort()
-      for (const run of runs) {
-        if (seen.has(`${wf}/${run}`)) continue
-        if (count++ >= MAX_RUNS) return
-        await this.runFolder(prev, next, `${wf}/${run}`, join(runsDir, wf, run))
-      }
+      for (const run of runs) if (!seen.has(`${wf}/${run}`)) cands.push({ key: `${wf}/${run}`, dir: join(runsDir, wf, run), extra: [] })
     }
+    let chosen = cands
+    if (cands.length > MAX_RUNS) {
+      const times = await Promise.all(cands.map(c => stat(join(c.dir, 'run.json')).then(s => s.mtimeMs, () => 0)))
+      chosen = cands.map((c, i) => ({ c, t: times[i] })).sort((a, b) => b.t - a.t).slice(0, MAX_RUNS).map(x => x.c)
+    }
+    for (const c of chosen) await this.runFolder(prev, next, c.key, c.dir, c.extra)
   }
 
   private async runFolder(prev: Snapshot | null, next: Snapshot, key: string, dir: string, extra: string[] = []) {

@@ -100,7 +100,27 @@ export function loadPeerConfig(area: string): { config: PeerConfig } | { disable
   const r = parsePeerConfig(raw, selfInstance(area))
   if ('problems' in r) return { problems: r.problems.map(p => `${file}: ${p}`) }
   if (!r.config.viewBase) r.config.viewBase = editorBase(area)
+  for (const peer of r.config.peers) {
+    if (peer.acceptCreated) peer.accept = [...new Set([...peer.accept, ...createdTargets(area)])]
+    if (peer.requestOffered) peer.request = [...new Set([...peer.request, ...offeredTargets(area, peer.instance)])]
+  }
   return r
+}
+
+// cluster_building p2 (docs/peers.md *Authorization*): what the two defaults
+// cover, read from the cluster caches (server/cluster.ts) so every check of
+// `accept` and `request` sees one list. Only projects in state `created`.
+type CachedAd = { projects?: { id: string; state: string; workflows?: { id: string }[] }[]; offers?: { project: string; workflow: string; problem: string | null; requests: boolean | null }[] }
+const readCache = <T>(file: string): T | null => { try { return JSON.parse(readFileSync(file, 'utf8')) as T } catch { return null } }
+export function createdTargets(area: string): string[] {
+  const ad = readCache<{ ad: CachedAd }>(join(area, '.local', 'cluster', 'advertisement.json'))?.ad
+  return (ad?.projects ?? []).filter(p => p.state === 'created').flatMap(p => (p.workflows ?? []).map(w => `${p.id}/${w.id}`)).sort()
+}
+export function offeredTargets(area: string, instance: string): string[] {
+  const ad = readCache<Record<string, { ad: CachedAd | null }>>(join(area, '.local', 'cluster', 'members.json'))?.[instance]?.ad
+  if (!ad) return []
+  const created = new Set((ad.projects ?? []).filter(p => p.state === 'created').map(p => p.id))
+  return (ad.offers ?? []).filter(o => created.has(o.project) && !o.problem && o.requests !== false).map(o => `${o.project}/${o.workflow}`).sort()
 }
 
 export function needPeerConfig(area: string): PeerConfig {
@@ -849,7 +869,7 @@ export class PeerStore {
     const space = await runSpace(ws, ref)
     const child = (await readRun(space, ref)).record
     if (!child) throw new Error(`the run ${runKey(ref)} cannot be read after its creation`)
-    if (!child.cancelled && child.control.attempts === 0) exec.enqueue(ws.reg.id, ref, 'start', `peer:${e.request}`, `start: a request from ${peer.label} (agdev link ${e.request})`)
+    if (!child.cancelled && child.control.attempts === 0) exec.enqueue(ws.reg.id, ref, 'start', `peer:${e.request}`, `start: a request from ${peer.label} (agdev link ${e.request})`, exec.nodeOf(child))
     const uid = uidOf(child)
     const url = this.viewOf(cfg, ws.reg.id, ref)
     const a = envelope('accepted', { id: `${e.request}:accepted`, from: cfg.self, to: peer.instance, request: e.request, body: { run: { uid, project: child.project, workflow: child.workflow, run: child.run, created: child.created, url }, capabilities: [...CAPABILITIES] } })
@@ -858,6 +878,27 @@ export class PeerStore {
       this.queue({ id: a.id, peer: peer.instance, request: e.request, type: 'accepted', envelope: a }, true)
     })
     return { state: 'done', note: `${e.request} from ${peer.label}: run ${child.project} ${runKey(ref)} (${uid}), start queued` }
+  }
+
+  // workflow_oriented p3: the run another installation's request was given was handed back here and
+  // the request made again in another workflow (server/handBack.ts): the request's run is that new
+  // run from now on, and the requester is told with a waking `handed-back` fact naming it.
+  async handedBack(request: string, from: RunRecord, to: RunRecord, workspace: string, text: string): Promise<string> {
+    const c = loadPeerConfig(this.ctx.area)
+    if (!('config' in c)) throw new Error('disabled' in c ? c.disabled : c.problems.join('; '))
+    const cfg = c.config
+    const row = this.one<InboundRow>('SELECT * FROM inbound WHERE request = ?', request)
+    if (!row) throw new Error(`no request ${request} was received here`)
+    if (row.run_uid !== uidOf(from) && row.run_uid !== uidOf(to)) throw new Error(`request ${request} is bound to ${row.run_uid}, not ${uidOf(from)}`)
+    const ref = { workflow: to.workflow, run: to.run }
+    this.run('UPDATE inbound SET workspace = ?, run_workflow = ?, run = ?, run_uid = ?, relayed = 0, updated = ? WHERE request = ?', workspace, to.workflow, to.run, uidOf(to), this.now(), request)
+    const receipt = `delegation:${row.delegation}:handed-back:${to.workflow}.${to.run}`
+    if (this.one('SELECT 1 FROM outbox WHERE id = ?', receipt)) return `${request}: already told`
+    const url = this.viewOf(cfg, workspace, ref)
+    const event = { type: 'handed-back', child: { seq: from.seq, at: this.now(), by: 'wfe' }, text, next: { uid: uidOf(to), workspace: `peer:${cfg.self}`, project: to.project, workflow: to.workflow, run: to.run, created: to.created, instance: cfg.self, ...(url ? { url } : {}) } }
+    const m = envelope('event', { id: receipt, from: cfg.self, to: row.peer, request, body: { receipt, event: event as never } })
+    this.queue({ id: m.id, peer: row.peer, request, type: 'event', envelope: m })
+    return `${request}: handed-back queued for ${row.peer}`
   }
 
   private viewOf(cfg: PeerConfig, ws: string, ref: RunRef): string | null {
@@ -959,7 +1000,7 @@ export class PeerStore {
       if (done) return receipt('refused', 'run-completed', `${child.project} ${runKey(ref)} is completed; an answer is not applied to a completed run`, null)
       try {
         const r = at(child) ? { record: child } : await runOp(space, ref, { op: 'question.answer', question: e.body.question, text: e.body.text, from: e.body.from, delegation: { uid: ib.delegation, answer: e.body.answer }, receipt: rc } as never, ctx)
-        await exec.afterAnswer(ws, ref, e.body.question)
+        await exec.continue(ws, ref)
         return receipt('applied', null, `answer to ${e.body.question} recorded`, at(r.record)?.seq ?? null)
       } catch (err) { return refusal(err) }
     }
@@ -969,7 +1010,7 @@ export class PeerStore {
         const r = at(child) ? { record: child } : await runOp(space, ref, { op: 'instruction.receive', text: e.body.text, from: e.body.from, receipt: rc } as never, ctx)
         const h = at(r.record)
         const id = h?.change.instruction?.[1]
-        if (id) await exec.afterInstruction(ws, ref, id)
+        await exec.continue(ws, ref)
         return receipt('applied', null, `recorded as instruction ${id ?? '?'}`, h?.seq ?? null)
       } catch (err) { return refusal(err) }
     }
@@ -986,7 +1027,7 @@ export class PeerStore {
       const r = at(child) ? { record: child } : await runOp(space, ref, { op: 'correction.receive', delegation: { uid: ib.delegation, revision: e.body.revision }, result: { seq: e.body.result.seq }, text: e.body.instruction, reason: e.body.reason, from: e.body.from, receipt: rc } as never, ctx)
       const h = at(r.record)
       const id = h?.change.correction?.[1]
-      if (id) await exec.afterCorrection(ws, ref, id)
+      await exec.continue(ws, ref)
       return receipt('applied', null, `recorded as correction ${id ?? '?'}; the run is open for it again`, h?.seq ?? null)
     } catch (err) { return refusal(err) }
   }
@@ -1000,9 +1041,13 @@ export class PeerStore {
       try {
         const { space, child } = await this.inboundRun(row)
         if (child.seq <= row.relayed) continue
-        for (const f of childFacts(row.delegation, child, row.relayed)) {
+        // workflow_oriented p3: a run made by a hand-back has its own receipts (its seqs start again).
+        for (const f of childFacts(row.delegation, child, row.relayed, child.input.handedBackFrom ? `${child.workflow}.${child.run}` : undefined)) {
           if (this.one('SELECT 1 FROM outbox WHERE id = ?', f.receipt)) continue
           const event: Record<string, unknown> = f.event.type === 'completed' ? { ...f.event, manifest: await this.remoteManifest(cfg, space, child, row) } : { ...f.event }
+          // cluster_building p3: the parent cannot resolve a presentation served
+          // here; a question about one carries its address on this host.
+          if (f.event.type === 'question' && f.event.presentation) event.text = `${String(event.text ?? '')}${await this.presentedAt(cfg, row, child, f.event.presentation.id)}`
           const m = envelope('event', { id: f.receipt, from: cfg.self, to: row.peer, request: row.request, body: { receipt: f.receipt, event } })
           const size = PeerStore.wire(m).length
           if (size > MAX_MESSAGE) { notes.push(...this.oversize(cfg, row, m, size)); continue }
@@ -1017,6 +1062,23 @@ export class PeerStore {
       }
     }
     return notes
+  }
+
+  // Where a person opens a presentation of this run from another
+  // installation: its served address when it is reachable (present.json
+  // publicBase), else the run's view here.
+  private async presentedAt(cfg: PeerConfig, row: InboundRow, child: RunRecord, id: string): Promise<string> {
+    const name = localIdentity(this.ctx.area, cfg).name ?? cfg.self
+    const p = child.presentations?.[id]
+    let addr: { url: string; local: boolean } | null = null
+    try {
+      const { presenterOf } = await import('./present.ts')
+      const pr = presenterOf(this.ctx.area, this.ctx.registryFile)
+      try { addr = p?.instance && pr ? await pr.address(p.instance) : null } finally { pr?.close() }
+    } catch { addr = null }
+    if (addr && !addr.local) return `\n\nPresented at ${addr.url} (presentation ${id}, served by ${name}; open it from a browser on the LAN).`
+    const view = row.workspace && row.run_workflow && row.run ? this.viewOf(cfg, row.workspace, { workflow: row.run_workflow, run: row.run }) : null
+    return `\n\nPresentation ${id} is served by ${name}${view ? `: open it from the run's page ${view}` : ''}.`
   }
 
   // A fact too large for one message: kept (outbox state `oversize`, the
@@ -1056,7 +1118,8 @@ export class PeerStore {
       id: o.id, ref: o.ref, manifest: o.digest, count: o.count, bytes: o.bytes, title: o.title, candidate: o.candidate, at: o.published.at,
       producer: { instance: cfg.self, project: child.project, workflow: child.workflow, run: uidOf(child) },
     }))
-    const full = { ...body, remote: { instance: cfg.self, run: uidOf(child), url, repository, commit, published, integrated: !!child.integrations?.length, outputs } }
+    const shared = child.definition.workflows[child.definition.root]?.shared
+    const full = { ...body, remote: { instance: cfg.self, run: uidOf(child), url, repository, commit, published, integrated: !!child.integrations?.length, outputs, ...(shared ? { shared: structuredClone(shared) } : {}) } }
     return { digest: `sha256:${sha256(canonicalJson(full))}`, ...full }
   }
 

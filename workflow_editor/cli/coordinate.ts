@@ -124,6 +124,11 @@ export async function coordinateCommand(c: CoordinateCli): Promise<number> {
       case 'view': {
         const v = await x.coordinationView()
         const lines: string[] = [`Coordination view ${v.observedAt}${v.configured ? ` (coordination runs: ${v.coordination!.workspace} ${v.coordination!.workflow} on ${v.coordination!.worker}/${v.coordination!.lane})` : ' — not configured: every job is admitted as queued'}`]
+        if (v.configured) {
+          const a = v.coordination!.admit
+          const rules = [a?.workflows.length ? `workflows ${a.workflows.join(', ')}` : '', a?.idle ? 'idle (a job whose worker holds no ordinary attempt and nothing else admitted, available, open, not degraded)' : ''].filter(Boolean)
+          lines.push(rules.length ? `Admission by rule (workers.json coordination.admit; decisions by "rule"): ${rules.join('; ')}. Everything else awaits warden.` : 'Admission by rule: none. Every job without a standing decision awaits warden.')
+        }
         if (v.turn) lines.push(`Turn ${v.turn.id} open since ${v.turn.since}: ${v.turn.run ?? '(creating)'}${v.turn.attempt ? `, attempt ${v.turn.attempt}` : ''}`)
         if (v.stalled) lines.push(`STALLED: ${v.stalled.failures} turns ended without a decision since ${v.stalled.since} (last: ${v.stalled.last}); the next automatic turn waits until ${v.stalled.until}; wfe coordinate wake opens one now`)
         if (v.needs.yes) lines.push(`Needs a decision: ${v.needs.why.join('; ')}`)
@@ -131,6 +136,8 @@ export async function coordinateCommand(c: CoordinateCli): Promise<number> {
           const load = w.load ? [w.load.cpus ? `${w.load.cpus} cpus` : '', w.load.load1 !== undefined ? `load ${w.load.load1}${w.load.load5 !== undefined ? `/${w.load.load5}` : ''}` : '', w.load.memFreeMB !== undefined ? `mem free ${Math.round(w.load.memFreeMB / 1024 * 10) / 10}/${w.load.memTotalMB ? Math.round(w.load.memTotalMB / 1024 * 10) / 10 : '?'} GB` : '', ...(w.load.gpu ?? []).map(g => `gpu ${g.name ?? ''} ${g.memUsedMB ?? '?'}/${g.memTotalMB ?? '?'} MB ${g.utilPercent ?? '?'}%`), `measured ${w.load.at}`].filter(Boolean).join(', ') : 'load: not measured'
           lines.push('', `Worker ${w.id} (${w.label})${w.default ? ', default' : ''}${w.coordination ? ', coordination' : ''}: ${w.state}${w.ageSeconds !== null ? ` (heard ${w.ageSeconds} s ago)` : ''}; ${load}${w.profiles ? `; profiles ${w.profiles.join(', ')}` : ''}`)
           for (const [k, val] of Object.entries(w.host ?? {})) lines.push(`    ${k}: ${val}`)
+          // Project services the node runs from each project's main (docs/services.md): already there, not a run's to start.
+          for (const sv of w.services ?? []) lines.push(`    service ${sv.project}/${sv.service}${sv.trial ? ` (trial ${sv.trial})` : ''}: ${sv.state}${sv.commit ? ` at ${sv.commit.slice(0, 7)}` : ''}${sv.detail ? ` (${sv.detail.slice(0, 160)})` : ''}`)
           if (!w.attempts.length) lines.push('  no open attempt')
           for (const a of w.attempts) lines.push(`  attempt ${a.attempt} ${a.workspace} ${a.workflow}/${a.run}${a.coordination ? ' (coordination)' : ''} [${a.lane}] since ${a.began}${a.stopRequested ? ', STOP requested' : ''}${a.decision ? `, decision ${a.decision}` : ''}`,
             `    doing: ${a.active.join(', ') || '(between nodes)'}${a.progress ? `; last ${a.progress.op} ${a.progress.at}${a.progress.text ? `: ${a.progress.text.slice(0, 120)}` : ''}` : ''}${a.logLast ? `; log ${a.logLast}` : ''}`,

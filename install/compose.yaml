@@ -49,7 +49,11 @@ services:
       - "${AGDEV_BIND:-0.0.0.0}:${AGDEV_WEB_PORT:?}:8080"
     volumes:
       - ./web/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      # Folders, not their pointers: a release switch on the host (current -> releases/<commit>) is served at once.
+      # agdevctl creates them with the core account as owner before the first start.
       - ${AGDEV_DATA:?}/area/hangout:/agdev/hangout:ro
+      - ${AGDEV_DATA:?}/area/editor-page:/agdev/editor-page:ro
+      - ${AGDEV_DATA:?}/area/local-views:/agdev/local-views:ro
     labels:
       agdev.instance: ${AGDEV_INSTANCE_ID}
 

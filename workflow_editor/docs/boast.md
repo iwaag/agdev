@@ -44,6 +44,28 @@ serves the page and what a page can use in the browser. Code:
   checked through `realpath`. Leaving the folder is 403.
 - A submodule mounted under `boast/` is read at the commit the root pins.
 
+## Buttons that start something
+
+The page is committed content in a sandbox: it cannot start a program, it
+can only ask one that already runs (a helper on some node). That helper is a
+**project service** ([services.md](services.md)): declared in
+`project.yaml`, run by its node from the project's `main` and restarted when
+`main` moves, so the page and what its buttons start are the same revision.
+A helper started by hand or left behind by a run from its copy keeps serving
+that run's code (fixes/project-services: particlelives' buttons started the
+launcher of an earlier run for a day).
+
+**Finding the service** (expo p1 ex2): the page writes no host or port. It
+reads the core's services listing, which answers any origin:
+`GET <core>/api/services?project=<p>`, where `<core>` is the page's own
+address up to `api/boast/` (`location.href.split('/api/boast/')[0]`); the
+entry of the service it needs carries `url` (where it answers) and `status`.
+The service sends `Access-Control-Allow-Origin: *` and answers `OPTIONS`
+(signaller's schedule service and curator's expo service do), and takes the
+actor in the request body: the page cannot know who is at the browser. A page
+shown elsewhere (a run's presentation) has no `api/boast/` in its address
+and should show itself read-only.
+
 ## Browser capabilities
 
 Every content response carries

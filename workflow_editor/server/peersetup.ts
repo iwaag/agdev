@@ -17,6 +17,8 @@ export interface PeerChange {
   replaceParent?: string
   // cluster_teamwork p2/p4: where its WFE API is, its work and management credential files.
   endpoint?: string; credential?: string | null; manageCredential?: string | null
+  // cluster_building p2: the two stated defaults (docs/peers.md *Authorization*).
+  acceptCreated?: boolean; requestOffered?: boolean
 }
 
 const file = (area: string) => join(area, 'peers.json')
@@ -69,8 +71,9 @@ export function applyChange(raw: Raw, c: PeerChange): string[] {
     p![field] = c[k] as unknown
     if (JSON.stringify(c[k]) !== before) notes.push(`${c.instance}.${field}: ${before} → ${JSON.stringify(c[k])}`)
   }
-  set('label'); set('parentage'); set('accept'); set('request'); set('grant'); set('manage'); set('endpoint'); set('credential'); set('manageCredential')
+  set('label'); set('parentage'); set('accept'); set('request'); set('grant'); set('manage'); set('endpoint'); set('credential'); set('manageCredential'); set('acceptCreated'); set('requestOffered')
   for (const k of ['credential', 'manageCredential'] as const) if (p[k] === null) delete p[k]
+  for (const k of ['acceptCreated', 'requestOffered'] as const) if (p[k] === false) delete p[k]
   // Administrative access that the new parentage no longer allows is removed, said so.
   const parentage = p.parentage as Parentage
   const grant = (p.grant ?? []) as AdminAccess[], manage = (p.manage ?? []) as AdminAccess[]

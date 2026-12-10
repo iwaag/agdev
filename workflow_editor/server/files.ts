@@ -55,7 +55,7 @@ export async function readTextOrNull(path: string): Promise<string | null> {
 // Writes a temporary file next to the target, flushes it, and renames it over
 // the target. Readers see the old or the new file, never a partial one. This
 // is about integrity, not about simultaneous writers.
-export async function atomicWrite(target: string, text: string): Promise<void> {
+export async function atomicWrite(target: string, text: string | Uint8Array): Promise<void> {
   const tmp = join(dirname(target), `.${basename(target)}.${randomUUID().slice(0, 8)}.tmp`)
   const fh = await open(tmp, 'wx')
   try {

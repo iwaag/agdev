@@ -244,14 +244,14 @@ export class PublishedWorkspace extends Workspace {
     return d ? { path: `${d.repository}@${d.commit.slice(0, 10)}:${WORKFLOWS_DIR}`, exists: true } : { path: WORKFLOWS_DIR, exists: false, reason: this.r.defsProblem ?? `${WORKFLOWS_DIR} does not exist at this revision` }
   }
 
-  override async workflowFiles(): Promise<string[]> {
+  override async ownWorkflowFiles(): Promise<string[]> {
     const d = this.r.defs
     const files = d ? parseLsTree((await git(d.dir, ['ls-tree', '-z', d.commit, '--', `${d.inner}/`])).stdout)
       .filter(e => e.type === 'blob').map(e => e.path.split('/').pop()!).filter(f => WORKFLOW_FILE.test(f)) : []
     return [...new Set([...files, ...(this.overlay ? [this.overlay.file] : [])])].sort()
   }
 
-  override async readWorkflowFile(file: string): Promise<{ text: string | null; workflow?: Workflow; problem?: FileProblem }> {
+  override async readOwnWorkflowFileRaw(file: string): Promise<{ text: string | null; workflow?: Workflow; problem?: FileProblem }> {
     if (!WORKFLOW_FILE.test(file)) throw new RequestError(400, `invalid workflow file name "${file}"`)
     if (this.overlay?.file === file) {
       const p = parseWorkflow(this.overlay.text)

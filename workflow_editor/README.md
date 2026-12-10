@@ -10,6 +10,16 @@ to register or execute anything on its source, its releases or its control
 data. Its early history was kept in earlier repositories, which are retired and
 not published.
 
+**The browser UI is a separate project (purify_agdev p2).** This package is the
+service (HTTP API), the CLI (`wfe`) and the browser contract (`shared/client.ts`,
+exported by `scripts/client-surface.ts`, [docs/client-contract.md](docs/client-contract.md)).
+The editor page and the embeddable graph are the managed project `agdevgui`
+(`pj-agdevgui`), which fills the installation's `editor-page` role
+([docs/summon.md](docs/summon.md#roles)) and is served by the web origin at `/wfe/`.
+The descriptions of pages, views and `src/` modules below are that project's
+behaviour, kept here as the history of the features; its own README is current.
+An installation without the role runs everything from the CLI and the API.
+
 **The service in use is an installed release, never a source tree.** A
 release is built from one agdev commit, checked, and only then made
 current. Deployment verifies that the service and launcher report that release.
@@ -40,7 +50,8 @@ for whoever chooses to work in one (`wfe workspace status|sync`).
 | `shared/` | Models, validation, canonicalization and digests; `compile.ts`, the effective execution graph of a documentation policy (p5); `run.ts`, the run reducer (service, CLI and browser); p13: `context.ts`, the scoped-context model (bundles, rendering, differences) |
 | `server/` | Local service: YAML round-trip, Git inspection, file persistence, watching, project creation and registration; `runs.ts`, run folders and operations; p9: `runspace.ts` (each run's own working copy, the resolver, allocation, the index), `integrate.ts` (accepted results into shared branches), `reversal.ts` (what undoing a run involves), `migrate.ts` (pre-p9 runs into copies); observer p3: `observe.ts` (the read-only observation for monitors); project_migration p4: `access.ts` (reading any managed project, docs/access.md); improve_wfrun p1: `published.ts` (a project's published source and its read-only view), `workspaceSync.ts` (the workspace's relation to it, fast-forward sync); p13: `context.ts` (the scoped-context resolver), `contextStore.ts` (local context blocks — p14 — with revisions, evidence and details; snapshots), `contextView.ts` (the matrix and a run's used-versus-next view), docs/context.md; p12: `boast.ts` (a project's `boast/index.html`, served by commit or from a working tree, docs/boast.md) and `staticServe.ts` (media types, byte ranges) |
 | `cli/wfe.ts`, `cli/run.ts` | `wfe`, the command-line surface over the same modules (`wfe help`, `wfe run help`) |
-| `src/` | Browser UI (TypeScript, Vite, DOM cards and SVG edges) |
+| `shared/client.ts`, `shared/views/` | The browser contract: the declarations and pure functions a browser client uses, and the response types of the HTTP API (purify_agdev p1, [docs/client-contract.md](docs/client-contract.md)); `scripts/client-surface.ts` checks and exports it |
+| `src/` | (moved) The browser UI is the project `agdevgui` (purify_agdev p2) |
 | `examples/` | Synthetic project and workflow files for the local fixture |
 | `scripts/seed.ts` | Builds the local fixture repositories and workspaces |
 
@@ -137,7 +148,8 @@ for talking with the project agents; workflow_editor p15).
   (`summonplans/<name>.yaml`, `ag.summonplan.v1`) say which projects make them
   concrete, from which Git URL at which commit, filling which roles. `wfe catalog`,
   `api/catalog`, the **Catalog** page (`#/catalog`) and each project's "Why this project
-  exists". [docs/mycatalog.md](docs/mycatalog.md).
+  exists". [docs/mycatalog.md](docs/mycatalog.md). The catalog also holds the shared workflows and
+  fragments (`workflows/`, [docs/shared-workflows.md](docs/shared-workflows.md)).
 
 ### Execution by autolab
 
@@ -164,26 +176,18 @@ workspaces is `registry.json` there; it is machine-specific and never tracked.
 Local file transport for submodules is enabled per command
 (`-c protocol.file.allow=always`), not in any Git config file.
 
-## Start the editor
-
-Development (two processes):
+## Start the service
 
 ```sh
-npm run service   # local service on http://127.0.0.1:8095
-npm run dev       # Vite on http://127.0.0.1:5175, proxying /api
+npm run service   # the API on http://127.0.0.1:8095 (the fixture's registry)
 ```
 
-Single process, serving the production build:
-
-```sh
-npm start         # builds, then serves UI and API on http://127.0.0.1:8095
-```
-
-The page opens on the projects list (`#/`). The service reads the registry it
-is given (`--registry <file>` or `WFE_REGISTRY`, required; the npm scripts give
-the fixture's `../.local/wfe-fixture/registry.json`; `--area`, `--port`,
-`--poll-ms` (definitions, default 1000), `--git-poll-ms` (Git state, default 3000)). `wfe serve` builds the UI and starts the service for the
-registry it is given.
+The service reads the registry it is given (`--registry <file>` or `WFE_REGISTRY`, required;
+`npm run service` gives the fixture's `../.local/wfe-fixture/registry.json`; `--area`, `--port`,
+`--poll-ms` (definitions, default 1000), `--git-poll-ms` (Git state, default 3000)). `wfe serve`
+starts it for the registry it is given. It serves `/api/…` only; `GET /` says where the page is.
+The page for development is agdevgui's dev server (`npm run dev` in its `editor/`, with
+`WFE_ORIGIN` naming this service).
 
 The service binds to every interface (`--bind`, default `0.0.0.0`) and
 answers to any host name, so it is reached from the LAN under any of the
@@ -254,6 +258,7 @@ node cli/wfe.ts help          # from the checkout (or: npm run wfe -- help)
 | `create`, `register`, `list`, `status` | projects, workspaces, Git state |
 | `add-repo` | `git submodule add`, as the project view does |
 | `workflow new`, `validate`, `approve`, `arrange` | workflows: template, validation, approvals, auto-arrange |
+| `workflow shared list|show|materialize|put|adopt`, `workflow basics` | shared workflows and fragments of the owner's catalog (docs/shared-workflows.md) |
 | `run create`, `list`, `show`, `check`, `access`, `start`, `complete`, `ask`, `answer`, … | workflow runs (docs/runs.md) |
 | `present register|start|status|stop|reconcile` | presentations of a run's result (docs/presentations.md) |
 | `share list|resolve|ls|verify`, `run input|inputs|publish|outputs` | shared areas: large inputs and outputs outside Git, by `shared://` reference and manifest (docs/shares.md) |
@@ -359,14 +364,15 @@ one of them is refused. Refusals carry the field they concern
 by re-renders, so a background reload or a switch keeps the text, the open
 state and the keyboard.
 
-**freework (p8/ex2).** Every project has the basic workflow *Free work*: a
+**freework (p8/ex2; general_workflow p1).** Every project has the basic workflow *Free work*: a
 talk with the person followed by the built-in `workflow__talk`, which adds
-and presents actual work nodes for agreement before substantive execution, and ends with a final report (docs/contract.md,
-*Basic workflows*; docs/adjustments.md, *Growing a run's work*). New projects
-get it at creation; existing ones with `wfe workflow basics --all --dry-run`,
-then without `--dry-run` (`--commit --push` to publish the file). It is
-chosen in the request form like any workflow; the Create workflow form
-offers it as the template *Free work* under another id.
+and presents actual work nodes for agreement before substantive execution (usually the fragment
+`standard-work` at its placeholder), and ends with a final report (docs/contract.md,
+*Basic workflows*). It is a **shared workflow** of the owner's catalog
+(`workflows/freework.yaml`), listed in every project as `shared:freework`, read-only, and
+materialized for the project when a run is created; fragments (`workflows/fragments/`) are put
+into runs with `wfe run adjust --fragment`. `wfe workflow shared …`, [docs/shared-workflows.md](docs/shared-workflows.md).
+The Create workflow form offers it as the template *Free work* under another id.
 
 **Documentation settings (p8/ex2).** Besides `default` (plan talk, a report
 per step, final report) and `manual` (none), a workflow can be `custom`:
@@ -437,14 +443,14 @@ to date in place, so whatever arrives never interrupts typing or reading:
   update only the live pill and banners. The canvas is drawn again only when
   its graph, states or selection change.
 
-## Build
+## Check
 
 ```sh
-npm run build   # type check (tsc) and the production builds (app and embed)
+npm run check   # type check (tsc): server, CLI, shared/ (the browser contract) and scripts
 ```
 
-This is the build a release runs (`scripts/wfe-release.sh`). The package has
-no automated test suites.
+This is what a coordinator's release runs (`scripts/wfe-release.sh`); a worker's release installs
+the runtime dependencies only. There is no browser build. The package has no automated test suites.
 
 ## Not in p1
 

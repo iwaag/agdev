@@ -7,7 +7,6 @@
 //     .agdev/                    agdev's state (stateRoot)
 //       workspace.json           the layout marker: schema, provisioning state
 //       runs/<wf>/<run>/         run envelopes (runspace.ts)
-//       retention/               retained-commit stores (retention.ts)
 //     <project-chosen entries>   local resources the project declares or keeps
 //
 // `source`, `.agdev` and `published` are reserved at a workspace root

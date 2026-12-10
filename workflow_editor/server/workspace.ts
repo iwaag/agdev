@@ -18,6 +18,7 @@ import type { Registration } from './registry.ts'
 import { sourceRootOf, stateRootOf } from './layout.ts'
 import { devdocsInfo, type DevdocsInfo } from './devdocs.ts'
 import { templateIds, workflowFromTemplate } from './templates.ts'
+import { sharedIdOf } from '../shared/sharedWorkflow.ts'
 import { newProjectText, newWorkflowText, parseProject, parseWorkflow, renderProject, renderWorkflow } from './yamlDoc.ts'
 
 export const WORKFLOWS_DIR = 'devdocs/workflows'
@@ -72,7 +73,7 @@ export class Workspace {
   // the repository of the tree that snapshots it); treeless, this workspace is
   // rooted at that record because the run has no usable tree.
   // better_git_strategy p1: `dir`, the run envelope (<workspace>/.agdev/runs/<wf>/<run>).
-  readonly copyOf?: { shared: Workspace; ref: { workflow: string; run: string }; dir?: string; recordRoot?: string; owner?: string; treeless?: boolean }
+  readonly copyOf?: { shared: Workspace; ref: { workflow: string; run: string }; dir?: string; recordRoot?: string; owner?: string; treeless?: boolean; copyless?: boolean; deleted?: import('./discard.ts').Tombstone }
   constructor(reg: Registration, copyOf?: Workspace['copyOf']) { this.reg = reg; this.copyOf = copyOf }
   // The other registered projects' workflows (p10: delegate targets), when
   // the caller knows the registry (the service, the CLI).
@@ -247,9 +248,11 @@ export class Workspace {
     if (this.copyOf?.treeless) return this.copyOf.shared.readProject()
     const text = await readTextOrNull(await inside(this.root, 'project.yaml'))
     if (text === null) return { text, problem: { kind: 'missing', message: 'project.yaml does not exist' } }
-    const parsed = parseProject(text)
+    // Parsed once per text (smoother_wfe p2); every caller gets its own copy.
+    let parsed = projectParses.get(text)
+    if (!parsed) { parsed = parseProject(text); if (projectParses.size > 500) projectParses.clear(); projectParses.set(text, parsed) }
     if (!parsed.ok) return { text, problem: parsed.problem }
-    return { text, project: parsed.model }
+    return { text, project: structuredClone(parsed.model) }
   }
 
   async projectResponse(): Promise<ProjectResponse> {
@@ -297,13 +300,48 @@ export class Workspace {
     return { path, exists: false, reason }
   }
 
+  // general_workflow p1 (docs/shared-workflows.md): the project's workflows are its own
+  // files in devdocs/workflows and the shared workflows of the owner's catalog it has
+  // (file name shared:<id>, read-only), except where an own file has the same id: the
+  // project's own knowledge wins. Every caller that lists or finds workflows by id
+  // goes through workflowFiles/readWorkflowFile and so sees both.
   async workflowFiles(): Promise<string[]> {
+    const own = await this.ownWorkflowFiles()
+    const ids = new Set<string>()
+    for (const f of own) { const id = (await this.readOwnWorkflowFile(f)).workflow?.id; if (id) ids.add(id) }
+    const { sharedFilesOf } = await import('./sharedWorkflows.ts')
+    return [...own, ...await sharedFilesOf(this, ids)]
+  }
+  async ownWorkflowFiles(): Promise<string[]> {
     const dir = await this.workflowsDir()
     if (!dir.exists) return []
     return (await readdir(dir.path)).filter(f => WORKFLOW_FILE.test(f)).sort()
   }
 
   async readWorkflowFile(file: string): Promise<{ text: string | null; workflow?: Workflow; problem?: FileProblem }> {
+    const shared = sharedIdOf(file)
+    if (shared === null) return this.readOwnWorkflowFile(file)
+    const { materializeFor } = await import('./sharedWorkflows.ts')
+    try {
+      const m = await materializeFor(this, shared)
+      if (!m) return { text: null, problem: { kind: 'missing', message: `this project has no shared workflow "${shared}"` } }
+      if (m.problems.length) return { text: m.text, problem: { kind: 'shape', message: `shared workflow ${shared}: ${m.problems.join('; ')}` } }
+      return { text: m.text, workflow: m.workflow }
+    } catch (e) {
+      return { text: null, problem: { kind: 'missing', message: (e as Error).message } }
+    }
+  }
+  // general_workflow p2: a project's own file may hold fragment positions
+  // ({fragment: <id>}); every reader (validation, the editor's preview, runs) gets them
+  // expanded with the catalog's fragments, and saving writes the positions back
+  // (yamlDoc renderWorkflow). The text stays the file's.
+  async readOwnWorkflowFile(file: string): Promise<{ text: string | null; workflow?: Workflow; problem?: FileProblem }> {
+    const r = await this.readOwnWorkflowFileRaw(file)
+    if (!r.workflow || !Object.values(r.workflow.nodes).some(n => n.fragment?.position)) return r
+    const { expandOwnPositions } = await import('./sharedWorkflows.ts')
+    return expandOwnPositions(this, r as { text: string | null; workflow: Workflow })
+  }
+  async readOwnWorkflowFileRaw(file: string): Promise<{ text: string | null; workflow?: Workflow; problem?: FileProblem }> {
     if (!WORKFLOW_FILE.test(file)) throw new RequestError(400, `invalid workflow file name "${file}"`)
     const path = await inside(this.root, `${WORKFLOWS_DIR}/${file}`)
     // Parsing every workflow on every refresh dominated large projects; an
@@ -321,6 +359,23 @@ export class Workspace {
       readCache.set(path, { sig, ...reading, workflow: reading.workflow && structuredClone(reading.workflow) })
     }
     return reading
+  }
+
+  // Which workflow each definition file holds, read only (idle_cost_watch p1): no validation, so no repository
+  // status and no peer projects. For callers that need the ids, e.g. a run's comparison with the current definitions.
+  // A shared workflow's id is its file name's (shared:<id>; materialize gives it the definition's id): idle_cost_watch
+  // p2 stopped materializing every shared workflow here, which resolved the project's settings and so read the status
+  // of every repository (≈ 150 Git processes a minute on A while Signaller watched two runs). A caller that needs a
+  // shared workflow's content reads that one (readWorkflowFile), and learns there whether it can be made now.
+  async workflowIds(): Promise<{ file: string; id: string; shared: boolean }[]> {
+    const out: { file: string; id: string; shared: boolean }[] = []
+    for (const f of await this.workflowFiles()) {
+      const shared = sharedIdOf(f)
+      if (shared !== null) { out.push({ file: f, id: shared, shared: true }); continue }
+      const r = await this.readOwnWorkflowFile(f)
+      if (r.workflow) out.push({ file: f, id: r.workflow.id, shared: false })
+    }
+    return out
   }
 
   async workflowSummaries(repos?: RepositoryStatus[]): Promise<{ list: WorkflowSummary[]; dir: { exists: boolean; reason?: string } }> {
@@ -342,7 +397,17 @@ export class Workspace {
         approvals: { intent: states.intent.status, definition: states.definition.status },
         delegates: delegateTargets(r.workflow, this.reg.project),
         intake: acceptsRequests(r.workflow),
+        ...(r.workflow.execution.node ? { node: r.workflow.execution.node } : {}),
+        ...(r.workflow.shared && sharedIdOf(r.file) ? { shared: { ...r.workflow.shared, readOnly: true as const } } : {}),
       })
+    }
+    // An own file with the id of a shared workflow the project would otherwise have.
+    const { sharedOf } = await import('./sharedWorkflows.ts')
+    const offered = await sharedOf(this).then(x => x.list, () => [])
+    for (const s of list) {
+      if (!s.id || s.shared) continue
+      const o = offered.find(x => x.def.id === s.id)
+      if (o) s.shadows = { id: o.def.id, revision: o.def.revision }
     }
     return { list, dir: { exists: dir.exists, reason: dir.reason } }
   }
@@ -474,3 +539,5 @@ export class Workspace {
     }
   }
 }
+
+const projectParses = new Map<string, ReturnType<typeof parseProject>>()

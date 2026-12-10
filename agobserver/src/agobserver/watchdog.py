@@ -18,10 +18,16 @@ through Observer), and evaluates two components:
 | | `missing` | no health record: never ran here, or it is gone |
 | | `stopped` | no look completed for 3 × interval + 60 s (and whether its process lives) |
 | | `stalled` | a look in progress for that long |
-| | `unable_to_observe` | `wfe observe` has failed for 300 s: nothing is concluded meanwhile |
+| | `unable_to_observe` | `wfe observe` has failed, or answered a snapshot older than 120 s, for 300 s: nothing is concluded meanwhile |
 | | `judgment_stalled` | one local-model judgment running for twice its timeout |
 | | `degraded` | recovery backlog: a recovery request untaken for 2 h, posts unsent for 15 min, judgments waiting 3 × their timeout |
 | executor | `available` / `down` / `unknown` | its heartbeat younger than 180 s / older / unreadable |
+
+A remote worker that has not run the coordinator's release for
+`WORKER_BEHIND_SECONDS` (double_layer_network p3: its follower builds and
+switches by itself, so this is a worker that cannot) is told to the owners
+once per worker and coordinator release, with what its follower reports
+(`building`, `waiting for …`, `build failed: …`), and once when it catches up.
 
 A change into a failing state, and back, is told to the owners once through
 the installation's alert sender (cluster_teamwork p5: `AGDEV_ALERT_TOOL`,
@@ -48,6 +54,7 @@ EXECUTOR_STALE_SECONDS = 180.0
 FIRST_LOOK_SECONDS = 90.0  # after the watchdog's own start, evidence older than it is not judged
 BACKLOG_ACK_SECONDS = 7200.0
 BACKLOG_POST_SECONDS = 900.0
+WORKER_BEHIND_SECONDS = 3 * 3600.0
 FAILING = ("missing", "stopped", "stalled", "unable_to_observe", "judgment_stalled", "degraded", "down", "unknown")
 
 
@@ -177,10 +184,12 @@ class Watchdog:
         self.started = clock()
         self.sender = sender  # flushes the alert spool and says its state (None: no alert route)
         self.since: dict[str, float] = {}
+        self.behind: dict[str, dict] = {}   # worker -> {"release", "since", "told"}
 
     def check(self) -> dict[str, dict]:
         now = self.clock()
-        found = {"observer": evaluate_observer(_read(self.health_path), now, self.started), "executor": evaluate_executor(self.read_executor())}
+        status = self.read_executor()
+        found = {"observer": evaluate_observer(_read(self.health_path), now, self.started), "executor": evaluate_executor(status)}
         for name, verdict in found.items():
             before = (self.latest.get(name) or {}).get("state")
             state = verdict["state"]
@@ -199,6 +208,7 @@ class Watchdog:
                 except Exception as error:  # noqa: BLE001 - the verdict file still says it
                     self.log(f"watchdog: could not send the alert: {error!r}")
         self.latest = found
+        workers = self.check_workers(status, now)
         alerts = None
         if self.sender is not None:
             try:
@@ -208,11 +218,59 @@ class Watchdog:
         if self.out_path is not None:
             try:
                 tmp = self.out_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"checked_at": now, **found, **({"alerts": alerts} if alerts is not None else {})}, indent=1))
+                tmp.write_text(json.dumps({"checked_at": now, **found, "workers": workers, **({"alerts": alerts} if alerts is not None else {})}, indent=1))
                 os.replace(tmp, self.out_path)
             except OSError as error:
                 self.log(f"watchdog: verdict not written: {error!r}")
         return found
+
+    def check_workers(self, status: dict | None, now: float) -> dict[str, dict]:
+        """Remote workers behind the coordinator's release, and for how long (the follower's `since` when it
+        reports one, else since this watchdog first saw it differ)."""
+        out: dict[str, dict] = {}
+        for w in (status or {}).get("workers") or [] if isinstance(status, dict) else []:
+            wid = w.get("id")
+            if w.get("local") or not wid:
+                continue
+            before = self.behind.get(wid)
+            if not w.get("releaseDiffers"):
+                if before and before.get("told") and self.alert is not None and w.get("release"):
+                    try:
+                        self.alert(f"Worker {wid} runs the coordinator's release {str(w['release'])[:12]} again.", component=f"worker:{wid}",
+                                   state="caught_up", failing=False, since=0.0, key=f"{wid}:{before['release']}")
+                    except Exception as error:  # noqa: BLE001
+                        self.log(f"watchdog: could not send the alert: {error!r}")
+                self.behind.pop(wid, None)
+                continue
+            target = w.get("coordinatorRelease") or ""
+            update = w.get("update") or {}
+            if not before or before.get("release") != target:
+                since = now
+                try:
+                    if update.get("target") == target and update.get("since"):
+                        import datetime as _dt
+                        since = min(now, _dt.datetime.fromisoformat(str(update["since"]).replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    pass
+                before = self.behind[wid] = {"release": target, "since": since, "told": False}
+            doing = {"building": f"building {str(update.get('target', ''))[:12]}",
+                     "waiting": f"waiting for {', '.join(update.get('attempts') or []) or 'live attempts'} before switching",
+                     "failed": f"build failed: {update.get('reason')}", "pinned": f"pinned by its operator: {update.get('reason')}"}.get(update.get("state"),
+                     "no follower report (a worker without a follower, or one that cannot reach the coordinator's release)")
+            age = now - before["since"]
+            out[wid] = {"release": w.get("release"), "coordinator": target, "behind": _span(age), "doing": doing}
+            if age >= WORKER_BEHIND_SECONDS and not before["told"]:
+                before["told"] = True
+                self.log(f"watchdog: worker {wid} behind for {_span(age)}: {doing}")
+                if self.alert is not None:
+                    try:
+                        self.alert(f"**Worker {wid} is behind the coordinator's release** for {_span(age)}: it runs {str(w.get('release'))[:12]}, "
+                                   f"the coordinator {target[:12]}. {doing[0].upper() + doing[1:]}. "
+                                   f"On its host: agdevctl worker-host status (update --now switches at once).",
+                                   component=f"worker:{wid}", state="behind", failing=True, since=before["since"], key=f"{wid}:{target}")
+                    except Exception as error:  # noqa: BLE001
+                        self.log(f"watchdog: could not send the alert: {error!r}")
+        return out
 
     def run(self, stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
@@ -245,10 +303,10 @@ def main(argv: list[str] | None = None) -> int:
     sender = None
     verdict = SPEC.local / "watchdog.json"
     if not args.no_alert and tool() is not None:
-        def alert(text: str, component: str = "", state: str = "", failing: bool = True, since: float = 0.0) -> None:
+        def alert(text: str, component: str = "", state: str = "", failing: bool = True, since: float = 0.0, key: str | None = None) -> None:
             t = tool()
             t.send(severity=("critical" if state in ("stopped", "down", "missing", "unknown") else "warning") if failing else "info",
-                   event=f"watchdog:{component}", state="occurrence" if failing else "recovery", key=f"{since:.0f}",
+                   event=f"watchdog:{component}", state="occurrence" if failing else "recovery", key=key or f"{since:.0f}",
                    text=text, evidence=str(verdict))
 
         def sender() -> dict:

@@ -27,6 +27,72 @@ between two runs and the delivery of a few kinds of fact between them.
 | The system (WFE) | identities, dispatch intent, delivery and its journal, binding the child to the intent, relaying the child's events to the parent, queueing the parent's continuation, refusing what a record does not allow |
 | The person (the parent's requester) | the parent's own result, and whatever the parent's agent chooses to ask them |
 
+## Choosing a workflow (`workflow_oriented` p1)
+
+Work for a project is asked of one of its workflows. The agent that chooses (a conductor, a delegating
+run, the person's front) reads `wfe workflows <project>` (`GET api/workflows/<project>`): the project's
+own workflows first, then the shared ones it has, each with what it serves (`serves`:
+[contract.md](contract.md) *Serves*) and whether a request to it would be delivered; the fragments with
+what they serve; and what to do when nothing fits (`freework`, which every project has) or when the
+same kind of request keeps coming without a workflow (`<project>/make-workflow`). `wfe workflows show
+<project>/<workflow>` gives one workflow's details as a run of it in that project would have them.
+`wfe delegate targets` and `wfe projects show` take their rows from the same reading.
+
+`wfe delegate request` and `wfe request` answer with the chosen workflow's `serves.when` and, in one
+line, the ids of the project's other workflows that take requests. No meaning is matched: the requester
+reads it while the choice can still be changed (cancel and request the other). The run that executes is
+given its workflow's `serves` beside the intent (`workflow/serves` in [context.md](context.md)), and
+`workflow__talk` begins by reading `wfe workflows` for its project and records the choice
+(`wfe run choice`, [runs.md](runs.md) *Choice and hand-back*); it does not complete without one.
+
+### A child handed back (`workflow_oriented` p3)
+
+A child that records `wfe run choice --other <workflow>` asks its requester — the parent — a question
+the service composed (what that workflow serves, the child's reasons, the node it reached, the node
+guides it was given by hash, what it changed). It reaches the parent as an ordinary `question` event;
+the parent answers it with `wfe delegate answer <run> <d> <q> --answer "there …"` or `"here …"` (any other
+answer is refused by the child and comes back as `answer-refused`). Relaying the person's choice is the
+parent's to decide, as with any child question.
+
+*there*: the child ends as `handed-back` and WFE requests the named workflow with the same request
+(its original input, citations, attachments; the same requester and delegation). The parent records a
+waking `handed-back` event naming the new run (`next`); from that event the delegation's `child` is the
+new run (the earlier one in `previous`, shown by `wfe delegate show`) and its facts are relayed as the
+first child's were. The parent does nothing but take the event up and wait again. *here*: the child goes
+on; the answer arrives on it as the requester's instruction.
+
+Across installations: `wfe workflows [show] <project>[/<workflow>] --instance <id>|parent` reads another
+installation's correspondence at the page its directory entry advertises (else its `peers.json` endpoint), so a
+delegation there is chosen from `serves` as a local one is. A child on another installation hands back the same
+way: its question travels the agdev link; on *there* that installation makes the request again locally, the
+link's request is bound to the new run (its facts relayed under their own receipts) and the parent is told with a
+waking `handed-back` fact naming it (`next` with its instance and view). A hand-back goes only where the requesting
+installation may ask (`peers.json accept` on the child's side; `hand-back-not-permitted` otherwise).
+
+The hand-back question is the service's on every route: `POST …/runs/<wf>/<run>/ops` with `run.choice` composes it
+as `wfe run choice` does, and a `question` supplied there is refused (`choice-question`; workflow_oriented p3 ex1).
+`wfe delegate request` to a workflow with a consultation says in its last line that the child may ask where the
+request belongs, and that the answer is the requester's when it comes: an answer written into the request in
+advance (misc/freework/run-033) means the question is never asked. The reading of choices lists such runs apart —
+*kept here on the requester's word in the request*: a `--here` choice naming another workflow, an agent's request,
+no question asked.
+
+### What each workflow serves, confirmed (`workflow_oriented` p3 ex1)
+
+The `serves` texts were written by the Omni Agent from the workflows' intents and names; the correspondence is only
+as good as they are. **`#/serves`** (*What each workflow serves*, linked from Home and `#/shared`; `wfe workflows
+serves [--unconfirmed]`; `GET api/workflows/serves`, server/servesPage.ts) lists every project's own workflows, the
+shared workflows and the fragments, each with `when`, `not`, `needs`, the commit that last wrote its text, and
+whether the reading of choices lists it *to correct*. The owner edits a text in place — a shared one becomes a new
+revision (`putShared`), a project's own a commit of that one workflow file on its published head (a draft applied at
+once; `serves` is outside the approval digests) — or **Confirm**s it as it is (`POST api/workflows/serves/edit`,
+`…/confirm`).
+
+*Unconfirmed* is a fact of the service: `<area>/serves-confirmed.json` keeps per workflow the hash of the text the
+owner confirmed (`shared/<id>`, `fragment/<id>`, `<project>/<workflow>`), who and when; a text changed afterwards by
+another hand has another hash and is unconfirmed again. `wfe workflows` marks an unconfirmed text `(unconfirmed)`
+and the request form with one small word; nothing is refused for it.
+
 ## Definition
 
 ```yaml
@@ -124,6 +190,9 @@ the work. The host store `<area>/.local/delegate/delegate.sqlite` holds a
 rebuildable index of open delegations and the direct-delivery journal.
 
 ## Dispatch resolution
+
+A child of a run that was given an accepted manifest is created with the same version
+(big_long_task p3, [manifests.md](manifests.md) *Giving it to a run*).
 
 At `wfe delegate request`, before anything is written:
 
@@ -231,10 +300,36 @@ waits again after an answer or instruction is sent.
 | 16 | Parent cancelled | unaffected; cancelling it is a separate explicit act | the open delegation closed `orphaned`; later events are not recorded (the child stays inspectable) | `cancelled` | nobody; or a person cancels the child |
 | 17 | Delivery fails | — (no child) | `dispatching`; the journal shows the failure (`wfe delegate show`) | waiting | the reconcile retries; a refusal by the target is told to the parent |
 
+**The delegate node's state is settled from the facts** (fixes/delegate_node_state). At every
+`delegation.take-up` the node is `running` while the parent's agent owes a move on the delegation and
+`waiting` on the child otherwise (`parentMove`, `shared/delegation.ts`), whatever the order of its commands:
+
+| Owed | When | Ends with |
+| --- | --- | --- |
+| an answer | a question taken up and not answered | `wfe delegate answer` |
+| a judgment | the latest result taken up, neither judged nor returned | `wfe delegate dispose` / `revise` |
+| a decision | the child's `failed`, `cancelled` or `declined` taken up (running at that take-up) | `dispose abandoned`, a replacement, failing the node, or `wfe run wait --delegation` to wait for the child's holder |
+
+Nothing is owed after a notice (`review-ready`, `needs-person`, `reviewed`, `handed-back`, an `answer-refused` that returns no
+result) or after a question that was answered before it was taken up: the node stays, or goes back to, `waiting`.
+So "running on take-up" in the table above reads "running while something is owed". Before this the state
+followed the last command: ponderer/conduct/run-106 answered q1 and then took it up, the node stayed running with
+nothing owed, two later notices could not return it, and three attempts in a row were held `left-running` while
+the child's next question woke nobody. Entries recorded before it (`notices: 'wait'` or none) replay as decided.
+
 Events that wake the parent: `question`, `answer-refused`, `completed`,
-`failed`, `cancelled`. Recorded without waking it: `held`, `resumed`,
-`decided`, `integrated`, `withdrawn` (the child withdrew a question),
-`correcting` (the child recorded a correction, fix6). A correction the child
+`failed`, `cancelled`, `review-ready` (the child prepared a human review,
+`review: {id, node, reviewer, subjects}`: the parent tells the person where
+they are asked and never decides it itself), `needs-person` (failure_farming
+p2: the child's hold was handed to a person with `wfe run handoff`; the text
+says who, what they must do and what runs afterwards — the parent tells its
+own person or re-plans, keeps waiting, and never does the person's part). Recorded without waking it:
+`held`, `resumed`, `decided`, `integrated`, `withdrawn` (the child withdrew a
+question), `correcting` (the child recorded a correction, fix6), `reviewed`
+(the person's decision on that round, `decision` approved or changes).
+(particlelives/freework/run-016: the child's round was relayed to nobody, and
+ponderer/conduct/run-086 kept telling the conversation it waited for a
+resume.) A correction the child
 refused comes back as `answer-refused` with `revision: <n>`. A
 parent attempt that ends with a waking event recorded before it began and
 not taken up is `interrupted`, like an exit with work left ready.
@@ -289,6 +384,15 @@ replays recorded `delegation.reroute` entries.
   result is a node after the delegate node; an adjustment that adds both can
   complete the running node at the same time (`wfe run adjust
   --completing`). `wfe delegate request` names nodes still running.
+- **An owed answer** (cluster_building p2). A child's question the parent took up (`wfe delegate
+  take-up`) and did not answer — no `wfe delegate answer` after its latest question event, no
+  withdrawal, the child not ended since — is owed (`owedAnswers`). Every attempt's delegation brief
+  lists it (`OWES AN ANSWER`). An attempt that exits owing one is not a normal end: `attempt.end`
+  (entries with `owes: check`) holds the run `interrupted` with cause `owed-answer` and the reason
+  naming each question; the executor then resumes it **once** per owed question (`run.resume` by the
+  executor, receipt `resume:owed:<d>:<q>:<event>`), and the next attempt is told "WFE did not let the
+  previous attempt end: …". An attempt that ends owing the same answer again stays held with that
+  reason, which is what recovery reads. When an answer cannot be given, the answer says so and why.
 - **A completed child is told once** (project_migration p8 ex1): when the
   attempt that completed its execution ended (documentation steps reopen and
   recomplete it within one attempt), under the completing entry's receipt.
@@ -303,7 +407,7 @@ replays recorded `delegation.reroute` entries.
 | `delegation.event` | relay (executor reconcile) | `sync` | one fact of the child, by receipt `delegation:<uid>:<child seq>:<type>`; a waking fact queues the parent's continuation |
 | `delegation.take-up` | the parent's agent | `take-up <run> <d> <n>…` | the facts are read; the node resumes |
 | `delegation.answer` | the parent's agent | `answer <run> <d> <q> --answer <text> [--because answer:<q>]` | delivered to the child and recorded there as the answer; the node waits |
-| `delegation.instruct` | the parent's agent | `instruct <run> <d> --instruction <text>` | recorded as the child's additional instruction |
+| `delegation.instruct` | the parent's agent | `instruct <run> <d> --instruction <text> [--because instruction:<i>\|answer:<q>]` | recorded as the child's additional instruction; with `--because`, `from` is the person whose words it relays (a child whose review round awaits them records it as their requested changes, [reviews.md](reviews.md)) |
 | `delegation.dispose` | the parent's agent | `dispose <run> <d> --disposition satisfied\|rejected\|abandoned --note <text> [--event <n>] [--manifest <digest>] [--yes]` | closes the delegation; `satisfied` lets the node complete; `satisfied` is assessed first (fix6) |
 | `delegation.revise` | the parent's agent | `revise <run> <d> --instruction <text> --reason <text> [--event <n>] [--manifest <digest>] [--evidence <text>] [--because … \| --follow-up <rv> \| --reopen]` | (fix6) returns the latest result to the same child; delivered to it; the node waits |
 | `delegation.attribute` | whoever corrects the record, by name | `attribute <run> <d> <n> --origin agent\|person\|review --from <whose> --reason <evidence> --by <you>` | (tidy p3) appends an attribution to correction request `n`; the original stays; nothing is sent |

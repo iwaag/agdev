@@ -94,6 +94,10 @@ store (``local_exec_store``: only when this ``wfe`` certainly reads a store on
 this host) holds no queued job, read-only and fail-open, and still claims in
 full at least every ``FULL_CLAIM_SECONDS``; the heartbeat goes every
 ``HEARTBEAT_SECONDS`` and at the next keeper pass after its detail changed.
+A remote worker (idle_cost_watch p3, ``RemoteQueue``) asks the coordinator
+instead (``GET /api/workers/<id>/queued``, one small HTTP read with the
+worker's token) and skips the claim's CLI start only on a proven empty queue,
+with no claim receipt pending in its client state; anything else claims.
 
 Every state rule lives in the workflow editor (``shared/run.ts``,
 ``server/exec.ts``); this module only launches, watches and reports.
@@ -176,6 +180,12 @@ TERM_GRACE_SECONDS = 20
 # (project_migration p8 ex1: front converse/run-029 ended its turn with a
 # backgrounded `find /` still running, and the attempt held its slot).
 SESSION_END_GRACE_SECONDS = 30
+# Tools of an interactive Claude Code session that promise a later wake-up.
+# An attempt is one `-p` session: nothing wakes it after its turn, so an agent
+# that armed a Monitor and ended its turn "until it reports" just ended
+# (fixes/checkpoint-removed-paths: voxelarts/freework/run-002, twice). Long
+# work runs in the foreground; waits beyond the attempt are WFE's.
+CLAUDE_CODE_DENIED_TOOLS = ("Monitor", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "PushNotification", "RemoteTrigger")
 RECONCILE_SECONDS = 60
 CLAIM_PREPARE_SECONDS = 30 * 60
 POLL_SECONDS = 2.0
@@ -183,10 +193,30 @@ POLL_SECONDS = 2.0
 # skips its claim, which would only read; a full claim still runs at least this
 # often per lane, whatever the queue looks like.
 FULL_CLAIM_SECONDS = 60.0
+# A remote worker's queue check (idle_cost_watch p3): its time limit, and how
+# long a coordinator without the route (an older release) is not asked again.
+QUEUE_CHECK_TIMEOUT_SECONDS = 5.0
+QUEUE_UNSUPPORTED_SECONDS = 600.0
 # The heartbeat is sent at most this long after the last successful one, and at
 # the next keeper pass when what it says (the lanes' detail) changed. The
 # coordinator calls a worker unavailable after 45 s of silence.
 HEARTBEAT_SECONDS = 15.0
+# failure_farming p3 (docs/workers.md *Agent login*): how often the executor checks the agent's login on its host;
+# also at start and at once after an attempt it ran ended with a non-zero exit. The result travels with the heartbeat.
+LOGIN_CHECK_SECONDS = 600
+LOGIN_DUE = threading.Event()
+LOGIN_DUE.set()
+# Project services (fixes/project-services): the node's pass. A first clone
+# of a project may take long; the pass has its own time limit.
+SERVICES_FIRST_SECONDS = 10.0
+SERVICES_SECONDS = 60.0
+SERVICES_IDLE_SECONDS = 300.0
+SERVICES_TIMEOUT_SECONDS = 1500.0
+# A pass that failed (the coordinator away, double_layer_network p3) is tried again
+# after a wait that doubles up to this, and the same failure is logged at most
+# once per FAILURE_LOG_SECONDS (with how often it repeated meanwhile).
+FAILURE_BACKOFF_SECONDS = 15.0
+FAILURE_LOG_SECONDS = 60.0
 # The lane every worker has (project_migration p8): its one slot of before.
 DEFAULT_LANE = "default"
 # How long a failed launch waits for its process group after SIGTERM and
@@ -245,6 +275,14 @@ class Settings:
     # While this file exists no new attempt starts here; running ones go on. The
     # installation's lifecycle service holds it across an update (docs/install.md).
     drain_file: Path | None = None
+    # ultracheap_task p1: agcode's own defaults (20 turns, 900 s) end a workflow attempt long before
+    # its work does. An attempt on an agcode profile gets this many turns and the attempt's timeout.
+    agcode_max_turns: int = 400
+    # One model request's limit (agautolab.agcode_run): agcode's own 300 s is too short for a local model.
+    agcode_request_timeout_s: float = 1800.0
+    # ochestration_knowledge p3: an agcode attempt ends as `output_limit_repeated` after this many consecutive
+    # responses cut off at max_tokens (0 = never); the retry or the caller's re-brief follows by the ordinary path.
+    agcode_output_limit_repeats: int = 3
 
     @staticmethod
     def load(path: Path = SETTINGS) -> "Settings":
@@ -263,6 +301,9 @@ class Settings:
             trial_sessions=bool(data.get("trial_sessions", False)),
             trial_session_store=Path(data["trial_session_store"]) if data.get("trial_session_store") else None,
             drain_file=Path(data["drain_file"]) if data.get("drain_file") else None,
+            agcode_max_turns=int(data.get("agcode_max_turns", 400)),
+            agcode_request_timeout_s=float(data.get("agcode_request_timeout_s", 1800)),
+            agcode_output_limit_repeats=int(data.get("agcode_output_limit_repeats", 3)),
         )
 
 
@@ -318,6 +359,96 @@ def queued_job(store: Path) -> bool | None:
         db.close()
 
 
+class RemoteQueue:
+    """A remote worker's view of the coordinator's queue (idle_cost_watch p3):
+    ``queued()`` is False only when the coordinator says no job is queued and
+    this worker's client holds no claim receipt waiting for replay; True when
+    a claim should run anyway (a job queued, of any worker; a pending or
+    unreadable receipt); None when it cannot be told (no route, a timeout, an
+    error): the caller claims as before."""
+
+    def __init__(self, area: Path, env: dict[str, str]):
+        self.area = area
+        self.env = env
+        config = json.loads((area / "worker.json").read_text())
+        self.worker = str(config["worker"])
+        self.url = str(config["coordinator"]).rstrip("/") + f"/api/workers/{self.worker}/queued"
+        self.token_file = (area / str(config.get("tokenFile") or "worker.token"))
+        self.unsupported_until = 0.0
+
+    def receipt_pending(self) -> bool:
+        """Whether the client's state holds a claim whose answer never arrived
+        (cli/remote.ts ``State.claim``), or cannot be read: either way the next
+        claim must run, so the coordinator can replay its answer."""
+        state = self.area / ".local" / "worker" / "state.json"
+        try:
+            return bool(json.loads(state.read_text()).get("claim"))
+        except FileNotFoundError:
+            return False
+        except Exception:  # noqa: BLE001 - unreadable: claim
+            return True
+
+    def draining(self) -> bool:
+        """Whether the update follower holds this worker drained (``update.json``
+        ``drain``): the claim's CLI would answer idle without asking anyone."""
+        try:
+            return bool(json.loads((self.area / ".local" / "worker" / "update.json").read_text()).get("drain"))
+        except Exception:  # noqa: BLE001 - no file or unreadable: the claim decides
+            return False
+
+    def queued(self) -> bool | None:
+        import urllib.error
+        import urllib.request
+        if self.receipt_pending():
+            return True
+        if time.monotonic() < self.unsupported_until:
+            return None
+        try:
+            token = self.token_file.read_text().strip()
+        except OSError:
+            return None
+        headers = {"authorization": f"Bearer {token}"}
+        if self.env.get("AGDEV_INSTANCE_ID"):
+            headers["x-agdev-instance"] = self.env["AGDEV_INSTANCE_ID"]
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.url, headers=headers), timeout=QUEUE_CHECK_TIMEOUT_SECONDS) as res:
+                answer = json.loads(res.read())
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                self.unsupported_until = time.monotonic() + QUEUE_UNSUPPORTED_SECONDS
+            return None
+        except Exception:  # noqa: BLE001 - unknown: claim (and its failure backs off)
+            return None
+        if not isinstance(answer, dict) or not isinstance(answer.get("queued"), bool):
+            self.unsupported_until = time.monotonic() + QUEUE_UNSUPPORTED_SECONDS
+            return None
+        # A receipt written while the check was under way (the keeper never claims; another
+        # lane's claim might) still needs its replay.
+        return True if answer["queued"] or self.receipt_pending() else False
+
+
+def remote_queue(wfe: list[str], env: dict[str, str]) -> tuple[RemoteQueue | None, str]:
+    """The remote worker's queue check when this ``wfe`` is a worker host's
+    client launcher (``agdevctl worker-host``: ``WFE_WORKER_AREA=…`` in a single
+    launcher file) with a readable worker.json; else None and why."""
+    import re
+    if len(wfe) != 1:
+        return None, "the wfe argv is not a single launcher"
+    try:
+        text = Path(wfe[0]).read_text(errors="replace")[:65536]
+    except OSError as error:
+        return None, f"the launcher cannot be read ({error})"
+    m = re.search(r"WFE_WORKER_AREA=(?:'([^']*)'|\"([^\"$`\\]*)\"|([^\s'\";$`]+))", text)
+    if not m:
+        return None, "the launcher is not a remote worker's client"
+    area = Path(m.group(1) or m.group(2) or m.group(3))
+    try:
+        q = RemoteQueue(area, env)
+    except Exception as error:  # noqa: BLE001 - no check: every pass claims
+        return None, f"{area / 'worker.json'} cannot be used ({error})"
+    return q, f"the coordinator's queue ({q.url})"
+
+
 def harness_input(argv: list[str], prompt: str) -> str:
     """What the harness reads on stdin. agy takes one stream-json line per turn:
     a plain prompt ended every attempt in seconds with `failed to decode stream
@@ -355,6 +486,8 @@ class Running:
     session_ended: float | None = None
     session_error: bool = False
     leftover: bool = False
+    # failure_farming p3: stopped by this executor at timeout_seconds; reported as an end of kind timeout.
+    timed_out: bool = False
 
 
 def session_result(log: Path) -> dict | None:
@@ -421,6 +554,32 @@ def exit_of(file: Path) -> int | None:
     return int(value)
 
 
+class Failures:
+    """One loop's failed passes: the wait before the next one, and a log that
+    says a repeated failure once a minute instead of every pass."""
+
+    def __init__(self, log, what: str):
+        self.log, self.what = log, what
+        self.count, self.said, self.said_at, self.repeats = 0, "", 0.0, 0
+
+    def failed(self, error: Exception) -> float:
+        self.count += 1
+        text = str(error).strip().splitlines()[-1][:400] if str(error).strip() else repr(error)
+        now = time.monotonic()
+        if text != self.said or now - self.said_at >= FAILURE_LOG_SECONDS:
+            again = f" (failed {self.repeats} more times since)" if self.repeats else ""
+            self.log(f"{self.what}: {text}{again}")
+            self.said, self.said_at, self.repeats = text, now, 0
+        else:
+            self.repeats += 1
+        return min(FAILURE_BACKOFF_SECONDS, POLL_SECONDS * 2 ** min(self.count, 4))
+
+    def ok(self) -> None:
+        if self.count:
+            self.log(f"{self.what}: works again after {self.count} failed passes")
+        self.count, self.said, self.repeats = 0, "", 0
+
+
 class Executor:
     def __init__(self, settings: Settings, *, name: str = "autolab", log=print, lane: str = DEFAULT_LANE,
                  store: tuple[Path | None, str] | None = None):
@@ -431,10 +590,19 @@ class Executor:
         # Claim gating (lighter_services p3): the local store a claim reads, or
         # None (no gating: every pass claims). When this lane last claimed in full.
         self.store, self.store_note = store if store is not None else local_exec_store(settings.wfe, {**os.environ, **settings.env})
+        # A remote worker asks the coordinator instead (idle_cost_watch p3); its lanes share the check.
+        self.remote: RemoteQueue | None = None
+        if self.store is None and lane == DEFAULT_LANE:
+            self.remote, note = remote_queue(settings.wfe, {**os.environ, **settings.env})
+            if self.remote is not None:
+                self.store_note = note
         self.last_claim: float | None = None
         # Heartbeat spacing (p3): when the last one succeeded and what it said.
         self.last_beat: float | None = None
         self.last_detail: str | None = None
+        # The last login check (failure_farming p3): its result and when it was made (monotonic).
+        self.login: dict | None = None
+        self.login_checked = 0.0
         # Every attempt this executor holds, by id, oldest first (p4).
         self.running: dict[str, Running] = {}
         self.guard = threading.RLock()
@@ -486,11 +654,11 @@ class Executor:
 
     # ---- wfe ---------------------------------------------------------------
 
-    def wfe(self, *args: str, check: bool = True) -> dict | list:
+    def wfe(self, *args: str, check: bool = True, timeout: float = 300) -> dict | list:
         # Every exec report names this executor's node (project_migration p7).
         if args and args[0] == "exec" and self.s.worker:
             args = (*args, "--worker", self.s.worker)
-        proc = subprocess.run([*self.s.wfe, *args, "--json"], capture_output=True, text=True, timeout=300, env={**os.environ, **self.s.env})
+        proc = subprocess.run([*self.s.wfe, *args, "--json"], capture_output=True, text=True, timeout=timeout, env={**os.environ, **self.s.env})
         out = proc.stdout.strip()
         if proc.returncode != 0 and check:
             raise RuntimeError(f"wfe {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip() or out}")
@@ -512,8 +680,19 @@ class Executor:
         argv = build_argv(
             agent, allowed_tools=agent.allowed_tools, skip_permissions=agent.harness in ("claude_code", "agy"),
             stream=True, cwd=cwd, timeout=self.s.timeout_seconds, session=session,
+            extra_args=["--disallowedTools", " ".join(CLAUDE_CODE_DENIED_TOOLS)] if agent.harness == "claude_code"
+            else ["--max-turns", str(self.s.agcode_max_turns), "--deadline-s", str(int(self.s.timeout_seconds))] if agent.harness == "agcode" else None,
         )
-        return argv, f"{agent.harness} / {agent.model}", dict(agent.environment)
+        env = dict(agent.environment)
+        if agent.harness == "agcode":
+            # ultracheap_task p1: agcode with the executor's request timeout (agautolab/agcode_run.py).
+            argv = [("agautolab.agcode_run" if a == "agag.agcode" else a) for a in argv]
+            env["AGCODE_REQUEST_TIMEOUT_S"] = str(int(self.s.agcode_request_timeout_s))
+            env["AGCODE_OUTPUT_LIMIT_REPEATS"] = str(self.s.agcode_output_limit_repeats)
+            # ochestration_knowledge p3: the model's declared thinking effort, sent as output_config.effort.
+            if agent.model_options.get("effort"):
+                env["AGCODE_EFFORT"] = str(agent.model_options["effort"])
+        return argv, f"{agent.harness} / {agent.model}", env
 
     def session_stored(self, profile: str | None, session_id: str) -> bool | None:
         """Whether this host still holds the conversation to resume."""
@@ -560,7 +739,8 @@ class Executor:
             "", "# This attempt", "",
             f"Attempt: {attempt} (in your environment as WFE_ATTEMPT; every `wfe run` report carries it).",
             claim["brief"], "",
-            "Begin by reading the run: `wfe run show <run> --history`.",
+            # doer p2: the claim may say how this attempt begins (a scoped attempt: with its node).
+            claim.get("begin") or "Begin by reading the run: `wfe run show <run> --history`.",
         ]
         return "\n".join(parts)
 
@@ -618,7 +798,11 @@ class Executor:
         cwd = Path(claim["cwd"])
         log = Path(claim["attempt"]["log"])
         log.parent.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, **extra_env, **self.s.env, "WFE_ATTEMPT": attempt, "PWD": str(cwd), "NO_COLOR": "1"}
+        # service_needs p1: the cluster's service environment (<area>/service-env.json on the coordinator's
+        # host: facts many projects need, e.g. the address of a shared service) travels in the claim and
+        # sits below the profile's and the run's own variables. Secrets of services never do.
+        cluster_env = {k: v for k, v in (claim.get("serviceEnv") or {}).items() if isinstance(k, str) and isinstance(v, str)}
+        env = {**os.environ, **cluster_env, **extra_env, **self.s.env, "WFE_ATTEMPT": attempt, "PWD": str(cwd), "NO_COLOR": "1"}
         # better_git_strategy p1: the folder around the checkout (the run envelope:
         # declared run files, staged inputs, run-local outputs) and the project
         # workspace it came from; a remote worker's claim names its own envelope.
@@ -783,8 +967,20 @@ class Executor:
         # Every HEARTBEAT_SECONDS, or at once when the detail changed (p3); the load
         # sample changes every time and is not a reason. A failed send stays due.
         beat = time.monotonic()
+        if LOGIN_DUE.is_set() or time.monotonic() - self.login_checked >= LOGIN_CHECK_SECONDS:
+            LOGIN_DUE.clear()
+            self.login_checked = time.monotonic()
+            login = self.claude_login()
+            if login is not None:
+                self.last_beat = None  # the result goes out with this beat
+            if login is not None and (self.login is None or login["ok"] != self.login["ok"]):
+                self.log(f"agent login check: {'ok' if login['ok'] else 'FAILED'} ({login.get('detail')})")
+            self.login = login
         if self.last_beat is None or beat - self.last_beat >= HEARTBEAT_SECONDS or detail != self.last_detail:
-            self.wfe("exec", "heartbeat", "--pid", str(os.getpid()), "--detail", detail, "--facts-json", json.dumps({"load": self.host_load()}))
+            facts: dict = {"load": self.host_load()}
+            if self.login is not None:
+                facts["agentLogin"] = {"claude": self.login}
+            self.wfe("exec", "heartbeat", "--pid", str(os.getpid()), "--detail", detail, "--facts-json", json.dumps(facts))
             self.last_beat, self.last_detail = beat, detail
         # The keeper runs beside the ticks (p4): no reconcile judges a launch in
         # progress. Bounded, so a stuck claim cannot stop reconciliation for good.
@@ -796,6 +992,43 @@ class Executor:
             for n in notes:
                 self.log(f"reconcile: {n}")
             self.last_reconcile = time.monotonic()
+
+    def claude_login(self) -> dict | None:
+        """Whether Claude Code is logged in on this host (`claude auth status`, as `agdevctl host_checks` does at
+        install): ok when it says loggedIn and its `loginExpiresAt`, if any, has not passed. None when this host
+        launches no Claude Code (a trial command, no claude_code profile, no binary): nothing is reported."""
+        if self.s.agent_command:
+            return None
+        agent = None
+        for name in [self.s.profile, *_profile_names()]:
+            try:
+                a = resolve_spec_role(SPEC, ROLE, profile_override=name, check_available=False)
+            except Exception:  # noqa: BLE001 - a profile that does not resolve is not this check's
+                continue
+            if a.harness == "claude_code":
+                agent = a
+                break
+        if agent is None:
+            return None
+        env = {**os.environ, **self.s.env, **dict(getattr(agent, "environment", {}) or {})}
+        binary = shutil.which("claude", path=env.get("PATH")) or str(Path.home() / ".local/bin/claude")
+        if not os.access(binary, os.X_OK):
+            return None
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            done = subprocess.run([binary, "auth", "status"], capture_output=True, text=True, env=env, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return {"ok": False, "at": at, "detail": f"claude auth status did not answer ({error})"}
+        try:
+            status = json.loads(done.stdout or "{}")
+        except ValueError:
+            status = {}
+        if done.returncode != 0 or status.get("loggedIn") is not True:
+            return {"ok": False, "at": at, "detail": "not logged in" + (f" ({(done.stderr or '').strip()[-160:]})" if done.stderr.strip() else "")}
+        expires = status.get("loginExpiresAt")
+        if isinstance(expires, str) and expires < time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()):
+            return {"ok": False, "at": at, "detail": f"the login expired at {expires}"}
+        return {"ok": True, "at": at, "detail": f"logged in ({status.get('authMethod') or 'unknown method'})" + (f", expires {expires}" if expires else "")}
 
     def host_load(self) -> dict:
         """What this host measures of itself now (improve_wfrun p4): evidence
@@ -853,6 +1086,7 @@ class Executor:
         if r.attempt in due:
             self.stop_group(r, "stop or cancel requested")
         elif time.monotonic() - r.started > self.s.timeout_seconds:
+            r.timed_out = True
             self.stop_group(r, "the attempt's time budget ran out")
         self.attach(r)
         if r.abandon:
@@ -899,8 +1133,12 @@ class Executor:
         store, at the first pass, FULL_CLAIM_SECONDS after this lane's last claim,
         and whenever the store holds a queued job or cannot tell. A claim of an
         empty queue only reads, so skipping it changes nothing."""
-        if self.store is None or self.last_claim is None or time.monotonic() - self.last_claim >= FULL_CLAIM_SECONDS:
+        if self.remote is not None and self.remote.draining():
+            return False  # the claim's own answer while the follower drains: idle, nothing asked
+        if (self.store is None and self.remote is None) or self.last_claim is None or time.monotonic() - self.last_claim >= FULL_CLAIM_SECONDS:
             return True
+        if self.remote is not None:
+            return self.remote.queued() is not False
         return queued_job(self.store) is not False
 
     def claim_once(self) -> str:
@@ -977,8 +1215,12 @@ class Executor:
             args += ["--exit-code", str(code)]
         if r.abandon:
             args += ["--interrupted", r.abandon]
+        elif r.timed_out and not getattr(r.proc, "lost", False):
+            args += ["--interrupted", f"stopped at the time limit ({int(self.s.timeout_seconds)} s)", "--kind", "timeout"]
         if r.reported and not r.attached:
             args += ["--attached", r.reported]  # recorded with the end, or named in its detail
+        if getattr(r.proc, "lost", False) or code is None or code != 0:
+            LOGIN_DUE.set()  # failure_farming p3: a failed attempt may be a lost login; checked at the next beat
         result = self.wfe(*args)
         how = "lost" if getattr(r.proc, "lost", False) else f"signal {signal.Signals(-code).name}" if code is not None and code < 0 else f"exit {code}"
         how = f"{r.abandon}; {how}" if r.abandon else how
@@ -1047,15 +1289,18 @@ class Executor:
 
     def loop(self, halt: threading.Event, once: bool = False) -> None:
         """Ticks until halted (or, with ``once``, until nothing is left to do)."""
+        failures = Failures(self.log, "tick failed")
         while not halt.is_set():
+            wait = POLL_SECONDS
             try:
                 state = self.tick()
+                failures.ok()
             except Exception as error:  # noqa: BLE001 - keep serving; the next tick retries
-                self.log(f"tick failed: {error}")
+                wait = failures.failed(error)
                 state = "error"
             if once and state in ("idle", "error"):
                 break
-            halt.wait(POLL_SECONDS)
+            halt.wait(wait)
         for r in self.held():
             # The agent keeps running in its own session; a restarted executor
             # finds it alive and adopts it (adopt, reconcile).
@@ -1064,24 +1309,49 @@ class Executor:
     def keep_forever(self, halt: threading.Event) -> None:
         """The keeper (p4): heartbeat and reconcile on a thread of their own,
         so a launch or a publication in a tick never delays them."""
+        failures = Failures(self.log, "keeper")
         while not halt.is_set():
+            wait = POLL_SECONDS
             try:
                 self.keep()
+                failures.ok()
             except Exception as error:  # noqa: BLE001 - said; the next beat retries
-                self.log(f"keeper: {error}")
-            halt.wait(POLL_SECONDS)
+                wait = failures.failed(error)
+            halt.wait(wait)
+
+    def keep_services(self, halt: threading.Event) -> None:
+        """Project services (fixes/project-services, docs/services.md): this
+        node's pass, on a thread of its own so that a clone never delays a
+        heartbeat or a claim. Every minute while the node holds services,
+        every five while it holds none (a new declaration is then picked up
+        within that time)."""
+        failures = Failures(self.log, "project services")
+        halt.wait(SERVICES_FIRST_SECONDS)
+        while not halt.is_set():
+            wait = SERVICES_SECONDS
+            try:
+                answer = self.wfe("exec", "services", timeout=SERVICES_TIMEOUT_SECONDS)
+                for line in answer.get("log", []):
+                    self.log(f"services: {line}")
+                if not answer.get("services"):
+                    wait = SERVICES_IDLE_SECONDS
+                failures.ok()
+            except Exception as error:  # noqa: BLE001 - said; the next pass retries
+                wait = max(SERVICES_SECONDS, failures.failed(error))
+            halt.wait(wait)
 
     def serve(self, once: bool = False) -> None:
         lanes = f"lanes {', '.join(self.lanes)} beside the default lane" if self.lanes else "the default lane"
         self.log(f"{self.name} workflow-run executor{f' (worker {self.s.worker})' if self.s.worker else ''}: {lanes}, as many attempts as the coordinator admits, polling every {POLL_SECONDS} s")
         gate = (f"claims skipped while {self.store_note} holds no queued job, a full claim per lane at least every {FULL_CLAIM_SECONDS:.0f} s"
-                if self.store is not None else f"every pass claims ({self.store_note})")
+                if self.store is not None or self.remote is not None else f"every pass claims ({self.store_note})")
         self.log(f"idle cost: {gate}; heartbeat every {HEARTBEAT_SECONDS:.0f} s and on a change of state")
         self.adopt()
         halt = threading.Event()
         if not once:
             self.keeper = threading.Thread(target=self.keep_forever, args=(halt,), daemon=True, name="wfexec-keeper")
             self.keeper.start()
+            threading.Thread(target=self.keep_services, args=(halt,), daemon=True, name="wfexec-services").start()
 
         def leave(signum, frame):  # noqa: ARG001
             halt.set()

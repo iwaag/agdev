@@ -17,13 +17,17 @@ A machine requester on this installation (Observer asking a recovery agent) open
 itself, durably and idempotently (`server/submissions.ts`):
 
 - `wfe submit --requester <name> --workflow <project>/<workflow> --key <key> --text-file <file|->
-  [--about <text>] [--workspace <id>]`, or `POST /api/submissions` `{requester, workflow, key, text,
-  about?, workspace?}`.
+  [--about <text>] [--subject <workspace>:<workflow>/<run>] [--workspace <id>]`, or `POST
+  /api/submissions` `{requester, workflow, key, text, about?, subject?, workspace?}`.
+- `subject` (fixes/run-status-gaps): the run the submission is about — Observer's is the run it asks
+  to recover. It is kept on the job (`jobs.subject`) and in the source; while the submitted run has
+  an open attempt or a queued job, the subject's status reads `Recovering · <run> is on it`
+  (docs/runs.md) and a conversation lists it as `held[].recovery`.
 - Receipt `submission:<requester>:<key>`: the same receipt is the same run (`200`, `duplicate`); a new
   one is created once (`201`) and started by the execution queue (job receipt `request:<receipt>`).
   `GET /api/submissions/<receipt>` (`wfe submit --show <receipt>`) names the bound run.
 - The run's input is an ordinary `request` in the requester's name, with `source {kind: submission,
-  requester, receipt, at, about}`.
+  requester, receipt, at, about, subject}`.
 - Permission: `<area>/submitters.json` `{version: 1, submitters: [{name, workflows:
   ["<project>/<workflow>", …]}]}` and nothing else — without that file nobody may submit. A malformed
   file is refused (`503`), never read as empty. The workflow must take requests.

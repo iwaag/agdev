@@ -20,6 +20,24 @@ export function areaInstance(area: string): string | null {
   try { return String((JSON.parse(readFileSync(join(area, 'instance.json'), 'utf8')) as { id?: string }).id ?? '') || null } catch { return null }
 }
 
+// The installation's slug (`a`, `b`; <area>/instance.json), which new run ids carry (update_from_parent p2).
+// The service and the CLI name their area once; otherwise WFE_AREA or the registry's folder is used.
+let slugArea: string | null = null
+const slugs = new Map<string, string | null>()
+export function useSlugArea(area: string) { slugArea = area }
+// The area the slug is read from (also where its registry is, unless WFE_REGISTRY names another).
+export function slugAreaDir(): string | null { return slugArea ?? process.env.WFE_AREA ?? (process.env.WFE_REGISTRY ? dirname(resolve(process.env.WFE_REGISTRY)) : null) }
+export function installationSlug(): string | null {
+  const area = slugAreaDir()
+  if (!area) return null
+  if (!slugs.has(area)) {
+    let slug: string | null = null
+    try { slug = String((JSON.parse(readFileSync(join(area, 'instance.json'), 'utf8')) as { slug?: string }).slug ?? '') || null } catch { slug = null }
+    slugs.set(area, slug)
+  }
+  return slugs.get(area) ?? null
+}
+
 export function instanceMismatch(area: string, expected = process.env.AGDEV_INSTANCE_ID): string | null {
   const here = areaInstance(area)
   if (!expected || !here || expected === here) return null

@@ -60,14 +60,18 @@ uid>` (the child's move — the child is observed as a run of its own),
 relayed fact waits for this run's agent and no job is queued (an unowned
 continuation, recoverable like any other).
 
-## `wfe observe [--json] [--workspace <id>] [--run <wf>/<run>] [--terminal]`
+## `wfe observe [--json] [--workspace <id>] [--run <wf>/<run>] [--terminal] [--view work] [--max-age <s>] [--local]`
 
 Without `--terminal`, completed or cancelled runs are listed only when they
 have outstanding publication or integration work, a problem, or a recovery
 not yet followed by an attempt. A monitor that tracks a run asks for it by
 name (`--run <workspace>:<workflow>/<run>`, repeatable), which lists it
 whatever its state. The same document is served at `GET /api/observe`
-(`?workspace=`, `?run=` repeatable, `?terminal=1`). The document:
+(`?workspace=`, `?run=` repeatable, `?terminal=1`, `?view=work`,
+`?maxAge=<s>`, `?profile=1`). `wfe observe` reads it through the running
+service, and computes it in its own process only with `--local` or when no
+service answers. How fresh an answer is, and what each question costs, is
+below in *Cost and freshness*. The document:
 
 ```json
 {
@@ -87,7 +91,8 @@ whatever its state. The same document is served at `GET /api/observe`
     "overdue": [ { "job": 9, "workspace": "…", "run": "…", "uid": "…", "until": "…", "decision": 7 } ], "lastTurn": { "id": 3, "state": "ended", "ended": "…", "outcome": "…", "decisions": 2 } },
   "workspaces": [ { "id": "jevlab", "available": true, "problem": null } ],
   "runs": [ { …one run, below… } ],
-  "problems": [ { "code": "…", "message": "…" } ]
+  "problems": [ { "code": "…", "message": "…" } ],
+  "snapshot": { "computedAt": "…", "ageSeconds": 4.2, "durationMs": 310, "refreshing": false, "lastError": null, "full": false }
 }
 ```
 
@@ -112,9 +117,9 @@ One run:
 | `attempts` | `{count, beganSeq, open: {id, began, reason, backend, agent} \| null, last: {id, outcome, ended, detail} \| null, ends: [{attempt, seq, at, outcome, held, cause, recovered}]}` — `beganSeq` is the sequence of the latest `attempt.begin`; `ends` (p8 ex1) the last five attempt ends with the hold each derived, its cause and whether a recovery followed it |
 | `session` | agent_session p1, from the record ([sessions.md](sessions.md)): `{policy: fresh \| run, current: {id, began, attempts, attached, mismatch} \| null, count, ended: [{id, state, at, by, reason}]}` (the last three replaced or retired). A session is a conversation, not a process: it proves no liveness and its age is no stall timer |
 | `process` | the open (or last) attempt's host facts: `{attempt, state: launching \| running \| ended, host, local, pid, alive, began, ended, exit, signal, outcome, stopRequested, session: {id, resumed} \| null (from the record), group: {members, cpuSeconds} \| null, log: {last, bytes, turns, session, problem, openTool: {name, since, timeoutSeconds, summary} \| null, ended: {subtype, stopReason} \| null, backgroundStopped, partial}}`; `alive`/`group`/`log` are `null` with a reason in `unavailable` when not observable here. `log.ended` is the harness's own end of the session; `backgroundStopped` counts background tasks the harness reported stopped (they die with the session); `partial` says the tail did not reach the log's start |
-| `queue` | `{job: {id, kind, state, created, reason, receipt, decision, decisionId, deferUntil, reconsider, admission} \| null, position, ahead: [{uid, kind, state}]}` — `admission` (p4): `awaiting` (warden's decision), `deferred` (`deferUntil`, `reconsider`), `admitted` (its node's next claim), `claimed`; an area without coordination reads `admitted` |
+| `queue` | `{job: {id, kind, state, created, reason, receipt, decision, decisionId, deferUntil, reconsider, admission, blocked} \| null, position, ahead: [{uid, kind, state}]}` — `admission` (p4): `awaiting` (warden's decision), `deferred` (`deferUntil`, `reconsider`), `admitted` (its node's next claim), `claimed`; an area without coordination reads `admitted`; `blocked` (fixes/run_selflock): `{since, reason}` while the run's own state keeps the queued job from starting (its context cannot be prepared), else null |
 | `inputs` | `{questions: [{id, node, to, asked, state}], answeredNotTakenUp: [q…], instructionsPending: n}` |
-| `waiting` | `{reason, responsible, since}` — what the run waits for and whose move it is: `person:<name>`, `executor` (an answer recorded, ready work, an admitted job), `coordination` (p4: a queued job awaiting warden's decision or deferred by it), `external:<ref>`, `recovery` (an interrupted/unknown hold) or `none` |
+| `waiting` | `{reason, responsible, since}` — what the run waits for and whose move it is: `person:<name>`, `executor` (an answer recorded, ready work, an admitted job), `coordination` (p4: a queued job awaiting warden's decision or deferred by it), `external:<ref>`, `recovery` (an interrupted/unknown hold; `person:<to>` once it is handed off, failure_farming p2) or `none`. Input the record owes the executor with no job — every entry of `owedInputs()` but the work readings: an answer not taken up (also to a question no node waits on), a child's fact, an instruction, a correction, requested changes, released work ([runs.md *Continuation*](runs.md#continuation-fixeschat_stall-p1)) — is `executor`, its reasons joined, before any waiting node's holder is named (fixes/run_selflock, fixes/chat_stall p1): the same list the status and the scheduler read, so owed input is never read as a child's or a person's move |
 | `progress` | `{seq, at, op, by, attempt}` of the last report the run's agent made itself (an executor operation in its name); null when it never reported |
 | `recoveries` | `run.recover` entries: `{seq, at, by, incident, attempt, agent: {run, attempt}}` |
 | `publication` | `{failed: [{id, kind, error}], attention: […], pending: […]}` checkpoints that are not published |
@@ -133,6 +138,64 @@ times); still changing, it is reported with `consistent: false`. The
 executor's rows are read in one SQLite read transaction. A decision made on
 an observation must still be revalidated at the operation it leads to
 (`--expect-seq`, the attempt guard of `run.recover`).
+
+### Cost and freshness (fixes/longtask_board p1)
+
+The whole observation is a **snapshot** the WFE service keeps and refreshes
+in the background:
+
+- One refresh runs at a time. The next one starts 15 s after the last one
+  ended.
+- Every answer carries
+  `snapshot: {computedAt, ageSeconds, durationMs, refreshing, lastError, full}`.
+- `?maxAge=<s>` (`--max-age`, default 30) says how old an answer may be.
+  - An older snapshot waits up to 10 s for a refresh.
+  - If none ends in time, the old snapshot is served with the problem
+    `snapshot-stale`.
+  - `maxAge=0` waits for a refresh that began after the request.
+- A failed refresh keeps the last snapshot, with the problem
+  `snapshot-error`.
+- Before the first refresh has ended, the answer is
+  `503 snapshot-not-ready`.
+
+A refresh costs the runs that can still change. Runs found settled are kept
+in `<area>/.local/observe/settled.json`, each with the evidence it was judged
+on. A settled run is read again when any of these changes:
+
+- the stat of its `run.json`, of its copy's `copy.json`, or of its copy's
+  `source/.git`;
+- its workspace's `project.yaml`;
+- one of its `checkpoints` or `integrations` rows, updated since the last
+  refresh (one query, with a 60 s overlap).
+
+Otherwise it costs those stats only.
+
+The index is a cache, never an authority:
+
+- deleting it only makes the next refresh full;
+- once a day a refresh ignores it (`snapshot.full`);
+- `--terminal` and named runs never use it.
+
+Whether a run is settled is a pure function of:
+
+- its record;
+- its copy's state;
+- its problems;
+- its `checkpoints` and `integrations` rows.
+
+It never depends on the clock. A rule that needs more must keep the run out
+of the index.
+
+Which question to ask:
+
+| Consumer | Query | Cost |
+| --- | --- | --- |
+| "What is in progress?" (signaller, boards) | `?view=work`: runs with a queue job, an open attempt, a launching or running process, or the situation `executing`, `stopping`, `due`, `not-started`, `interrupted` or `unknown`. `workspaces` is left out. | from the snapshot |
+| A monitor of everything (agobserver) | the default, with the `maxAge` it can accept | from the snapshot |
+| One workspace's open runs | `?workspace=<id>` | from the snapshot |
+| One known run, fresh | `?run=<ws>:<wf>/<run>[&terminal=1]` | its cost follows the names given: no listing |
+| History | `?terminal=1`, computed in full each time | for people and audits, not for polling |
+| Where the time goes | `?profile=1` (or `AGDEV_OBSERVE_PROFILE=1` for the CLI): a fresh computation with the index read only, and `profile: {totalMs, phases, counts, workspaces}` | one computation |
 
 ### Bounded reads
 
@@ -179,9 +242,11 @@ wfe run recover <run> --incident <id> --attempt <the ended attempt> --reason <te
   refuses a decision made on an older view, and no attempt of the run may be
   open in the record or alive on this host (`recover-process-alive`): one
   writer per run copy.
-- **Budget:** at most 2 recoveries since the run's last person-originated
-  control (`run.resume`, an answer, an instruction) or its creation
-  (`recover-budget`); then a person decides. The same `--incident` and
+- **No budget here** (failure_farming p2: the `RECOVERY_BUDGET` WFE declared
+  was never checked, and is removed). Observer bounds the chain: at most
+  `max_assignments` recovery assignments per incident (2 by default), and
+  the same cause after two recoveries in a row is told to the owners instead
+  (agobserver `docs/workflow.md`). The same `--incident` and
   attempt are recorded once (receipt `recover:<incident>:<attempt>`), so a
   retransmission or a second recovery task for the same episode is a no-op.
 - **Who:** inside a recovery attempt (`WFE_ATTEMPT` of another run), the
@@ -197,3 +262,57 @@ wfe run recover <run> --incident <id> --attempt <the ended attempt> --reason <te
 - **Not granted:** replaying side effects, accepting a result, changing the
   plan, answering a question. An interrupted attempt is not permission for
   any of these.
+- A recovery lifts a hand-off (below) with the hold.
+
+## `wfe run handoff` (`run.handoff`, failure_farming p2)
+
+When whoever looked at an interrupted or unknown hold concludes that a retry
+cannot help and a person must act — a lost login on the execution node, a
+credential, a missing machine, a decision outside the run — the conclusion
+becomes a record instead of a sentence in a report.
+
+```text
+wfe run handoff <run> --needs <what a person must do> [--to <person>]
+                      [--then <command to run afterwards>] [--incident <id>] [--by <name>]
+```
+
+- **Allowed on** a hold of kind `interrupted` or `unknown` with no open
+  attempt (`state`, `attempt-open` otherwise). The hold stays; it gains
+  `handoff: {to, needs, then, by, at, seq, incident}`. `--to` defaults to the
+  person the run acts for (`input.onBehalfOf`).
+- **What reads it:** `wfe observe` names `waiting.responsible: person:<to>`
+  with `needs` (and `then`) as the reason, and `hold.handoff`; `situation()`
+  is `awaiting-person`; the status reads **Needs a person · <needs>** with
+  `then` in its detail; `wfe run show` prints both. A delegating parent gets
+  the child fact `needs-person`, which wakes it ([delegation.md](delegation.md)).
+  Observer classifies the run `awaiting-person` (`handed-off`, quiet), closes
+  the open incident on that episode `handed-off`, assigns no further recovery
+  for it, and tells the owners once in the hand-off's own words (Slack DM).
+- **Lifted by** `wfe run recover` (after the person acted: usually the
+  `--then` command) or a person's `wfe run resume`, with the hold.
+
+## End kinds (failure_farming p3)
+
+An attempt's end may carry a **kind**: what is known about why it ended, beyond its exit code. Kinds are added
+only after a real case has been seen.
+
+| kind | decided by | how |
+| --- | --- | --- |
+| `auth` | WFE (`ExecStore.finished`, `server/endKind.ts`), for every node | the tail of the attempt's log (256 KiB; every node ships its log before it reports the end) has an event with `"error":"authentication_failed"`, and no successful `result` comes after it. Claude Code writes "Not logged in · Please run /login" or "Failed to authenticate: OAuth session expired …". The end is `interrupted` whatever the exit code |
+| `timeout` | the executor (`wfexec` stopped it at `timeout_seconds`) | `wfe exec finished … --interrupted "stopped at the time limit (<n> s)" --kind timeout` |
+
+- The `attempt.end` entry carries `kind` and `worker`. The hold's cause becomes
+  `{code: process, detail, kind, worker}`, visible in `wfe observe` as `hold.cause` and in `attempts.ends[]`. The
+  status reads "The agent's login was lost on <node>" or "Stopped at the time limit (<n> s)". Only entries written
+  since p3 carry a kind; older histories replay as they were.
+- **A lost login is handed to a person at once.** Right after an `auth` end, WFE records `run.handoff` by `wfe`:
+  - to the person the run acts for (`input.onBehalfOf`, else "the owner");
+  - needs: "Log in to Claude Code on <node> (<label>) …";
+  - then: `wfe run recover <run> --workspace <ws> --incident login:<node>:<attempt> --attempt <attempt> --reason
+    "login restored on <node>" --by <you>`.
+
+  No recovery is assigned. A delegating parent is woken (`needs-person`). Observer tells the owners once per node
+  and episode, in one message naming every run held there. WFE continues these runs itself when the node's login
+  check passes ([workers.md](workers.md) *Agent login*), once per run and node. If a run ends `auth` again after that,
+  its hand-off says that the check passes while sessions fail, and it stays with the person.
+- Observer's repeat signature for such a hold is `process:<kind>`, so a later crash is not "the same cause".

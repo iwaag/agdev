@@ -72,7 +72,7 @@ export async function planTransition(ds: ConversationService, only: string[] = [
     const others: TransitionPlan['others'] = []
     for (const r of earlier) {
       const rec = await read(r)
-      if (rec && rec !== 'unregistered' && !['completed', 'cancelled'].includes(situation(rec))) others.push({ run: r, situation: situation(rec) })
+      if (rec && rec !== 'unregistered' && !['completed', 'cancelled', 'handed-back'].includes(situation(rec))) others.push({ run: r, situation: situation(rec) })
     }
     const base = { conv: c.id, room: c.state, facilitated, run: conductor, others, earlier, recorded }
     if (!conductor) { out.push({ ...base, decision: 'no-conductor', before: null, standing: null, rests: false, held: [], note: 'no conductor run is named or was started here' }); continue }

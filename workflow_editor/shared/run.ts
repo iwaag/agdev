@@ -14,12 +14,14 @@ import {
   type ExternalOutput, type InputSet, type SetObservation, type ShareRef, type Staging,
 } from './shares.ts'
 import { ID_PATTERN, INSTANCE_ID, NODE_PATTERN, PROFILE_PATTERN, normalizeRepoPath, type Edge } from './model.ts'
+import { WORKFLOW_TALK } from './workflowTalk.ts'
+import type { Disposition, ReservedPoint, ReviewObligation, RunCycle } from './cycle.ts'
 import {
-  DELEGATION_ID, DISPOSITIONS, EVENT_TYPES, WAKING, isOpenDelegation, latestResult, openRevision, pendingEvents, questionEvent,
+  DELEGATION_ID, DISPOSITIONS, EVENT_TYPES, WAKING, isOpenDelegation, latestResult, openRevision, owedAnswers, owedText, parentMove, pendingEvents, questionEvent,
   type ChildRef, type Delegation, type DelegationEvent, type DelegationRevision, type DelegationTarget, type ResultManifest, type TransportRef,
 } from './delegation.ts'
 import {
-  REVIEW_ID, REVIEW_OUTCOMES, isAwaitingPerson, openContinuations, startedInstances,
+  REVIEW_ID, REVIEW_OUTCOMES, isAwaitingPerson, openContinuations, openReleases, startedInstances,
   type CleanupResult, type ReviewRound, type ReviewSubject, type SubjectServing,
 } from './humanReview.ts'
 
@@ -29,14 +31,37 @@ export const describeSteps = (d: DocSteps) => [d.plan && 'plan talk', d.reports 
 // Where run folders live in a project (docs/runs.md).
 export const RUNS_ROOT = 'devdocs/runs'
 export const runFolder = (r: RunRef) => `${RUNS_ROOT}/${r.workflow}/${r.run}`
+// A run's frozen files (definition bundle and catalog snapshot): fixed when the
+// run is created, checked by hash on every read, changed only by the
+// coordinator (run.adjust). A worker's upload never changes them
+// (double_layer_network p2). `path` is relative to the run's tree.
+export const isFrozenRunFile = (r: RunRef, path: string) => {
+  const p = path.replace(/^\.\//, '').replace(/\/$/, ''), dir = runFolder(r)
+  return p.startsWith(`${dir}/definition/`) || p === `${dir}/context/node-catalog.json`
+}
 export const RUN_ID = /^run-[a-z0-9][a-z0-9_.-]{0,59}$/
+// update_from_parent p2: a new run's id carries the installation, `run-<slug>-NNN` (`run-b-014`), numbered
+// among this installation's own ids, so two installations never write the same record path in a shared
+// project. Older `run-NNN` ids stay as they are. Without a slug (a bare checkout) the old form is made.
+export const INSTALLATION_SLUG = /^[a-z0-9]{1,16}$/
+export function nextRunName(used: Iterable<string>, slug: string | null): string {
+  const s = slug && INSTALLATION_SLUG.test(slug) ? slug : null
+  const own = s ? new RegExp(`^run-${s}-(\\d+)$`) : /^run-(\d+)$/
+  const nums = [...used].map(r => own.exec(r)?.[1]).filter((x): x is string => !!x).map(Number)
+  return `run-${s ? `${s}-` : ''}${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(3, '0')}`
+}
+// A run id inside a reference (`<project>/<workflow>/<run>`, a path): either form.
+export const RUN_ID_TEXT = 'run-[a-z0-9][a-z0-9_.-]*'
 export const QUESTION_ID = /^q[0-9]{1,6}$/
 export const NODE_STATES = ['pending', 'running', 'waiting', 'completed', 'failed', 'cancelled'] as const
 export type NodeState = typeof NODE_STATES[number]
 // `idle` (workflow_editor p18): a standing run (a conversation's conductor)
 // whose recorded work is all done rests between turns: open for the
 // conversation's next event, never completed by its last node.
-export const EXECUTION_STATES = ['not-started', 'in-progress', 'stopped', 'completed', 'cancelled', 'idle'] as const
+// `handed-back` (workflow_oriented p3): the requester answered that the request belongs in another
+// workflow; the run is final (not failed, not completed, not integrated) and the request was made
+// again there (docs/runs.md *Choice and hand-back*).
+export const EXECUTION_STATES = ['not-started', 'in-progress', 'stopped', 'completed', 'cancelled', 'idle', 'handed-back'] as const
 export type ExecutionState = typeof EXECUTION_STATES[number]
 
 export class RunError extends Error {
@@ -76,6 +101,7 @@ export interface RunInput {
   recordedBy?: string // from a person: who saved them, when not the author
   requester?: string // request: the agent that constructed it
   onBehalfOf?: string
+  givenAs?: Record<string, string> // expo p1 ex3: a person's name as it was given, when it differs from the installation's person (recorded as that person)
   entrustedBy?: EntrustRef
   original?: string // run-relative file keeping the input a request was derived from
   source?: SourceRef // where the words were said or posted
@@ -93,6 +119,52 @@ export interface RunInput {
   // cited commit, with its review and the projects grounded on it
   // (attachments/braindump-<path>@<commit12>.md).
   attachments?: InputAttachment[]
+  // big_long_task p3 (docs/manifests.md): the accepted manifest this run was
+  // given — an English agreement for a long task, frozen as a version of its
+  // conversation's manifest. Its bytes are `file` in the run folder; every
+  // delegation from this run carries the same version on (`via` names the run
+  // that handed it on).
+  // big_long_task p4: `manifest` is its id and `catalog` the commit holding its bytes; a reference written
+  // before p4 names the conversation instead (resolved through the manifests' aliases).
+  manifest?: { manifest?: string; conversation?: string; version: number; sha256: string; bytes: number; accepted: { at: string; by: string }; catalog?: { commit: string; path: string }; file: string; purpose: string; via?: string }
+  handedBackFrom?: string // workflow_oriented p3: <project>/<workflow>/<run> this request was handed back from
+  workflowChosen?: false // workflow_oriented p3: a person's request that named no workflow (a freework run; its consultation chooses)
+  // ultracheap_task p1 (docs/assignments.md): the task this run serves and the execution profiles it assigns,
+  // frozen with the request. Every delegation of the run carries it on (`via`); the run's own profile is the
+  // task's for its project, else the task's default, before its workflow's (a person's resume choice still wins).
+  assignment?: RunAssignment
+  // situation_aware_workflow p1 (docs/cycles.md): the cycle of a long task this run serves, frozen when signaller
+  // claimed it (task, cycle, pinned manifest, the review policy then). Absent: one-off work. Carried by every local
+  // delegation and hand-back (`via`); a retry or resume reads this frozen copy.
+  cycle?: RunCycle
+}
+
+export interface RunAssignment { task: string; profiles: { default?: string; projects?: Record<string, string> }; by: string; at: string; via?: string }
+
+const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+// A request's assignment, checked: a task id and at least one profile name.
+export function validAssignment(a: unknown): RunAssignment {
+  const o = (a ?? {}) as Partial<RunAssignment>
+  if (typeof o.task !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9:._/-]{0,127}$/.test(o.task)) throw new Error('an assignment names its task (1–128 of A-Z a-z 0-9 : . _ / -)')
+  const p = (o.profiles ?? {}) as RunAssignment['profiles']
+  const out: RunAssignment['profiles'] = {}
+  if (p.default !== undefined) { if (typeof p.default !== 'string' || !PROFILE_NAME.test(p.default)) throw new Error(`assignment: "${String(p.default)}" is not a profile name`); out.default = p.default }
+  if (p.projects !== undefined) {
+    const projects: Record<string, string> = {}
+    for (const [k, v] of Object.entries(p.projects ?? {})) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(k) || typeof v !== 'string' || !PROFILE_NAME.test(v)) throw new Error(`assignment: "${k}=${String(v)}" is not <project>=<profile>`)
+      projects[k] = v
+    }
+    if (Object.keys(projects).length) out.projects = projects
+  }
+  if (!out.default && !out.projects) throw new Error('an assignment names at least one profile (a default, or one for a project)')
+  return { task: o.task, profiles: out, by: typeof o.by === 'string' && o.by.trim() ? o.by.trim() : 'unknown', at: typeof o.at === 'string' ? o.at : new Date().toISOString(), ...(typeof o.via === 'string' && o.via ? { via: o.via } : {}) }
+}
+
+// The profile a run's assignment gives it: its project's, else the default; null when the assignment names none for it.
+export function assignedProfile(a: RunAssignment | undefined, project: string | undefined): string | null {
+  if (!a) return null
+  return (project ? a.profiles.projects?.[project] : undefined) ?? a.profiles.default ?? null
 }
 
 export function requestFrom(input: Pick<RunInput, 'kind' | 'from'>): 'person' | 'agent' {
@@ -129,7 +201,7 @@ export interface NodeAssignment { node: string; previous: string | null; at: str
 // it was prepared with — the local snapshot's opaque id, the fingerprint
 // and each source's identity and hash, never override text or a host path.
 // Attempts before p13 recorded only `guides` (the workflow's guides by hash).
-export interface AttemptSettings { agent: string; profile: string | null; backend: string | null; contract: { name: string; sha256: string } | null; guides?: { path: string; sha256: string }[]; context?: AttemptContext; catalog?: AttemptCatalog; session?: AttemptSession }
+export interface AttemptSettings { agent: string; profile: string | null; profileFrom?: string; backend: string | null; contract: { name: string; sha256: string } | null; guides?: { path: string; sha256: string }[]; context?: AttemptContext; catalog?: AttemptCatalog; session?: AttemptSession; method?: { id: string; sha256: string } }
 // How an attempt uses a harness conversation (agent_session p1,
 // docs/sessions.md). `mode` new: a session created for this attempt, under
 // `id` when the host's harness takes a caller-chosen id (null otherwise:
@@ -215,6 +287,12 @@ export interface BundleEntry {
   sha256: string // of the copied bytes
   definitionDigest: string
   approvals: { intent: string; definition: string }
+  // general_workflow p1: copied from a shared workflow of the owner's catalog (source
+  // shared:<id>): its id, revision and the catalog commit it was materialized at.
+  shared?: { id: string; revision: number; catalog: string }
+  // general_workflow p2: the fragments of the catalog expanded into it (at a position
+  // of the project's own file, or inside the shared workflow), with their revisions.
+  fragments?: { id: string; revision: number; at: string; with?: string[]; replace?: string[]; omit?: string[] }[] // p3: what the position specialized (inner node ids)
 }
 // `effective` (p5): the graph the run follows, compiled from the root
 // workflow and its documentation policy at creation and frozen here. A run
@@ -233,7 +311,10 @@ export type DefinitionSource =
   | { kind: 'published'; project: string; selector: 'default-branch' | 'commit'; repository: string; branch: string; commit: string; definitions: { path: string; repository: string; commit: string } | null; fetch: { state: string; at: string } }
   | { kind: 'workspace'; workspace: string; reason: string; head?: string | null; branch?: string | null; dirty?: boolean }
   | { kind: 'trial'; workspace: string; file: string; sha256: string; head: string | null; dirty: boolean; baseline: { project: string; repository: string; branch: string; commit: string }; draft?: { id: string; revision: number; author: string } }
-export interface DefinitionRef { root: string; workflows: Record<string, BundleEntry>; warnings: string[]; effective?: EffectiveGraph; active?: string; revisions?: Revision[]; source?: DefinitionSource }
+// method (doer p1, docs/execution-methods.md): the execution method the run follows, frozen at creation; absent: created before, carried by builtin.
+// record (controllable_run p1, docs/storage.md *What a run commits*): what the run leaves in the repository, frozen from the workflow's record.repository; absent: all.
+// copy (controllable_run p2): 'none' when the run has no working copy by declaration (execution.copy); absent: a copy.
+export interface DefinitionRef { root: string; workflows: Record<string, BundleEntry>; warnings: string[]; effective?: EffectiveGraph; active?: string; revisions?: Revision[]; source?: DefinitionSource; method?: import('./method.ts').MethodRef; record?: 'all' | 'documents' | 'none'; recordFrom?: 'workflow' | 'project' | 'installation' | 'builtin'; copy?: 'none' }
 export const REVISION_ID = /^r[0-9]{1,4}$/
 export type AdjustSource =
   | { kind: 'answer'; question: string; answer?: number } // the person asked for it in an answer that was taken up
@@ -303,6 +384,8 @@ export interface NodeRecord {
   agreement?: { question: string } // the plan step: the question whose taken-up answer agreed to that document
   retrospective?: Retrospective // recorded afterwards (fix5): work done before it was a node
   assessments?: Record<string, ExpectationAssessment> // improve_wfnode p1, by expectation key: the latest statement of each
+  handover?: string // doer p2: what the next agent must know that the outcome and the diff do not say (required in a scoped attempt)
+  disposition?: Disposition // situation_aware_workflow p1: WFE's evaluation of the node's machine condition, recorded once (review.condition)
 }
 // Whether a result met one expectation of its node (docs/runs.md *Expectation
 // assessments*). A statement by whoever recorded it, with what shows it; none
@@ -328,7 +411,13 @@ export type RetroEvidence =
 // `from` gave the answer; `by` recorded it (the same unless someone relays it).
 // `delegation` (p10): the answer came from the parent's agent of a delegated
 // request — which delegation and which of its answers.
-export interface Answer { text: string; from: string; by: string; at: string; via: string; source?: SourceRef; delegation?: { uid: string; answer: number } }
+export interface Answer {
+  text: string; from: string; by: string; at: string; via: string; source?: SourceRef; delegation?: { uid: string; answer: number }
+  // fixes/chat_stall p1, standing runs only: an answer to a question no node
+  // waits on is one of the conductor's words, briefed to the attempt that
+  // began after it arrived, as an instruction's `seen`.
+  seen?: { attempt: string; seq: number }
+}
 // An additional instruction (p6): the person's further input to a run that
 // is not an answer. Receiving it changes no node; the executing attempt
 // acknowledges it at a node boundary with what it will do.
@@ -341,7 +430,9 @@ export interface Instruction {
   via: string
   source?: SourceRef
   during: string[] // nodes recorded as running when it arrived
-  ack: { by: string; at: string; attempt: string | null; response: string; note: string } | null
+  // notReview (agdev_philosophy p7): acknowledged during an undecided review
+  // round as not concerning it, and why.
+  ack: { by: string; at: string; attempt: string | null; response: string; note: string; notReview?: string } | null
   // p18, standing runs only: the attempt that began after it arrived and
   // was therefore briefed with it. Once that attempt has ended the
   // instruction is consumed, acknowledged or not: it wakes nothing again.
@@ -391,7 +482,25 @@ export interface Question {
   subject?: DocumentEvidence[] // asked from the result-confirmation node: the deliverables it presents (p6)
   presentation?: { id: string; revision: string } // the presentation it asks about (p7); subject = its files
   output?: { id: string; digest: string } // the external output it asks about (project_migration p6); its manifest is in the subject
+  handBack?: ChoiceTarget // workflow_oriented p3: the service's question whether the request belongs there (answers: there | here)
 }
+// workflow_oriented p3 (docs/runs.md *Choice and hand-back*): whether this workflow serves the
+// request or another does, as the executing agent recorded it (`wfe run choice`). `other` asks the
+// requester (`question`); `kept` is their answer *here*, `handedBack` their answer *there*.
+export interface ChoiceTarget { project: string; workflow: string }
+export interface Choice {
+  mode: 'here' | 'other'
+  target: ChoiceTarget | null
+  because: string
+  at: string; by: string; seq: number
+  question?: string
+  kept?: { by: string; at: string; answer: string }
+}
+export interface HandedBack { to: ChoiceTarget & { run: string; workspace: string }; question: string; from: string; answer: string; at: string; by: string; seq: number }
+export const HAND_BACK_ANSWER = /^\s*(there|here)\b/i
+export const handBackAnswer = (text: string): 'there' | 'here' | null => (HAND_BACK_ANSWER.exec(text)?.[1].toLowerCase() as 'there' | 'here' | undefined) ?? null
+// The hand-back question still waiting for the requester's answer (or for the service to act on it).
+export const openHandBack = (s: Pick<RunState, 'questions'>): Question | undefined => Object.values(s.questions ?? {}).find(q => q.handBack && !q.takenUp && !q.withdrawn)
 export interface Artifact { path: string; node: string | null; title: string; by: string; at: string }
 // A presentation (p7, docs/presentations.md): one frozen revision of the
 // run's result, copied into the run folder by the file layer, served on this
@@ -483,6 +592,11 @@ export interface Execution {
 export const ATTEMPT_OUTCOMES = ['exited', 'stopped', 'interrupted', 'unknown'] as const
 export type AttemptOutcome = typeof ATTEMPT_OUTCOMES[number]
 export type HoldKind = 'stopped' | 'interrupted' | 'unknown'
+// doer p2 (docs/execution-methods.md *Scope node*): a run branch's head when an attempt began, and what
+// changed in the copy since then when it ended (paths in all, inside the run folder, outside it, and a few
+// of those outside).
+export interface AttemptHead { path: string; commit: string }
+export interface AttemptChanges { from: AttemptHead[]; paths: number; run: number; outside: number; sample: string[] }
 // Why an attempt's end held the run (project_migration p8 ex1), recorded on
 // holds derived from entries that ask for it (`attempt.end` `explain:
 // cause`); the hold's reason keeps the full sentence. `left-running` and
@@ -492,21 +606,50 @@ export type HoldKind = 'stopped' | 'interrupted' | 'unknown'
 // launched for and did not take up; `process`: the executor saw the process
 // fail (`detail`); `lost`: the process was gone and its outcome is unknown.
 export type HoldCause =
-  | { code: 'left-running' | 'left-ready' | 'left-examples' | 'nothing-recorded'; nodes: string[] }
+  | { code: 'left-running' | 'left-ready' | 'left-examples' | 'nothing-recorded' | 'review-unprepared' | 'node-untouched'; nodes: string[] }
   | { code: 'missed-event'; events: { delegation: string; n: number; type: string }[] }
   | { code: 'missed-correction'; corrections: string[] } // fix6: a correction left unaddressed
   | { code: 'missed-review'; reviews: string[] } // p17: requested changes left unaddressed
-  | { code: 'process'; detail: string }
+  | { code: 'owed-answer'; owed: { delegation: string; question: string; event: number }[] } // cluster_building p2: a child's question taken up and not answered
+  | { code: 'process'; detail: string; kind?: EndKind; worker?: string }
   | { code: 'lost' }
+// failure_farming p3: what an attempt's end is known to be, beyond its exit code, decided by WFE (`auth`: the
+// session's log says the agent's login was lost) or reported by the executor (`timeout`: it stopped the attempt at
+// its time limit). Absent: not known. Carried by `attempt.end` entries written since p3 (with the worker that ran
+// it) into the hold's `process` cause; older entries replay as they were.
+export const END_KINDS = ['auth', 'timeout'] as const
+export type EndKind = typeof END_KINDS[number]
 // The person's words a recorder acted on (p9): when an agent stops, resumes
 // or cancels a run because of an answer or an instruction, it records the
 // operation as itself and names them here.
+// expo p2 (docs/reviews.md *Looked over together*): the person looked over
+// this finished run together with others on an occasion, without assessing it
+// on its own. Weaker than a review, stronger than nothing; no approval, no
+// acceptance, no permission to integrate. `occasion` is free text the core
+// does not interpret; `service` the page or service that recorded it;
+// `relayed` an agent that recorded the person's own words (in its own run).
+export interface LookedOver { by: string; at: string; seq: number; occasion: { label: string; ref?: string }; via: string; service?: string; receipt?: string; relayed?: { by: string; run: string; because: Because } }
+export const LEVELS = ['reviewed', 'looked-over', 'none'] as const
+export type RunLevel = typeof LEVELS[number]
+// The derived level (never stored): a round a person approved > looked over > none.
+// A synthetic check is not a person's review: it counts as none and is said so.
+export function runLevel(s: Pick<RunState, 'reviews' | 'lookedOver'>): { level: RunLevel; synthetic?: boolean; reviewed?: { review: string; by: string; at: string }; lookedOver?: { by: string; at: string; occasion: { label: string; ref?: string } } } {
+  const approved = Object.values(s.reviews ?? {}).filter(r => r.decision?.outcome === 'approved')
+  const real = approved.filter(r => !r.decision!.synthetic).at(-1)
+  const synthetic = approved.some(r => r.decision!.synthetic) || undefined
+  const last = s.lookedOver?.at(-1)
+  const lookedOver = last ? { by: last.by, at: last.at, occasion: last.occasion } : undefined
+  if (real) return { level: 'reviewed', reviewed: { review: real.id, by: real.decision!.by, at: real.decision!.at }, ...(lookedOver ? { lookedOver } : {}), ...(synthetic ? { synthetic } : {}) }
+  if (lookedOver) return { level: 'looked-over', lookedOver, ...(synthetic ? { synthetic } : {}) }
+  return { level: 'none', ...(synthetic ? { synthetic } : {}) }
+}
 export type Because = { kind: 'answer'; question: string; answer: number; from: string } | { kind: 'instruction'; instruction: string; from: string }
 export interface Control {
-  attempt: { id: string; reason: string; began: string; backend: string | null; settings?: AttemptSettings } | null // the open attempt; backend: what served it (Agent ≠ Model)
+  // node (doer p2, scope node): the node the core began this attempt for (null: none, rule 4); absent under scope run.
+  attempt: { id: string; reason: string; began: string; backend: string | null; settings?: AttemptSettings; node?: string | null } | null // the open attempt; backend: what served it (Agent ≠ Model)
   attempts: number
-  last: { id: string; outcome: AttemptOutcome; ended: string; detail: string; backend: string | null } | null
-  hold: { kind: HoldKind; since: string; by: string; reason: string; because?: Because; cause?: HoldCause } | null // nothing resumes it but run.resume
+  last: { id: string; outcome: AttemptOutcome; ended: string; detail: string; backend: string | null; node?: string | null } | null
+  hold: { kind: HoldKind; since: string; by: string; reason: string; because?: Because; cause?: HoldCause; handoff?: Handoff } | null // nothing resumes it but run.resume
   stop: { at: string; by: string; reason: string; because?: Because } | null // stop requested; not yet confirmed by the attempt's end
   // The execution profile a person chose when resuming (project_migration
   // p6 ex2): later attempts resolve it instead of the definition's. Which
@@ -517,6 +660,11 @@ export interface Control {
   profile?: { name: string; seq: number; at: string; by: string; previous: string | null }
 }
 
+// failure_farming p2 (docs/observation.md *Hand-off*): an interrupted or unknown hold handed to a
+// person by whoever concluded that a person must act (a recovering agent, Omni, a person): who,
+// what they must do, the command to run afterwards, and the incident it was concluded for. The
+// hold stays; run.recover or run.resume lifts it with the hand-off.
+export interface Handoff { to: string; needs: string; then: string | null; by: string; at: string; seq: number; incident: string | null }
 // A recovery (observer p3, docs/observation.md): an interrupted or unknown
 // hold lifted by a recovering agent for an incident, naming the attempt
 // whose end held the run and the recovering agent's own run and attempt.
@@ -525,7 +673,6 @@ export interface RecoveryAgent { workspace: string; workflow: string; run: strin
 // (work left ready or an answer recorded, nothing queued, no hold).
 export interface Recovery { seq: number; at: string; by: string; incident: string; attempt: string; lifted: HoldKind | null; reason: string; agent?: RecoveryAgent }
 export const INCIDENT_ID = /^[A-Za-z0-9][A-Za-z0-9:._#-]{0,79}$/
-export const RECOVERY_BUDGET = 2 // recoveries since the last person-originated control, or the run's creation
 
 // Where the run's work is kept (p9, docs/storage.md): its own branch in
 // each repository it owns, the commit each started from and the branch an
@@ -562,17 +709,22 @@ export interface Standing {
   replaces?: string // <project>/<workflow>/<run>: the cancelled conductor this one explicitly replaces
   wakes: StandingWake[]
   // Events present at a transition (establishing an existing run, reopening
-  // a closed room): instruction ids (`i4`) and delegation facts (`d1#3`).
+  // a closed room): instruction ids (`i4`), answers to a question no node
+  // waits on (`q1#0`: answer 0 of q1) and delegation facts (`d1#3`).
   // They continue nothing until released (standing.release, the person's
   // resume); a later attempt may read them, and the brief says they are held.
   held: string[]
 }
-export const STANDING_EVENT = /^(i[0-9]{1,6}|d[0-9]{1,6}#[0-9]{1,6})$/
+export const STANDING_EVENT = /^(i[0-9]{1,6}|d[0-9]{1,6}#[0-9]{1,6}|q[0-9]{1,6}#[0-9]{1,6})$/
 const RUN_NAME = /^[a-z0-9][a-z0-9_.-]{0,63}\/[a-z0-9][a-z0-9_.-]{0,63}\/run-[a-z0-9][a-z0-9_.-]{0,59}$/
 
 export interface RunState {
   schema: string
   project: string
+  // failure_farming p2: cancelled nodes are dropped (their dependants proceed) from the
+  // first entry that carries `drops: 'cancelled'`. Every new entry carries it until the
+  // state has it; a history recorded before replays as it was (a cancelled node blocked).
+  drops?: 'cancelled'
   createdAs?: string // rename/warden: the project this run was created in, when it has since been renamed; its uid keeps it
   workflow: string
   run: string
@@ -595,8 +747,13 @@ export interface RunState {
   sessions?: SessionRecord[] // present once an attempt recorded its session (agent_session p1); the last open one is current
   delegations?: Record<string, Delegation> // present once the first dispatch is recorded (p10, docs/delegation.md)
   corrections?: Record<string, Correction> // present once a delegating run first returned this run's result (fix6)
+  reserved?: Record<string, ReservedPoint> // situation_aware_workflow p1: points reserved for the person this cycle run reached (cycle.reserve)
+  obligations?: Record<string, ReviewObligation> // situation_aware_workflow p3: the person's review of what this one-off run delivers (delivery.require, by WFE)
   reviews?: Record<string, ReviewRound> // present once the first human review round is prepared (p17, docs/reviews.md)
+  lookedOver?: LookedOver[] // present once the person first looked it over together with others (expo p2)
   standing?: Standing // present while the run is (or was) a conversation's standing conductor (p18)
+  choice?: Choice // workflow_oriented p3: the latest choice recorded (wfe run choice)
+  handedBack?: HandedBack // workflow_oriented p3: handed back to another workflow (with `cancelled` set: nothing executes it again)
   artifacts: Artifact[]
   decisions: Decision[]
   cancelled: { reason: string; at: string; by: string; because?: Because } | null
@@ -612,20 +769,31 @@ export interface RunState {
 
 export type OpInput =
   | { op: 'run.create'; project: string; workflow: string; run: string; input: RunInput; executor: Executor; predecessor: RunRef | null; definition: DefinitionRef; context: RunState['context']; nodes: string[]; storage?: RunStorage; standing?: { conversation: string; replaces?: string } }
-  | { op: 'node.start'; node: string; reason?: string }
+  | { op: 'node.start'; node: string; reason?: string; guide?: { ref: string; sha256: string; bytes: number } } // guide (workflow_oriented p2): the node's guide its brief gave, by hash
   | { op: 'node.progress'; node: string; text: string }
-  | { op: 'node.wait'; node: string; reason: string; holder: string; external: string; deadline?: string }
-  | { op: 'node.complete'; node: string; outcome: string; artifacts?: string[]; document?: DocumentEvidence; agreement?: string }
+  | { op: 'node.wait'; node: string; reason: string; holder?: string; external?: string; deadline?: string; delegation?: string }
+  // asGuided (workflow_oriented p3 ex1): completed after the completion check (a node with a guide or
+  // expectations completed under WFE_NODE_MIN_SECONDS after its start, no progress note between), with
+  // how soon and where its text had been given.
+  | { op: 'node.complete'; node: string; outcome: string; artifacts?: string[]; document?: DocumentEvidence; agreement?: string; asGuided?: { seconds: number; given: string[] }; handover?: string }
+  // workflow_oriented p3 ex1: nodes' briefs given to the executing agent, by hash, and at which moment:
+  // `ready` (the attempt's brief, or the answer of the completion that made the node ready), `start`
+  // (also on node.start's own `guide`), `complete-check` (a completion that came too soon).
+  | { op: 'node.given'; given: NodeGiven[] }
   // `claims` is what the caller names; the file layer checks it into `evidence`.
   | { op: 'expectation.assess'; node: string; key: string; status: string; note?: string; evidence?: RetroEvidence[]; claims?: EvidenceClaims }
   | { op: 'node.fail'; node: string; reason: string }
   | { op: 'node.cancel'; node: string; reason: string }
   | { op: 'question.ask'; question: string; node?: string; text: string; to: string; document?: DocumentEvidence; plan?: boolean; subjects?: string[]; subject?: DocumentEvidence[]; presentation?: string; output?: string; adjustment?: string }
-  | { op: 'question.answer'; question: string; text: string; from?: string; source?: SourceRef; delegation?: { uid: string; answer: number } }
+  | { op: 'question.answer'; question: string; text: string; from?: string; source?: SourceRef; delegation?: { uid: string; answer: number }; ifOpen?: boolean }
   | { op: 'instruction.receive'; instruction?: string; text: string; from: string; source?: SourceRef }
-  | { op: 'instruction.ack'; instructions: string[]; response: string; note: string }
+  | { op: 'instruction.ack'; instructions: string[]; response: string; note: string; notReview?: string }
   | { op: 'question.take-up'; question: string; answer?: number }
   | { op: 'question.withdraw'; question: string; reason: string }
+  // workflow_oriented p3: the executing agent's choice; `other` carries the question the service composed.
+  | { op: 'run.choice'; mode: 'here' | 'other'; target?: ChoiceTarget; because: string; question?: { id?: string; text: string; to: string } }
+  // workflow_oriented p3: the service acting on the requester's answer to a hand-back question.
+  | { op: 'run.hand-back'; question: string; answer: 'there' | 'here'; to?: ChoiceTarget & { run: string; workspace: string } }
   | { op: 'artifact.attach'; path: string; node?: string; title?: string }
   | { op: 'run.cancel'; reason: string; because?: BecauseRef }
   | { op: 'run.decide'; decision: 'accepted' | 'rejected'; evidence?: string; note?: string; question?: string; answer?: number; subject?: DocumentEvidence[]; revision?: RevisionEntry[] }
@@ -641,13 +809,16 @@ export type OpInput =
   // from its next attempt on. Never automatic: recorded with who and why,
   // only while no attempt is open.
   | { op: 'run.assign'; node: string; reason: string }
-  | { op: 'attempt.begin'; attempt: string; reason: string; backend?: string; settings?: AttemptSettings }
+  // node, heads (doer p2): under scope node, the node the core began the attempt for (null: none) and the
+  // run branches' heads at its beginning (the start of its commit range).
+  | { op: 'attempt.begin'; attempt: string; reason: string; backend?: string; settings?: AttemptSettings; node?: string | null; heads?: AttemptHead[] }
   // `waits` (project_migration p8): ready work beside a wait is left for the
   // attempt the wait's answer starts. Absent on entries written before, which
   // replay as they were decided.
   // `explain` (project_migration p8 ex1): a hold this end derives records its
   // structured cause; absent on entries written before, which replay as they were.
-  | { op: 'attempt.end'; attempt: string; outcome: AttemptOutcome; detail?: string; waits?: 'defer-ready'; explain?: 'cause' }
+  // changes (doer p2, scope node): what the copy changed since the attempt's heads, before the checkpoint commits it.
+  | { op: 'attempt.end'; attempt: string; outcome: AttemptOutcome; detail?: string; waits?: 'defer-ready'; explain?: 'cause'; owes?: 'check'; reviews?: 'prepare'; changes?: AttemptChanges; kind?: EndKind; worker?: string }
   // agent_session p1: what the harness reported of the open attempt's
   // session (`attached`: its id), or a replacement before anything was
   // launched in it (`replaced`: the resumed session is missing on the host;
@@ -665,6 +836,8 @@ export type OpInput =
   | { op: 'run.resume'; reason: string; because?: BecauseRef; profile?: string }
   // observer p3: a recovering agent continues an interrupted/unknown hold for an incident.
   | { op: 'run.recover'; incident: string; attempt: string; reason: string; agent?: RecoveryAgent }
+  // failure_farming p2: an interrupted/unknown hold handed to a person.
+  | { op: 'run.handoff'; to: string; needs: string; then?: string | null; incident?: string | null }
   | { op: 'presentation.register'; presentation?: string; node: string; title: string; manifest?: PresentationManifest }
   | { op: 'presentation.observe'; presentation: string; status: Observation; instance?: string; detail?: string }
   // project_migration p6 (docs/shares.md). The file layer reads the share,
@@ -686,7 +859,7 @@ export type OpInput =
   | { op: 'delegation.dispatch'; delegation: string; uid: string; node: string; target: DelegationTarget; request?: DocumentEvidence; original?: DocumentEvidence; onBehalfOf?: string; predecessor?: string; targetDigest?: string; delivery?: 'direct' }
   | { op: 'delegation.bind'; delegation: string; child: ChildRef; transport: TransportRef }
   | { op: 'delegation.event'; delegation: string; event: Omit<DelegationEvent, 'n' | 'at' | 'seq' | 'during' | 'wakes' | 'takenUp'> }
-  | { op: 'delegation.take-up'; delegation: string; events: number[] }
+  | { op: 'delegation.take-up'; delegation: string; events: number[]; notices?: 'wait' | 'owed' }
   | { op: 'delegation.answer'; delegation: string; question: string; text: string; because?: BecauseRef }
   | { op: 'delegation.instruct'; delegation: string; text: string; because?: BecauseRef }
   | { op: 'delegation.dispose'; delegation: string; disposition: string; note: string; event?: number; manifest?: string }
@@ -707,12 +880,19 @@ export type OpInput =
   // p17 (docs/reviews.md): a human review round. prepare and take-up are the
   // run's agent's (its attempt); start and decide the person's (or an
   // identified actor's); serve and cleanup what WFE's host observed.
-  | { op: 'review.prepare'; review: string; uid: string; node: string; summary: string; subjects?: Omit<ReviewSubject, 'n'>[]; reviewer?: string; previous?: string }
+  | { op: 'review.prepare'; review: string; uid: string; node: string; summary: string; subjects?: Omit<ReviewSubject, 'n'>[]; reviewer?: string; previous?: string; drafts?: { path: string; sha256: string; bytes: number; id?: string; kind?: 'workflow' | 'fragment' }[]; trial?: string }
   | { op: 'review.start'; review: string }
   | { op: 'review.serve'; review: string; start: number; subjects: Omit<SubjectServing, 'at' | 'start'>[] }
   | { op: 'review.decide'; review: string; outcome: string; feedback?: string; revisions?: string[]; synthetic?: boolean; because?: BecauseRef }
   | { op: 'review.cleanup'; review: string; results: Omit<CleanupResult, 'at'>[]; release?: boolean }
   | { op: 'review.take-up'; review: string; note: string; noChange?: boolean }
+  // situation_aware_workflow p1 (docs/cycles.md): WFE's evaluation of a review node's machine condition when it
+  // became reachable (skipped: the node is completed; required: the ordinary round follows), and a point reserved
+  // for the person that a cycle run reached (its clause and what needs the person's judgment).
+  | { op: 'review.condition'; node: string; outcome: 'required' | 'skipped'; condition: string; reason: string; evidence: string[]; basis: string }
+  | { op: 'delivery.require'; obligation: string; kind: 'person-review'; subject: 'delivered-results'; reviewer: string | null; basis: 'workflow' | 'planning' | 'request'; source: ReviewObligation['source']; reason: string }
+  | { op: 'cycle.reserve'; reserve: string; point?: string; kind?: 'milestone' | 'reserved'; clause?: string; needs: string; node?: string; question?: string }
+  | { op: 'run.look-over'; occasion: { label: string; ref?: string }; service?: string; relayed?: { by: string; run: string; because: Because } }
   // p18 (docs/runs.md *Standing runs*): the conductor's lifecycle, recorded
   // by WFE as the conversation's transitions happen. A wake is a run.adjust
   // whose source is { kind: 'wake', events }.
@@ -730,6 +910,21 @@ export type BecauseRef = { kind: 'answer'; question: string; answer?: number } |
 // it carries its attempt id, that attempt must be the open one.
 export const CONTROL_OPS: readonly string[] = ['run.stop', 'run.resume', 'run.cancel']
 
+// workflow_oriented p3 ex1: one giving of a node's brief.
+export type GivenMoment = 'ready' | 'start' | 'complete-check'
+export interface NodeGiven { node: string; moment: GivenMoment; guide?: { ref: string; sha256: string; bytes: number } }
+// Every moment a node's brief was given, from the history, first first: node.given entries and
+// node.start's own guide (phase 2's record).
+export function givenMoments(r: Pick<RunRecord, 'history'>, node: string): { at: string; seq: number; moment: GivenMoment; attempt?: string; sha256?: string }[] {
+  const out: { at: string; seq: number; moment: GivenMoment; attempt?: string; sha256?: string }[] = []
+  for (const h of r.history) {
+    const e = h as unknown as { op: string; node?: string; given?: NodeGiven[]; guide?: { sha256: string }; attempt?: string }
+    if (e.op === 'node.start' && e.node === node && e.guide) out.push({ at: h.at, seq: h.seq, moment: 'start', ...(e.attempt ? { attempt: e.attempt } : {}), sha256: e.guide.sha256 })
+    if (e.op === 'node.given') for (const g of e.given ?? []) if (g.node === node && !(g.moment === 'start')) out.push({ at: h.at, seq: h.seq, moment: g.moment, ...(e.attempt ? { attempt: e.attempt } : {}), ...(g.guide ? { sha256: g.guide.sha256 } : {}) })
+  }
+  return out
+}
+
 // A dispatched target's published revision (improve_wfrun p1), kept as given
 // when it has the shape; a record without one (before p1) has none.
 function targetSourceOf(v: unknown): { source?: import('./delegation.ts').DelegationTargetSource } {
@@ -740,19 +935,66 @@ function targetSourceOf(v: unknown): { source?: import('./delegation.ts').Delega
 
 export const OPS = ['run.create', 'node.start', 'node.progress', 'node.wait', 'node.complete', 'node.fail', 'node.cancel', 'expectation.assess',
   'question.ask', 'question.answer', 'question.take-up', 'question.withdraw', 'instruction.receive', 'instruction.ack', 'artifact.attach', 'run.cancel', 'run.decide',
-  'attempt.begin', 'attempt.end', 'run.stop', 'run.resume', 'presentation.register', 'presentation.observe', 'run.adjust', 'run.record-done', 'run.integrate', 'run.relocate', 'run.rename-project', 'run.assign', 'run.recover', 'attempt.session', 'attempt.context', 'session.retire',
+  'run.choice', 'run.hand-back', 'node.given',
+  'attempt.begin', 'attempt.end', 'run.stop', 'run.resume', 'presentation.register', 'presentation.observe', 'run.adjust', 'run.record-done', 'run.integrate', 'run.relocate', 'run.rename-project', 'run.assign', 'run.recover', 'run.handoff', 'attempt.session', 'attempt.context', 'session.retire',
   'delegation.dispatch', 'delegation.bind', 'delegation.event', 'delegation.take-up', 'delegation.answer', 'delegation.instruct', 'delegation.dispose',
   'delegation.revise', 'delegation.attribute', 'delegation.reroute', 'correction.receive', 'correction.take-up', 'presentation.retain',
-  'review.prepare', 'review.start', 'review.serve', 'review.decide', 'review.cleanup', 'review.take-up',
+  'review.prepare', 'review.start', 'review.serve', 'review.decide', 'review.cleanup', 'review.take-up', 'run.look-over', 'review.condition', 'cycle.reserve', 'delivery.require',
   'standing.establish', 'standing.facilitate', 'standing.suspend', 'standing.close', 'standing.reopen', 'standing.release',
   'input.select', 'input.observe', 'output.publish', 'output.observe'] as const
 // The executor's own reports. While an attempt is open they must carry its
 // id (`attempt`), so a stopped or superseded attempt cannot write into the
 // record of the one that replaced it.
-export const EXECUTOR_OPS: readonly string[] = ['node.start', 'node.progress', 'node.wait', 'node.complete', 'node.fail', 'question.ask', 'question.take-up', 'question.withdraw', 'instruction.ack', 'artifact.attach', 'expectation.assess', 'presentation.register',
+export const EXECUTOR_OPS: readonly string[] = ['node.start', 'node.progress', 'node.wait', 'node.complete', 'node.fail', 'question.ask', 'question.take-up', 'question.withdraw', 'instruction.ack', 'artifact.attach', 'expectation.assess', 'presentation.register', 'run.choice',
   'delegation.dispatch', 'delegation.take-up', 'delegation.answer', 'delegation.instruct', 'delegation.dispose', 'delegation.revise', 'correction.take-up',
-  'review.prepare', 'review.take-up',
+  'review.prepare', 'review.take-up', 'cycle.reserve',
   'input.select', 'output.publish']
+
+// doer p2: the entries an executing attempt's id goes on — the executor's reports, and node.cancel, which a
+// person records too (so it is not required of everyone, only carried and fenced when an attempt records it).
+export const ATTEMPT_OPS: readonly string[] = [...EXECUTOR_OPS, 'node.cancel']
+
+// ---- scope node (doer p2, docs/execution-methods.md *Scope node*) ---------------------
+export const scopedRun = (s: { definition?: Pick<DefinitionRef, 'method'> }) => s.definition?.method?.scope === 'node'
+export const reportOf = (node: string) => `_report.${node}`
+// Node types a person answers: a scoped attempt never cancels one.
+export const PERSON_NODE_TYPES: readonly string[] = ['talk', 'review']
+// What an attempt begun for `own` may record about: its node and its node's report.
+export function ownNodes(graph: Pick<RunGraph, 'nodes'>, own: string | null | undefined): string[] {
+  if (!own) return []
+  return [own, ...(reportOf(own) in graph.nodes ? [reportOf(own)] : [])]
+}
+// Kahn's order of a run's graph, ties by node order (as the workflow's graph screen).
+export function runGraphOrder(graph: Pick<RunGraph, 'nodes' | 'edges'>): string[] {
+  const ids = Object.keys(graph.nodes)
+  const indeg = new Map(ids.map(i => [i, 0]))
+  for (const e of graph.edges) if (indeg.has(e.to)) indeg.set(e.to, indeg.get(e.to)! + 1)
+  const out: string[] = []
+  const ready = ids.filter(i => indeg.get(i) === 0)
+  while (ready.length) {
+    const n = ready.shift()!
+    out.push(n)
+    for (const e of graph.edges.filter(x => x.from === n)) { indeg.set(e.to, indeg.get(e.to)! - 1); if (indeg.get(e.to) === 0) ready.push(e.to) }
+  }
+  return [...out, ...ids.filter(i => !out.includes(i))]
+}
+// Rules 2 and 3 of the claim: a node recorded as running, else the first ready node in graph order.
+export function scopedNext(s: Pick<RunState, 'execution'>, graph: Pick<RunGraph, 'nodes' | 'edges'>): { node: string; running: boolean } | null {
+  const order = runGraphOrder(graph)
+  const running = order.find(id => s.execution.active.includes(id))
+  if (running) return { node: running, running: true }
+  const ready = order.find(id => s.execution.ready.includes(id))
+  return ready ? { node: ready, running: false } : null
+}
+// The seq a `node` job's receipt carries: the last entry that changed the node or a predecessor, or
+// resumed, recovered or adjusted the run (so a resume owes the same node again under a new receipt).
+export function madeReadySeq(history: { seq: number; op: string; change?: Change }[] | undefined, graph: RunGraph, node: string, fallback: number): number {
+  if (!history?.length) return fallback
+  const watch = new Set([node, ...(predecessors(graph).get(node) ?? [])])
+  let seq = 0
+  for (const h of history) if (['run.resume', 'run.recover', 'run.adjust', 'run.record-done'].includes(h.op) || Object.keys(h.change?.nodes ?? {}).some(n => watch.has(n))) seq = h.seq
+  return seq || fallback
+}
 
 // Received instructions the executor has not acknowledged, in arrival order.
 export const pendingInstructions = (s: Pick<RunState, 'instructions'>): Instruction[] => Object.values(s.instructions ?? {}).filter(i => !i.ack)
@@ -764,11 +1006,13 @@ export const pendingInstructions = (s: Pick<RunState, 'instructions'>): Instruct
 // as a person does from the run view. `by` is that run's agent; `attempt`
 // stays this run's own attempt fencing and is never the other run's.
 export interface OperatorRef { run: string; attempt: string }
-export interface EntryMeta { attempt?: string; receipt?: string; operator?: OperatorRef }
+// passed (doer p1): the reminder codes an operation continued past with --yes, as they applied when it was recorded.
+export interface EntryMeta { attempt?: string; receipt?: string; operator?: OperatorRef; passed?: string[]; drops?: 'cancelled'; givenAs?: Record<string, string> }
 
 // What one entry changed, kept in the entry for readers of the raw history.
 export interface Change {
   nodes?: Record<string, [NodeState | null, NodeState]>
+  handoff?: [string | null, string] // failure_farming p2: the person a hold was handed to
   question?: [string | null, string]
   instruction?: [string | null, string]
   execution?: [ExecutionState | null, ExecutionState]
@@ -811,44 +1055,94 @@ export function predecessors(graph: RunGraph): Map<string, string[]> {
   return preds
 }
 
-// Ready: pending with every predecessor completed. Blocked: pending behind a
-// failed, cancelled or blocked predecessor (failure never satisfies a dependency).
-export function readiness(nodes: Record<string, { state: NodeState }>, graph: RunGraph): { ready: string[]; blocked: string[] } {
+// failure_farming p2 (docs/runs.md *Order*): a cancelled node is dropped — final, and the
+// steps after it go on without it. Its report step goes with it: never written,
+// never waited for. A failed node is not dropped: it blocks what follows it.
+// `rule` is the run's `drops`: without it (a history recorded before the rule) a cancelled
+// node blocks what follows it, as it did then.
+export function droppedNode(nodes: Record<string, { state: NodeState }>, graph: RunGraph, id: string, rule: RunState['drops'] = 'cancelled'): boolean {
+  if (nodes[id]?.state === 'cancelled') return true
+  if (rule !== 'cancelled') return false
+  const step = graph.nodes[id]?.step
+  return nodes[id]?.state === 'pending' && step?.kind === 'report' && !!step.for && nodes[step.for]?.state === 'cancelled'
+}
+
+// Ready: pending with every predecessor completed or dropped. Blocked: pending behind a
+// failed predecessor, or behind a pending one that is itself blocked (failure never
+// satisfies a dependency). Dropped steps are neither.
+export function readiness(nodes: Record<string, { state: NodeState }>, graph: RunGraph, rule?: RunState['drops']): { ready: string[]; blocked: string[] } {
   const preds = predecessors(graph)
   const memo = new Map<string, boolean>()
+  const dropped = (id: string) => rule === 'cancelled' ? droppedNode(nodes, graph, id) : false
   const isBlocked = (id: string, seen = new Set<string>()): boolean => {
     if (memo.has(id)) return memo.get(id)!
     if (seen.has(id)) return false
     seen.add(id)
-    const b = (preds.get(id) ?? []).some(p => ['failed', 'cancelled'].includes(nodes[p]?.state) || (nodes[p]?.state === 'pending' && isBlocked(p, seen)))
+    const b = (preds.get(id) ?? []).some(p => nodes[p]?.state === 'failed' || (rule !== 'cancelled' && nodes[p]?.state === 'cancelled') || (nodes[p]?.state === 'pending' && !dropped(p) && isBlocked(p, seen)))
     memo.set(id, b)
     return b
   }
   const ready: string[] = [], blocked: string[] = []
   for (const id of Object.keys(graph.nodes).sort()) {
-    if (nodes[id]?.state !== 'pending' || graph.nodes[id]?.example) continue
-    if ((preds.get(id) ?? []).every(p => nodes[p]?.state === 'completed')) ready.push(id)
+    if (nodes[id]?.state !== 'pending' || graph.nodes[id]?.example || dropped(id)) continue
+    if ((preds.get(id) ?? []).every(p => nodes[p]?.state === 'completed' || dropped(p))) ready.push(id)
     else if (isBlocked(id)) blocked.push(id)
   }
   return { ready, blocked }
 }
 
+// general_workflow p3 (docs/runs.md *Order*): the predecessors of a node that are
+// neither completed nor dropped (cancelled). Starting or completing a node while one
+// is open is refused (orderCheck, at the service, for new entries only: a history
+// recorded before the check replays as it was).
+// A workflow__talk waiting on its agreement question does not hold the work after it:
+// its instructions keep the invitation open while an authorized task goes on.
+export function openPredecessors(nodes: Record<string, { state: NodeState }>, graph: RunGraph, node: string): string[] {
+  return (predecessors(graph).get(node) ?? []).filter(p => nodes[p]?.state !== 'completed' && !droppedNode(nodes, graph, p) && !(graph.nodes[p]?.type === WORKFLOW_TALK && nodes[p]?.state === 'waiting'))
+}
+// A start that resumes a waiting node, or a progress note, is not a transition into
+// the node: only a start from pending, failed or completed (reopening) and a completion are checked.
+export function orderCheck(s: Pick<RunState, 'nodes'>, graph: RunGraph, input: { op: string; node?: string }, run?: string) {
+  if (input.op !== 'node.start' && input.op !== 'node.complete') return
+  const id = input.node
+  if (!id || !(id in graph.nodes) || !s.nodes[id]) return
+  if (input.op === 'node.start' && s.nodes[id].state === 'waiting') return
+  const open = openPredecessors(s.nodes, graph, id)
+  if (!open.length) return
+  const words = open.map(p => `${p} (${s.nodes[p]?.state ?? 'not in the run'})`).join(', ')
+  const r = run ?? '<run>'
+  fail('order', `${id} cannot ${input.op === 'node.start' ? 'start' : 'complete'}: it follows ${words}, not completed yet. Finish ${open.length === 1 ? 'it' : 'them'} first (wfe run start/complete ${r} ${open[0]}). If this run's work really goes in another order, change the edges with a reason: wfe run adjust ${r} --definition <file> --reason <why> (the run view shows the revision), or drop a node with wfe run cancel ${r} <node>.`)
+}
+
+// workflow_oriented p3 (docs/runs.md *Choice and hand-back*), new entries only: while a hand-back
+// question is open no node starts (the requester's answer decides whether this run goes on), and
+// the built-in consultation (workflow__talk) is not completed before the run records whether this
+// workflow serves the request or another does.
+export function choiceCheck(s: Pick<RunState, 'nodes' | 'questions'> & Partial<Pick<RunState, 'choice'>>, graph: RunGraph, input: { op: string; node?: string }, run = '<run>') {
+  if (input.op !== 'node.start' && input.op !== 'node.complete') return
+  const id = input.node
+  if (!id || !s.nodes[id]) return
+  const open = openHandBack(s)
+  if (input.op === 'node.start' && open && s.nodes[id].state !== 'waiting') fail('choice-open', `${id} cannot start: question ${open.id} asks ${open.to} whether this request belongs in ${open.handBack!.project}/${open.handBack!.workflow}. Nothing starts until they answer (there: the request is made there and this run ends; here: it goes on). End your turn here.`)
+  if (input.op === 'node.complete' && graph.nodes[id]?.type === WORKFLOW_TALK && !s.choice) fail('choice-missing', `${id} cannot complete before the run records which workflow serves this request (wfe workflows <project> says which serves what): wfe run choice ${run} --here --because "<the workflows you considered, and why this one>", or wfe run choice ${run} --other <workflow>|<project>/<workflow> --because "<why that one serves it>" — the service then asks the requester, whose choice it is.`)
+}
+
 // An unaddressed correction (fix6) keeps a run whose nodes are all done
 // in progress: its agent owes the next move (adding the work), and the
 // result it returned is not announced again.
-export function summarize(s: Pick<RunState, 'nodes' | 'cancelled'> & Partial<Pick<RunState, 'corrections' | 'reviews' | 'standing'>>, graph: RunGraph): Execution {
+export function summarize(s: Pick<RunState, 'nodes' | 'cancelled'> & Partial<Pick<RunState, 'corrections' | 'reviews' | 'standing' | 'handedBack' | 'drops'>>, graph: RunGraph): Execution {
   const counts = Object.fromEntries(NODE_STATES.map(k => [k, 0])) as Record<NodeState, number>
   // Examples (improve_wfnode p1) are no work: they count for nothing, and
   // keep the run from reading as completed until a revision resolves them.
   const examples = Object.keys(s.nodes).sort().filter(id => graph.nodes[id]?.example)
   const ids = Object.keys(s.nodes).sort().filter(id => !graph.nodes[id]?.example)
   for (const id of ids) counts[s.nodes[id].state]++
-  const { ready, blocked } = readiness(s.nodes, graph)
+  const { ready, blocked } = readiness(s.nodes, graph, s.drops)
   const active = ids.filter(id => s.nodes[id].state === 'running')
   const waiting = ids.filter(id => s.nodes[id].state === 'waiting').map(id => ({ node: id, holder: s.nodes[id].wait?.holder ?? '', on: s.nodes[id].wait?.on ?? { external: '' } }))
   const failed = ids.filter(id => s.nodes[id].state === 'failed')
   let state: ExecutionState
-  if (s.cancelled) state = 'cancelled'
+  if (s.cancelled) state = s.handedBack ? 'handed-back' : 'cancelled'
   else if (ids.length > 0 && !examples.length && ids.filter(id => !graph.nodes[id]?.step || ['running', 'waiting', 'failed'].includes(s.nodes[id].state)).every(id => s.nodes[id].state === 'completed' || s.nodes[id].state === 'cancelled')) state = 'completed'
   else if (counts.pending === ids.length) state = 'not-started'
   else if (active.length || waiting.length || ready.length || examples.length) state = 'in-progress'
@@ -892,14 +1186,32 @@ export function questionState(q: Question): 'open' | 'answered' | 'taken-up' | '
 export const endsWork = (before: Pick<RunState, 'execution'>, after: Pick<RunState, 'execution'>) =>
   (after.execution.state === 'completed' && before.execution.state !== 'completed') || (after.execution.state === 'idle' && before.execution.state !== 'idle')
 
-// The events a resting standing run is continued for: instructions not
-// acknowledged, not yet briefed to an attempt and not held. Delegation
-// facts, answers, corrections and review decisions continue the node that
-// waits for them, as for any run; an instruction is the conversation's
-// word with nothing of the run ready to take it.
-export function standingEvents(s: Pick<RunState, 'standing' | 'instructions'>): string[] {
+// A standing conductor's words (p18, fixes/chat_stall p1): instructions not
+// acknowledged, and answers to a question no node waits on, not taken up —
+// both "words no attempt was briefed with" while not `seen` and not held.
+// Each is an event id: `i3`, or `q1#0` for answer 0 of q1. An answer a node
+// waits on continues that node, as on any run; delegation facts,
+// corrections and review decisions likewise continue what waits for them.
+export interface StandingWord { id: string; at: string; kind: 'instruction' | 'answer'; question?: string; answer?: number }
+// `attempt`: read as before that attempt began (its brief: the words it was briefed with).
+export function standingWords(s: Pick<RunState, 'standing' | 'instructions' | 'execution'> & Partial<Pick<RunState, 'questions'>>, o: { attempt?: string } = {}): StandingWord[] {
   if (!s.standing) return []
-  return Object.values(s.instructions ?? {}).filter(i => !i.ack && !i.seen && !s.standing!.held.includes(i.id)).map(i => i.id)
+  const held = (id: string) => s.standing!.held.includes(id)
+  const unseen = (x: { seen?: { attempt: string } }) => !x.seen || (!!o.attempt && x.seen.attempt === o.attempt)
+  const out: StandingWord[] = []
+  for (const i of Object.values(s.instructions ?? {})) if (!i.ack && unseen(i) && !held(i.id)) out.push({ id: i.id, at: i.at, kind: 'instruction' })
+  for (const q of nodelessAnswered(s)) {
+    for (let k = 0; k < q.answers.length; k++) if (unseen(q.answers[k]) && !held(`${q.id}#${k}`)) out.push({ id: `${q.id}#${k}`, at: q.answers[k].at, kind: 'answer', question: q.id, answer: k })
+  }
+  return out.sort((a, b) => a.at.localeCompare(b.at))
+}
+export function standingEvents(s: Pick<RunState, 'standing' | 'instructions' | 'execution'> & Partial<Pick<RunState, 'questions'>>): string[] {
+  return standingWords(s).map(w => w.id)
+}
+// Questions answered, not taken up nor withdrawn, that no node waits on.
+function nodelessAnswered(s: Pick<RunState, 'execution'> & Partial<Pick<RunState, 'questions'>>): Question[] {
+  const waited = new Set(s.execution.waiting.flatMap(w => 'question' in w.on ? [w.on.question] : []))
+  return Object.values(s.questions ?? {}).filter(q => !waited.has(q.id) && questionState(q) === 'answered')
 }
 // What a transition finds and holds: unconsumed instructions and relayed
 // delegation facts not taken up. Establishing an existing run (the p18
@@ -907,8 +1219,9 @@ export function standingEvents(s: Pick<RunState, 'standing' | 'instructions'>): 
 // before it stood may start work by itself.
 function heldAt(s: RunState, establishing: boolean): string[] {
   const ins = Object.values(s.instructions ?? {}).filter(i => !i.ack && (establishing || !i.seen)).map(i => i.id)
+  const answers = nodelessAnswered(s).flatMap(q => q.answers.flatMap((a, k) => establishing || !a.seen ? [`${q.id}#${k}`] : []))
   const facts = Object.values(s.delegations ?? {}).filter(isOpenDelegation).flatMap(d => pendingEvents(d).map(x => `${d.id}#${x.n}`))
-  return [...new Set([...(s.standing?.held ?? []), ...ins, ...facts])]
+  return [...new Set([...(s.standing?.held ?? []), ...ins, ...answers, ...facts])]
 }
 // Why a standing run's run-level events (a child's fact) are not continued
 // now, or null: the room is closed. Facilitation that ended stops nothing the
@@ -1010,7 +1323,7 @@ export function sourceOf(v: unknown): SourceRef {
     if (o.route !== 'direct' || typeof o.delegation !== 'string' || typeof o.item !== 'string' || !/^(request|answer:\d+|instruction:\d+|revision:\d+)$/.test(o.item)) fail('shape', 'a delegation source is {kind: delegation, route: direct, delegation: <uid>, item: request | answer:<n> | instruction:<n> | revision:<n>, at}')
     return { kind: 'delegation', route: 'direct', delegation: o.delegation as string, item: o.item as string, at: text(o.at, 'source.at') }
   }
-  if (o.kind === 'submission') return { kind: 'submission', requester: text(o.requester, 'source.requester'), receipt: text(o.receipt, 'source.receipt'), at: text(o.at, 'source.at'), ...(typeof o.about === 'string' && o.about ? { about: o.about.slice(0, 300) } : {}) }
+  if (o.kind === 'submission') return { kind: 'submission', requester: text(o.requester, 'source.requester'), receipt: text(o.receipt, 'source.receipt'), at: text(o.at, 'source.at'), ...(typeof o.about === 'string' && o.about ? { about: o.about.slice(0, 300) } : {}), ...(typeof o.subject === 'string' && o.subject ? { subject: o.subject.slice(0, 200) } : {}) }
   if (o.kind !== 'zulip') fail('shape', 'source.kind must be zulip, conversation, peer, delegation or submission')
   // A post of the retired Zulip intake, as recorded histories carry it.
   return { kind: 'zulip', realm: text(o.realm, 'source.realm'), message: int(o.message, 'message'), stream: int(o.stream, 'stream'), topic: text(o.topic, 'source.topic'), sender: int(o.sender, 'sender'), senderName: text(o.senderName, 'source.senderName'), at: text(o.at, 'source.at') }
@@ -1330,14 +1643,20 @@ function attemptSettings(v: unknown): AttemptSettings {
     const reconstruct = x.reconstruct === undefined ? undefined : text(x.reconstruct, 'settings.session.reconstruct')
     session = { policy: x.policy as 'fresh' | 'run', mode: x.mode as 'new' | 'resume', id, ...(replaces ? { replaces } : {}), ...(reconstruct ? { reconstruct } : {}) }
   }
-  return { agent: text(o.agent, 'settings.agent'), profile: optText(o.profile, 'settings.profile') || null, backend: optText(o.backend, 'settings.backend') || null, contract, ...(guides ? { guides } : {}), ...(context ? { context } : {}), ...(catalog ? { catalog } : {}), ...(session ? { session } : {}) }
+  let method: AttemptSettings['method']
+  if (o.method !== undefined) {
+    const m = o.method as Record<string, unknown>
+    if (!isObj(m) || typeof m.id !== 'string' || !m.id) fail('shape', 'settings.method must be {id, sha256}')
+    method = { id: m.id as string, sha256: hash(m.sha256, 'settings.method') }
+  }
+  return { agent: text(o.agent, 'settings.agent'), profile: optText(o.profile, 'settings.profile') || null, backend: optText(o.backend, 'settings.backend') || null, contract, ...(guides ? { guides } : {}), ...(context ? { context } : {}), ...(catalog ? { catalog } : {}), ...(session ? { session } : {}), ...(method ? { method } : {}) }
 }
 
 function emptyNode(): NodeRecord {
   return { state: 'pending', updated: null, started: null, ended: null, wait: null, outcome: null, failure: null, cancellation: null, notes: [] }
 }
 
-const TERMINAL: ExecutionState[] = ['completed', 'stopped', 'cancelled']
+const TERMINAL: ExecutionState[] = ['completed', 'stopped', 'cancelled', 'handed-back']
 
 // Applies one entry. Returns the next state and what changed; throws RunError
 // for an operation the current state does not allow.
@@ -1350,6 +1669,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
   const at = text(e.at, 'at'), by = text(e.by, 'by')
   text(e.via, 'via')
   if (Number.isNaN(Date.parse(at))) fail('shape', `history ${e.seq}: "at" is not a timestamp`)
+  if (e.drops !== undefined && e.drops !== 'cancelled') fail('shape', 'drops is "cancelled" or absent')
   if (e.op === 'run.create') {
     if (prev) fail('order', 'run.create may only be the first entry')
     if (typeof e.project !== 'string' || !ID_PATTERN.test(e.project)) fail('shape', `project id "${String(e.project)}" is invalid`)
@@ -1373,7 +1693,8 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       input: e.input, executor: e.executor, predecessor: e.predecessor ?? null,
       definition: e.definition, context: e.context, ...(e.storage !== undefined ? { storage: validStorage(e.storage) } : {}),
       nodes, questions: {}, artifacts: [], decisions: [], cancelled: null, control: emptyControl(),
-      execution: summarize({ nodes, cancelled: null }, graph), started: null, ended: null, updated: at, seq: e.seq,
+      execution: summarize({ nodes, cancelled: null, ...(e.drops === 'cancelled' ? { drops: 'cancelled' as const } : {}) }, graph), started: null, ended: null, updated: at, seq: e.seq,
+      ...(e.drops === 'cancelled' ? { drops: 'cancelled' as const } : {}),
     }
     // p18: created as a conversation's standing conductor.
     if (e.standing !== undefined) {
@@ -1393,6 +1714,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
   const s = Object.fromEntries(Object.entries(prev).map(([key, v]) => [key, key === 'definition' ? v : structuredClone(v)])) as unknown as RunState
   s.seq = e.seq
   s.updated = at
+  if (e.drops === 'cancelled') s.drops = 'cancelled'
   const change: Change = {}
   const node = (id: unknown): NodeRecord => {
     if (typeof id !== 'string' || !(id in s.nodes)) fail('node-unknown', `node "${String(id)}" is not in this run's definition`)
@@ -1424,6 +1746,23 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
     } else if (ctl.attempt) fail('attempt-required', `attempt ${ctl.attempt.id} is executing this run; its reports carry its id (WFE_ATTEMPT), and nobody else records execution meanwhile`)
   }
   if (CONTROL_OPS.includes(e.op) && e.attempt !== undefined && e.attempt !== null && (!ctl.attempt || ctl.attempt.id !== e.attempt)) fail('attempt-stale', `attempt ${e.attempt} is not the current attempt of this run (${ctl.attempt ? `${ctl.attempt.id} is` : 'none is open'}); a stopped or superseded attempt records nothing`)
+  // doer p2: node.cancel carries its attempt's id when an attempt records it, fenced like the reports.
+  if (e.op === 'node.cancel' && e.attempt !== undefined && e.attempt !== null && (!ctl.attempt || ctl.attempt.id !== e.attempt)) fail('attempt-stale', `attempt ${e.attempt} is not the current attempt of this run (${ctl.attempt ? `${ctl.attempt.id} is` : 'none is open'}); a stopped or superseded attempt records nothing`)
+  // doer p2 (scope node): an attempt begun for one node records about that node and its report only.
+  const scopedHere = !!ctl.attempt && ctl.attempt.node !== undefined && e.attempt === ctl.attempt.id && ATTEMPT_OPS.includes(e.op)
+  if (scopedHere) {
+    const x = e as unknown as { node?: unknown; question?: string; delegation?: string; review?: string }
+    const about = e.op === 'question.take-up' || e.op === 'question.withdraw' ? s.questions[x.question ?? '']?.node ?? null
+      : e.op.startsWith('delegation.') && x.delegation ? s.delegations?.[x.delegation]?.node ?? null
+        : e.op === 'review.take-up' && x.review ? s.reviews?.[x.review]?.node ?? null
+          : typeof x.node === 'string' ? x.node : null
+    const own = ctl.attempt!.node ?? null
+    const mine = ownNodes(graph, own)
+    if (about && !mine.includes(about)) {
+      const m = s.definition.method
+      fail('method-scope', `attempt ${ctl.attempt!.id} was begun for ${own ? `node ${own}` : 'no node (an input with nothing ready)'} (${m?.id ?? 'scope node'}: one node per attempt); ${e.op} of ${about} is not its own. ${about} is the next attempt's: the system begins it for that node. ${own ? `Finish ${mine.join(' and ')} (complete, wait, ask or fail) and end your turn.` : 'Acknowledge or answer what this attempt was begun for, and end your turn.'}`)
+    }
+  }
   // The person's words a control operation names must exist in this run.
   const because = (v: unknown): Because | undefined => {
     if (v === undefined || v === null) return undefined
@@ -1462,6 +1801,15 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       move(e.node, 'running')
       break
     }
+    case 'node.given': {
+      // Bookkeeping: what the agent was given and when; it changes no state.
+      if (!Array.isArray(e.given) || !e.given.length) fail('shape', 'given is a list of {node, moment, guide?}')
+      for (const g of e.given) {
+        if (!isObj(g) || typeof g.node !== 'string' || !['ready', 'start', 'complete-check'].includes(g.moment as string)) fail('shape', 'given is a list of {node, moment: ready|start|complete-check, guide?}')
+        if (!(g.node in s.nodes)) fail('node-unknown', `node "${g.node}" is not in this run`)
+      }
+      break
+    }
     case 'node.progress': {
       live()
       const n = node(e.node)
@@ -1474,6 +1822,19 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       live()
       const n = node(e.node)
       if (n.state !== 'running') fail('state', `node "${e.node}" is ${n.state}; only a running node can start waiting`)
+      // A delegate node back to waiting on its open delegation (ponderer/
+      // conduct/run-086: running after a notice was taken up, the child
+      // still owing its result).
+      if (e.delegation !== undefined) {
+        const d = delegation(e.delegation)
+        if (d.node !== e.node) fail('state', `delegation ${d.id} belongs to node ${d.node}, not ${e.node}`)
+        if (!isOpenDelegation(d)) fail('delegation-closed', `delegation ${d.id} is ${d.disposition?.kind ?? 'closed'}; nothing is awaited from it`)
+        const owed = d.events.filter(x => x.wakes && !x.takenUp)
+        if (owed.length) fail('delegation-event', `delegation ${d.id} has facts not taken up (${owed.map(x => `#${x.n} ${x.type}`).join(', ')}); take them up first`)
+        if (e.reason) n.notes.push({ at, by, text: String(e.reason) })
+        waitOnDelegation(d)
+        break
+      }
       n.wait = { reason: text(e.reason, 'the reason'), holder: text(e.holder, 'the holder of the next move'), on: { external: text(e.external, 'the external result reference') } }
       if (e.deadline !== undefined && e.deadline !== null) {
         if (typeof e.deadline !== 'string' || Number.isNaN(Date.parse(e.deadline))) fail('shape', 'deadline must be an ISO 8601 time')
@@ -1498,6 +1859,11 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         const recordedAgreement = e.agreement ? s.questions[e.agreement] : Object.values(s.questions).filter(q => q.node === e.node && q.takenUp && q.document?.sha256 === doc?.sha256).at(-1)
         if (step.kind === 'plan' && doc && recordedAgreement?.takenUp && recordedAgreement.document?.sha256 === doc.sha256) n.agreement = { question: recordedAgreement.id }
       } else if (e.document !== undefined || e.agreement !== undefined) fail('shape', `node "${e.node}" is authored work; documents and plan agreement belong to documentation steps`)
+      // doer p2: in a scoped attempt the next session knows only what it is given.
+      const handover = optText(e.handover, 'the hand-over').trim()
+      // doer p3: not under attempt.session continue — the session remembers.
+      if (scopedHere && !step && graph.nodes[e.node]?.type !== 'talk' && !handover && s.definition?.method?.session !== 'continue') fail('handover-missing', `${e.node} is completed in an attempt of its own (one node per attempt): the next node's agent starts a new session and knows only the outcome, the diff and what you hand over. Add --handover "<what was left, what to distrust, where to look>" (or --handover @<file>)`)
+      if (handover) n.handover = handover
       n.outcome = { text: text(e.outcome, 'the outcome'), artifacts }
       n.ended = at
       for (const path of artifacts) s.artifacts.push({ path, node: e.node, title: '', by, at })
@@ -1532,6 +1898,8 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       const n = node(e.node)
       concrete(e.node, 'cancelled')
       if (n.state === 'completed' || n.state === 'cancelled') fail('state', `node "${e.node}" is ${n.state}; it cannot be cancelled`)
+      // doer p2: a scoped attempt never cancels a node a person answers.
+      if (scopedHere && PERSON_NODE_TYPES.includes(graph.nodes[e.node]?.type ?? '')) fail('method-scope', `${e.node} is a ${graph.nodes[e.node]!.type} a person answers: an attempt of one node does not cancel it. Ask the person (wfe run ask … --node ${e.node}) and wait, or fail it with the reason (wfe run fail)`)
       n.cancellation = { reason: text(e.reason, 'the reason'), at, by }
       n.wait = null; n.ended = at
       move(e.node, 'cancelled')
@@ -1606,7 +1974,11 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       const q = question(e.question)
       if (q.withdrawn) fail('question-closed', `question ${q.id} was withdrawn`)
       if (q.takenUp) fail('question-closed', `the answer to ${q.id} was already taken up; ask a new question`)
+      // situation_aware_workflow p2: an answer typed against an open question (an older tab, a second screen) is not
+      // added beside an answer recorded meanwhile; a retry with the same receipt is a retransmission, answered before this.
+      if (e.ifOpen === true && q.answers.length) fail('question-answered', `${q.id} was already answered (by ${q.answers.at(-1)!.from} at ${q.answers.at(-1)!.at}); nothing was added`)
       const answer: Answer = { text: withFiles(e.text, e.source, 'the answer'), from: optText(e.from, 'from').trim() || by, by, at, via: e.via }
+      if (q.handBack && !handBackAnswer(answer.text)) fail('hand-back-answer', `${q.id} asks whether this request belongs in ${q.handBack.project}/${q.handBack.workflow}: answer "there" (the run ends and the request is made there with the same words) or "here" (the run goes on), then anything you add`)
       if (e.source !== undefined) answer.source = sourceOf(e.source)
       if (e.delegation !== undefined && e.delegation !== null) {
         const dl = e.delegation as unknown as Record<string, unknown>
@@ -1634,6 +2006,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
     case 'question.withdraw': {
       live()
       const q = question(e.question)
+      if (q.handBack) fail('hand-back-open', `${q.id} is the requester's to answer (there or here); it is not withdrawn`)
       if (q.withdrawn || q.takenUp) fail('question-closed', `question ${q.id} is ${questionState(q)}`)
       q.withdrawn = { by, at, reason: text(e.reason, 'the reason') }
       change.question = [q.id, 'withdrawn']
@@ -1643,7 +2016,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
     case 'instruction.receive': {
       // Received, not read: no node changes, nothing is interrupted. On a
       // completed run it is kept for an attempt that reopens work; nothing
-      // continues the run for it (server/exec.ts afterInstruction).
+      // continues the run for it (server/exec.ts continue, owedInputs).
       live()
       const all = s.instructions ?? {}
       const id = e.instruction || `i${Object.keys(all).length + 1}`
@@ -1661,12 +2034,13 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       const ids = Array.isArray(e.instructions) ? [...new Set(e.instructions)] : []
       if (!ids.length) fail('missing', 'name the instructions acknowledged')
       const note = text(e.note, 'what you will do about it (the note)')
+      const notReview = optText(e.notReview, 'why the instruction does not concern the review (not-review)').trim()
       const all = { ...(s.instructions ?? {}) }
       for (const id of ids) {
         const ins = all[id]
         if (!ins) fail('instruction-unknown', `instruction "${id}" does not exist in this run`)
         if (ins.ack) fail('instruction-acknowledged', `instruction ${id} was already acknowledged (${ins.ack.response}) by ${ins.ack.by} at ${ins.ack.at}`)
-        all[id] = { ...ins, ack: { by, at, attempt: e.attempt ?? null, response: e.response, note } }
+        all[id] = { ...ins, ack: { by, at, attempt: e.attempt ?? null, response: e.response, note, ...(notReview ? { notReview } : {}) } }
       }
       s.instructions = all
       change.instruction = [ids.join(','), 'acknowledged']
@@ -1683,25 +2057,68 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       const reason = text(e.reason, 'the reason')
       const why = because(e.because)
       s.cancelled = { reason, at, by, ...(why ? { because: why } : {}) }
-      // Open delegations close with the parent (p10); their children are
-      // not cancelled by this — that is an explicit act of its own.
-      // Undecided and approved review rounds close with it (p17); what their
-      // reviews started is WFE's to stop (review.cleanup after the cancellation).
-      for (const r of Object.values(s.reviews ?? {})) {
-        if (r.state === 'complete' || r.state === 'cancelled') continue
-        const handed = r.state === 'changes-requested'
-        if (!handed) { r.cancelled = { at, by, reason }; r.state = 'cancelled' }
-        if (startedInstances(r).length && (!r.cleanup || r.cleanup.state !== 'done')) r.cleanup = { state: 'pending', owner: 'WFE (cancellation cleanup)', results: r.cleanup?.results ?? [], attempts: r.cleanup?.attempts ?? 0 }
-        else if (!handed) r.cleanup = r.cleanup ?? null
+      closeAll(reason)
+      break
+    }
+    case 'run.choice': {
+      live()
+      if (e.mode !== 'here' && e.mode !== 'other') fail('shape', 'mode is here or other')
+      const why = text(e.because, 'because: the workflows considered and why')
+      const open = openHandBack(s)
+      if (open) fail('choice-open', `question ${open.id} already asks the requester whether this request belongs in ${open.handBack!.project}/${open.handBack!.workflow}; its answer settles the choice`)
+      let target: ChoiceTarget | null = null
+      if (e.mode === 'other') {
+        const t = e.target as unknown as Record<string, unknown>
+        if (!isObj(t) || typeof t.project !== 'string' || !ID_PATTERN.test(t.project) || typeof t.workflow !== 'string' || !ID_PATTERN.test(t.workflow)) fail('shape', 'target is {project, workflow}')
+        target = { project: t.project as string, workflow: t.workflow as string }
+        if (target.project === s.project && target.workflow === s.workflow) fail('shape', `${s.project}/${s.workflow} is this run's own workflow; that is --here`)
+        const qv = e.question as unknown as Record<string, unknown>
+        if (!isObj(qv) || typeof qv.text !== 'string' || !qv.text.trim() || typeof qv.to !== 'string' || !qv.to.trim()) fail('shape', 'a hand-back carries the question the service composed {text, to}')
+        const id = typeof qv.id === 'string' && qv.id ? qv.id : `q${Object.keys(s.questions).length + 1}`
+        if (!QUESTION_ID.test(id) || id in s.questions) fail('question-exists', `question ${id} already exists`)
+        // The question waits from the node the run is at (its consultation first): the run then waits without a slot.
+        const running = Object.keys(s.nodes).filter(n => s.nodes[n].state === 'running')
+        const at_ = running.find(n => graph.nodes[n]?.type === WORKFLOW_TALK) ?? running[0]
+        if (!at_) fail('state', 'no node is running: start the node you are at (wfe run start <run> <node>), then record the choice from it')
+        const q: Question = { id, node: at_, text: qv.text as string, to: qv.to as string, askedBy: by, asked: at, answers: [], takenUp: null, withdrawn: null, handBack: target }
+        s.nodes[at_].wait = { reason: `question ${id}: hand back to ${target.project}/${target.workflow}?`, holder: q.to, on: { question: id } }
+        move(at_, 'waiting')
+        s.questions[id] = q
+        change.question = [null, id]
+        s.choice = { mode: 'other', target, because: why, at, by, seq: e.seq, question: id }
+      } else s.choice = { mode: 'here', target: null, because: why, at, by, seq: e.seq }
+      break
+    }
+    case 'run.hand-back': {
+      live()
+      const q = question(e.question)
+      if (!q.handBack) fail('shape', `question ${q.id} is not a hand-back question`)
+      if (q.withdrawn || q.takenUp) fail('question-closed', `question ${q.id} is ${questionState(q)}`)
+      if (!q.answers.length) fail('no-answer', `question ${q.id} has no answer yet`)
+      const k = q.answers.length - 1
+      const a = q.answers[k]
+      const said = handBackAnswer(a.text)
+      if (said !== e.answer) fail('shape', `the answer to ${q.id} says ${said ?? 'neither there nor here'}, not ${String(e.answer)}`)
+      q.takenUp = { by, at, answer: k }
+      change.question = [q.id, 'taken-up']
+      if (e.answer === 'here') {
+        if (s.choice?.question === q.id) s.choice.kept = { by: a.from, at, answer: a.text }
+        // The answer is the requester's instruction to go on here.
+        const all = s.instructions ?? {}
+        const iid = `i${Object.keys(all).length + 1}`
+        s.instructions = { ...all, [iid]: { id: iid, text: `Kept here by ${a.from}: ${a.text}\n(the answer to ${q.id}: this request stays in ${s.project}/${s.workflow}, not ${q.handBack!.project}/${q.handBack!.workflow}; go on with it here)`, from: a.from, by, at, via: e.via, during: [], ack: null } }
+        change.instruction = [null, iid]
+        resumeFrom(q)
+        break
       }
-      for (const d of Object.values(s.delegations ?? {})) if (isOpenDelegation(d)) d.closed = { at, by, reason: `the parent run was cancelled: ${reason}; the child ${d.child ? `${d.child.workflow}/${d.child.run} in ${d.child.project}` : '(not created yet)'} is left as it is` }
-      for (const [id, n] of Object.entries(s.nodes)) {
-        if (n.state === 'pending' || n.state === 'running' || n.state === 'waiting') {
-          n.cancellation = { reason: `run cancelled: ${reason}`, at, by }
-          n.wait = null; n.ended = at
-          move(id, 'cancelled')
-        }
-      }
+      const t = e.to as unknown as Record<string, unknown>
+      if (!isObj(t) || [t.project, t.workflow, t.run, t.workspace].some(v => typeof v !== 'string' || !v)) fail('shape', 'to is {project, workflow, run, workspace}: the run the request was made again in')
+      if (t.project !== q.handBack!.project || t.workflow !== q.handBack!.workflow) fail('shape', `${q.id} names ${q.handBack!.project}/${q.handBack!.workflow}, not ${String(t.project)}/${String(t.workflow)}`)
+      const to = { project: t.project as string, workflow: t.workflow as string, run: t.run as string, workspace: t.workspace as string }
+      s.handedBack = { to, question: q.id, from: a.from, answer: a.text, at, by, seq: e.seq }
+      const reason = `handed back to ${to.project}/${to.workflow}/${to.run} (${a.from} answered ${q.id}: there)`
+      s.cancelled = { reason, at, by }
+      closeAll(reason)
       break
     }
     case 'attempt.begin': {
@@ -1712,12 +2129,21 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       if (ctl.stop) fail('held', 'a stop was requested; nothing begins until it is confirmed and the run is resumed')
       ctl.attempt = { id: e.attempt, reason: text(e.reason, 'the reason'), began: at, backend: optText(e.backend, 'backend') || null }
       if (e.settings !== undefined) ctl.attempt.settings = attemptSettings(e.settings)
+      // doer p2: under scope node the core names the attempt's node (null: none); nothing else does.
+      if (scopedRun(s)) {
+        if (e.node === undefined) fail('shape', 'under scope node an attempt is begun for a node: node is <id> or null')
+        if (e.node !== null && (typeof e.node !== 'string' || !(e.node in s.nodes))) fail('node-unknown', `node "${String(e.node)}" is not in this run's definition`)
+        ctl.attempt.node = e.node
+      } else if (e.node !== undefined) fail('shape', `node is recorded with attempt.begin only under scope node (this run follows ${s.definition.method?.id ?? 'builtin'})`)
+      if (e.heads !== undefined && (!Array.isArray(e.heads) || e.heads.some(h => !isObj(h) || typeof h.path !== 'string' || typeof h.commit !== 'string' || !/^[0-9a-f]{7,64}$/.test(h.commit)))) fail('shape', 'heads is a list of {path, commit}')
       ctl.attempts++
       // Work an approval made ready (p17 ex1) is this attempt's from now on.
       for (const r of Object.values(s.reviews ?? {})) if (r.release && !r.release.continued) r.release.continued = { attempt: e.attempt, seq: e.seq }
       // p18: the conversation's words a standing run has received are this
       // attempt's to read (held ones stay held).
       if (s.standing) for (const i of Object.values(s.instructions ?? {})) if (!i.ack && !i.seen && !s.standing.held.includes(i.id)) i.seen = { attempt: e.attempt, seq: e.seq }
+      // fixes/chat_stall p1: so are its answers to questions no node waits on.
+      if (s.standing) for (const q of nodelessAnswered(s)) q.answers.forEach((a, k) => { if (!a.seen && !s.standing!.held.includes(`${q.id}#${k}`)) a.seen = { attempt: e.attempt, seq: e.seq } })
       // The attempt's session (agent_session p1): a resumed one must be the
       // run's current session; a new one supersedes it.
       const ss = ctl.attempt.settings?.session
@@ -1786,6 +2212,8 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       if (!(ATTEMPT_OUTCOMES as readonly string[]).includes(e.outcome)) fail('shape', `outcome must be one of ${ATTEMPT_OUTCOMES.join(', ')}`)
       const detail = optText(e.detail, 'detail')
       if (e.explain !== undefined && e.explain !== 'cause') fail('shape', 'explain is "cause" or absent')
+      if (e.kind !== undefined && !(END_KINDS as readonly string[]).includes(e.kind)) fail('shape', `kind must be one of ${END_KINDS.join(', ')} or absent`)
+      if (e.worker !== undefined && (typeof e.worker !== 'string' || !e.worker)) fail('shape', 'worker is a worker id or absent')
       // An exit is a normal end only when nothing is left as running and
       // the remaining work waits on someone; anything else needs a person to
       // look and resume (side effects may have happened after the last record).
@@ -1797,12 +2225,21 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       const ex = summarize(s, graph)
       let outcome: AttemptOutcome = e.outcome
       let why = detail
-      let cause: HoldCause | undefined = outcome === 'unknown' ? { code: 'lost' } : outcome === 'interrupted' ? { code: 'process', detail: detail || 'the process did not end normally' } : undefined
+      let cause: HoldCause | undefined = outcome === 'unknown' ? { code: 'lost' } : outcome === 'interrupted' ? { code: 'process', detail: detail || 'the process did not end normally', ...(e.kind ? { kind: e.kind } : {}), ...(e.kind && e.worker ? { worker: e.worker } : {}) } : undefined
       const deferred = e.waits === 'defer-ready' && ex.waiting.length > 0
       // Work an approval made ready while this attempt ran (p17 ex1) is the
       // next attempt's: the executor queues it after this end.
       const arrived = new Set(Object.values(s.reviews ?? {}).flatMap(r => r.release && !r.release.continued && r.release.during === e.attempt ? r.release.unlocked : []))
       const ownReady = ex.ready.filter(id => !arrived.has(id))
+      // doer p2 (scope node): ready nodes are the next attempts', never left-ready; the attempt's own node
+      // never started is node-untouched.
+      const own = ctl.attempt!.node
+      const scoped = own !== undefined
+      const readyLeft = scoped ? [] : ownReady
+      if (e.changes !== undefined) {
+        const c = e.changes as unknown as Record<string, unknown>
+        if (!isObj(c) || !Array.isArray(c.from) || !['paths', 'run', 'outside'].every(k => typeof c[k] === 'number') || !Array.isArray(c.sample)) fail('shape', 'changes is {from, paths, run, outside, sample}')
+      }
       // Examples left with nothing else happening (improve_wfnode p1): the run
       // owes their specialization, and no one but its agent can do that.
       if (outcome === 'exited' && !s.cancelled && ex.examples?.length && !ex.active.length && !ownReady.length && !ex.waiting.length) {
@@ -1810,14 +2247,28 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         why = `the executor exited with ${ex.examples.join(', ')} not specialized and nothing waiting${detail ? `; ${detail}` : ''}`
         cause = { code: 'left-examples', nodes: ex.examples }
       }
-      if (outcome === 'exited' && !s.cancelled && ex.state === 'in-progress' && (ex.active.length || (ownReady.length && !deferred))) {
+      if (outcome === 'exited' && !s.cancelled && ex.state === 'in-progress' && (ex.active.length || (readyLeft.length && !deferred))) {
         outcome = 'interrupted'
-        why = `the executor exited with ${ex.active.length ? `${ex.active.join(', ')} recorded as running` : `${ownReady.join(', ')} ready and nothing waiting`}${detail ? `; ${detail}` : ''}`
-        cause = ex.active.length ? { code: 'left-running', nodes: ex.active } : { code: 'left-ready', nodes: ownReady }
+        why = `the executor exited with ${ex.active.length ? `${ex.active.join(', ')} recorded as running` : `${readyLeft.join(', ')} ready and nothing waiting`}${detail ? `; ${detail}` : ''}`
+        cause = ex.active.length ? { code: 'left-running', nodes: ex.active } : { code: 'left-ready', nodes: readyLeft }
+        // Only human review nodes left, none prepared (particlelives/freework/
+        // run-016): the person has nothing to start, and the move is still the
+        // agent's — wfe review prepare — not the person's.
+        const unprepared = readyLeft.filter(id => graph.nodes[id]?.type === 'review' && !Object.values(s.reviews ?? {}).some(r => r.node === id))
+        // New entries only (`reviews: 'prepare'`): older ends replay as decided.
+        if (e.reviews === 'prepare' && !ex.active.length && unprepared.length && unprepared.length === readyLeft.length) {
+          why = `the executor exited with the human review ${unprepared.join(', ')} ready and not prepared: the person has nothing to start (wfe review prepare)${detail ? `; ${detail}` : ''}`
+          cause = { code: 'review-unprepared', nodes: unprepared }
+        }
       }
       // An attempt after which nothing of the run's work is recorded (p8 ex1,
       // new entries only): the work it did is in no record.
-      if (e.explain === 'cause' && outcome === 'exited' && !s.cancelled && ex.state === 'not-started' && ex.ready.length && !Object.values(s.delegations ?? {}).length && !Object.values(s.questions).some(q => !q.takenUp && !q.withdrawn)) {
+      if (scoped && own && outcome === 'exited' && !s.cancelled && s.nodes[own]?.state === 'pending' && !Object.values(s.reviews ?? {}).some(r => r.node === own)) {
+        outcome = 'interrupted'
+        why = `the attempt was begun for ${own} and ended without starting it${detail ? `; ${detail}` : ''}`
+        cause = { code: 'node-untouched', nodes: [own] }
+      }
+      if (!scoped && e.explain === 'cause' && outcome === 'exited' && !s.cancelled && ex.state === 'not-started' && ex.ready.length && !Object.values(s.delegations ?? {}).length && !Object.values(s.questions).some(q => !q.takenUp && !q.withdrawn)) {
         outcome = 'interrupted'
         why = `the executor exited with nothing of the run's work recorded (${ex.ready.join(', ')} never started)${detail ? `; ${detail}` : ''}`
         cause = { code: 'nothing-recorded', nodes: ex.ready }
@@ -1848,8 +2299,20 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         why = `the executor exited with the changes requested in review ${missedReviews.join(', ')} not addressed (no work added, no wfe review take-up ${missedReviews[0]} --no-change)${detail ? `; ${detail}` : ''}`
         cause = { code: 'missed-review', reviews: missedReviews }
       }
+      // cluster_building p2: a child's question this run took up and did not
+      // answer (p1: ponderer took up q1 and ended; nothing could tell that an
+      // answer was owed). Entries that say so (`owes: check`) only.
+      if (e.owes !== undefined && e.owes !== 'check') fail('shape', 'owes is "check" or absent')
+      const owed = e.owes === 'check' ? Object.values(s.delegations ?? {}).flatMap(d => owedAnswers(d)) : []
+      // It names what is owed even where another check already found the end abnormal
+      // (run-077: the delegate node was also left running).
+      if (e.outcome === 'exited' && !ctl.stop && !s.cancelled && owed.length) {
+        outcome = 'interrupted'
+        why = `the attempt ended owing an answer: ${owedText(owed)} was taken up and not answered. Answer it with wfe delegate answer ${s.workflow}/${s.run} ${owed[0].delegation} ${owed[0].question} --answer "…" — when it cannot be answered, answer that and why, so the child is not left waiting${detail ? `; ${detail}` : ''}`
+        cause = { code: 'owed-answer', owed: owed.map(o => ({ delegation: o.delegation, question: o.question, event: o.event })) }
+      }
       if (ctl.stop && outcome !== 'unknown') outcome = 'stopped'
-      ctl.last = { id: ctl.attempt!.id, outcome, ended: at, detail: why, backend: ctl.attempt!.backend }
+      ctl.last = { id: ctl.attempt!.id, outcome, ended: at, detail: why, backend: ctl.attempt!.backend, ...(scoped ? { node: own } : {}) }
       ctl.attempt = null
       // A stop is the person's: the hold names who stopped and why.
       if (!s.cancelled && outcome !== 'exited') ctl.hold = outcome === 'stopped' && ctl.stop ? { kind: 'stopped', since: at, by: ctl.stop.by, reason: ctl.stop.reason, ...(ctl.stop.because ? { because: ctl.stop.because } : {}) } : { kind: outcome as HoldKind, since: at, by, reason: why || outcome, ...(e.explain === 'cause' && cause && outcome !== 'stopped' ? { cause } : {}) }
@@ -1896,6 +2359,21 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       }
       s.recoveries = [...(s.recoveries ?? []), { seq: e.seq, at, by, incident: e.incident, attempt: e.attempt, lifted: held?.kind ?? null, reason, ...(agent ? { agent } : {}) }]
       ctl.hold = null
+      break
+    }
+    case 'run.handoff': {
+      // failure_farming p2: the conclusion that a person must act, as a record. Only
+      // on a hold the executor derived from how a process ended; it stays held.
+      live()
+      if (ctl.attempt) fail('attempt-open', `attempt ${ctl.attempt.id} is still open`)
+      const held = ctl.hold
+      if (!held || (held.kind !== 'interrupted' && held.kind !== 'unknown')) fail('state', held ? `the run is held ${held.kind} by ${held.by}; only an interrupted or unknown hold is handed to a person (a person's stop already is theirs)` : 'the run is not held; a hand-off names what a person must do about a hold')
+      const to = text(e.to, 'to whom (a person)')
+      const needs = text(e.needs, 'what the person must do')
+      const then = e.then === undefined || e.then === null ? null : text(e.then, 'the command to run afterwards')
+      if (e.incident !== undefined && e.incident !== null && (typeof e.incident !== 'string' || !INCIDENT_ID.test(e.incident))) fail('shape', `incident "${String(e.incident)}" must match ${INCIDENT_ID.source}`)
+      held!.handoff = { to, needs, then, by, at, seq: e.seq, incident: (e.incident as string | null | undefined) ?? null }
+      change.handoff = [null, to]
       break
     }
     case 'run.resume': {
@@ -2325,6 +2803,14 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       if (v.type === 'declined' && !d.target.instance) fail('shape', 'declined is told by another installation; a local delegation has no such fact')
       const ev: DelegationEvent = { ...(v as unknown as DelegationEvent), n: d.events.length + 1, at, seq: e.seq, during: ctl.attempt?.id ?? null, wakes: WAKING.has(v.type as string), text: optText(v.text, 'event.text'), takenUp: null }
       if (ev.type === 'completed' && v.manifest !== undefined) ev.manifest = manifestShape(v.manifest)
+      // workflow_oriented p3: the child was handed back; the request's new run is the child from now on.
+      if (ev.type === 'handed-back') {
+        const c = v.next as Record<string, unknown>
+        if (!isObj(c) || ![c.uid, c.workspace, c.project, c.workflow, c.run, c.created].every(x => typeof x === 'string' && x)) fail('shape', 'a handed-back event names the new child: next {uid, workspace, project, workflow, run, created}')
+        ev.next = { uid: c.uid as string, workspace: c.workspace as string, project: c.project as string, workflow: c.workflow as string, run: c.run as string, created: c.created as string, ...(typeof c.instance === 'string' && c.instance ? { instance: c.instance } : {}), ...(typeof c.url === 'string' && c.url ? { url: c.url } : {}) }
+        if (d.child) d.previous = [...(d.previous ?? []), d.child]
+        d.child = ev.next
+      }
       d.events.push(ev)
       // A result after the delegation was judged is kept and changes nothing.
       if (d.disposition) ev.wakes = false
@@ -2342,7 +2828,17 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         if (ev!.takenUp) fail('delegation-event', `event ${k} of ${d.id} was already taken up by ${ev!.takenUp.by} at ${ev!.takenUp.at}`)
         ev!.takenUp = { at, by, attempt: e.attempt ?? null }
       }
-      resumeDelegate(d)
+      // A child's review handed to the person is a notice: once told, the
+      // delegate node still waits on the child (ponderer/conduct/run-086 took
+      // up review-ready, its node went running, and the attempt that told the
+      // person was held left-running). Other facts resume the node.
+      // New entries only (`notices: 'wait'`): older take-ups replay as decided.
+      // fixes/delegate_node_state (`notices: 'owed'`, new entries): the node's
+      // state follows what the facts read so far ask of this run, whatever the
+      // order of take-up and answer (parentMove, shared/delegation.ts).
+      if (e.notices === 'owed') { settleDelegate(d, ns); break }
+      const notice = e.notices === 'wait' && ns.every(k => d.events.find(x => x.n === k)!.type === 'review-ready') && !d.events.some(x => x.wakes && !x.takenUp)
+      if (!notice) resumeDelegate(d)
       break
     }
     case 'delegation.answer': {
@@ -2518,7 +3014,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         if (!isObj(dl) || typeof dl!.uid !== 'string' || typeof dl!.revision !== 'number' || !Number.isInteger(dl!.revision) || (dl!.revision as number) < 1) fail('shape', 'delegation is {uid, revision}')
         if (ent?.kind !== 'delegation' || ent.delegation !== dl!.uid) fail('delegate-relation', `this run was not created from delegation ${String(dl!.uid)}; its correction does not belong here`)
       }
-      const base = summarize({ nodes: s.nodes, cancelled: s.cancelled }, graph)
+      const base = summarize({ nodes: s.nodes, cancelled: s.cancelled, drops: s.drops }, graph)
       if (base.state !== 'completed' || openCorrections(s).length) fail('correction-state', `this run is ${openCorrections(s).length ? `already open for correction ${openCorrections(s)[0].id}` : base.state}; a correction returns a completed result`)
       // Which completion it returns is checked against the history by the
       // file layer (server/runs.ts), under the same lock.
@@ -2568,6 +3064,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       const n = node(e.node)
       const gn = graph.nodes[e.node]
       if (gn?.type !== 'review') fail('state', `node "${e.node}" is ${gn?.type ?? 'unknown'}; a human review is prepared on a review node`)
+      if (n.disposition?.outcome === 'skipped') fail('review-skipped', `${e.node} was skipped by WFE at seq ${n.disposition.seq} (${n.disposition.condition}: ${n.disposition.reason}); no round is opened on it. A decision the person must make is recorded with wfe run reserve (and a new review node or a question)`)
       const all = s.reviews ?? {}
       const id = `rv${Object.keys(all).length + 1}`
       if (e.review !== id) fail('shape', `the next review round is ${id}, not ${String(e.review)}`)
@@ -2606,6 +3103,14 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         id, uid: e.uid, node: e.node, previous,
         prepared: { at, by, attempt: e.attempt ?? null, seq: e.seq }, summary: text(e.summary, 'the review summary (what was done and what to check)'),
         responsible: s.executor.name, reviewer, subjects, state: 'awaiting', starts: [], serving: [], decision: null, cleanup: null, continuation: null,
+      }
+      if (e.drafts !== undefined) {
+        if (!Array.isArray(e.drafts) || e.drafts.some(d => !isObj(d) || typeof d.path !== 'string' || typeof d.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(d.sha256.replace(/^sha256:/, '')) || typeof d.bytes !== 'number')) fail('shape', 'drafts are {path, sha256, bytes}, checked by the file layer')
+        r.drafts = e.drafts.map(d => ({ path: d.path, sha256: d.sha256.replace(/^sha256:/, ''), bytes: d.bytes, ...(typeof d.id === 'string' && d.id ? { id: d.id } : {}), ...(d.kind === 'workflow' || d.kind === 'fragment' ? { kind: d.kind } : {}) }))
+      }
+      if (e.trial !== undefined && e.trial !== null) {
+        if (typeof e.trial !== 'string' || !/^[a-z0-9][a-z0-9_.-]*$/.test(e.trial)) fail('shape', 'trial is a project id')
+        r.trial = e.trial as string
       }
       s.reviews = { ...all, [id]: r }
       n.wait = { reason: `human review ${id}`, holder: reviewer ?? 'the person', on: { review: id } }
@@ -2666,8 +3171,14 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
       }
       const feedback = optText(e.feedback, 'feedback').trim()
       const before = r.state
+      // The person's approval relayed with their words (agdev_philosophy p7
+      // ex2): they saw the presented work and said so in the conversation
+      // instead of starting the review, so it is recorded without a Start
+      // review. Their own approval in the review still needs every subject
+      // served (`reviewing`).
+      const relayedApproval = !!why && (r.state === 'awaiting' || r.state === 'start-failed')
       if (e.outcome === 'approved') {
-        if (r.state !== 'reviewing') fail('review-unavailable', r.state === 'start-failed' ? `${r.id} cannot be approved: ${r.serving.filter(x => x.status !== 'available').map(x => `subject ${x.subject} (${r.subjects[x.subject - 1].presentation}) did not start: ${x.detail}`).join('; ')}. Start the review again, or request changes` : `${r.id} is ${r.state}; it is approved once every subject is available (Start review)`)
+        if (r.state !== 'reviewing' && !relayedApproval) fail('review-unavailable', r.state === 'start-failed' ? `${r.id} cannot be approved: ${r.serving.filter(x => x.status !== 'available').map(x => `subject ${x.subject} (${r.subjects[x.subject - 1].presentation}) did not start: ${x.detail}`).join('; ')}. Start the review again, or request changes` : `${r.id} is ${r.state}; it is approved once every subject is available (Start review)`)
       } else if (!feedback) fail('missing', 'requested changes need the feedback (what to change)')
       const relayed = why && (e.attempt || e.operator) ? { by, because: why } : undefined
       r.decision = { outcome: e.outcome as 'approved' | 'changes', by: relayed ? why!.from : by, at, via: e.via, seq: e.seq, feedback, subjects: r.subjects.map(x => ({ n: x.n, revision: x.revision })), ...(e.synthetic ? { synthetic: true } : {}), ...(relayed ? { relayed } : {}) }
@@ -2688,6 +3199,26 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
         }
       }
       change.review = [r.id, before, r.state]
+      break
+    }
+    case 'run.look-over': {
+      // expo p2: a fact of its own. It changes no node, wakes nothing and
+      // queues nothing; never written into reviews or decisions. The route
+      // (server/lookOver.ts) says who: the installation's person, or an
+      // agent relaying the person's words from its own run.
+      if (s.cancelled) fail('run-cancelled', 'the run is cancelled; it is not looked over')
+      if (s.execution.state !== 'completed') fail('run-not-completed', `the run is ${s.execution.state}; only a completed run is looked over`)
+      if (e.attempt || e.operator) fail('look-over-agent', 'a look-over is the person\'s: recorded through wfe run look-over or POST api/look-over, never as an attempt\'s report')
+      const o = e.occasion as unknown
+      if (!isObj(o) || typeof o.label !== 'string' || !o.label.trim() || o.label.length > 200) fail('shape', 'occasion is {label: 1–200 characters, ref?}')
+      const occ = o as { label: string; ref?: unknown }
+      if (occ.ref !== undefined && (typeof occ.ref !== 'string' || occ.ref.length > 500)) fail('shape', 'occasion.ref is a URL or a run, at most 500 characters')
+      if (e.service !== undefined && (typeof e.service !== 'string' || !e.service.trim())) fail('shape', 'service names the page or service that recorded it')
+      const rl = e.relayed
+      if (rl !== undefined && (!isObj(rl) || typeof rl.by !== 'string' || typeof rl.run !== 'string' || !isObj(rl.because) || typeof (rl.because as Because).from !== 'string')) fail('shape', 'relayed is {by, run, because: {kind, …, from}}')
+      if (rl && by !== rl.because.from) fail('because', `a relayed look-over is recorded as the person whose words it relays (${rl.because.from}), not as ${by}`)
+      const entry: LookedOver = { by, at, seq: e.seq, occasion: { label: occ.label.trim(), ...(typeof occ.ref === 'string' && occ.ref ? { ref: occ.ref } : {}) }, via: e.via, ...(e.service ? { service: e.service.trim() } : {}), ...(e.receipt ? { receipt: e.receipt } : {}), ...(rl ? { relayed: rl } : {}) }
+      s.lookedOver = [...(s.lookedOver ?? []), entry]
       break
     }
     case 'review.cleanup': {
@@ -2722,11 +3253,68 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
           // blamed for them at its end.
           if (e.release === true) {
             const next = new Set(graph.edges.filter(x => x.from === r.node).map(x => x.to))
-            r.release = { seq: e.seq, at, during: ctl.attempt?.id ?? null, unlocked: readiness(s.nodes, graph).ready.filter(id => next.has(id)), continued: null }
+            r.release = { seq: e.seq, at, during: ctl.attempt?.id ?? null, unlocked: readiness(s.nodes, graph, s.drops).ready.filter(id => next.has(id)), continued: null }
           }
         }
       }
       change.review = [r.id, before, r.state]
+      break
+    }
+    case 'review.condition': {
+      // situation_aware_workflow p1 (docs/cycles.md): WFE evaluated a review node's machine condition once, when the
+      // node became reachable. Skipped: the node completes with the reason and evidence, so its successors are
+      // runnable; no human decision exists and no authority is granted. Required: the ordinary round follows.
+      live()
+      const n = node(e.node)
+      if (graph.nodes[e.node]?.type !== 'review') fail('state', `node "${e.node}" is ${graph.nodes[e.node]?.type ?? 'unknown'}; a condition is evaluated on a review node`)
+      if (n.disposition) fail('disposition-recorded', `${e.node}'s condition was evaluated at seq ${n.disposition.seq ?? '?'}: ${n.disposition.outcome}`)
+      if (e.outcome !== 'required' && e.outcome !== 'skipped') fail('shape', 'outcome is required or skipped')
+      if (!Array.isArray(e.evidence) || e.evidence.some(x => typeof x !== 'string')) fail('shape', 'evidence is a list of lines')
+      const d: Disposition = { outcome: e.outcome, condition: text(e.condition, 'the condition'), reason: text(e.reason, 'the reason'), evidence: [...e.evidence], basis: text(e.basis, 'the basis'), at, seq: e.seq }
+      if (e.outcome === 'skipped') {
+        if (n.state !== 'pending' || !readiness(s.nodes, graph, s.drops).ready.includes(e.node)) fail('state', `${e.node} is ${n.state}; WFE skips a review node only when it has just become ready`)
+        if (Object.values(s.reviews ?? {}).some(r => r.node === e.node)) fail('review-open', `${e.node} has a review round; it is not skipped`)
+        n.started = at; n.ended = at
+        n.outcome = { text: `Skipped: ${d.reason}. Condition ${d.condition}; basis: ${d.basis}. Evidence: ${d.evidence.join(' | ')}. No human decision was made and none is implied.`, artifacts: [] }
+        if (!s.started) s.started = at
+        move(e.node, 'completed')
+      }
+      n.disposition = d
+      break
+    }
+    case 'delivery.require': {
+      // situation_aware_workflow p3 (docs/cycles.md *Review obligation*): WFE recorded that what this one-off run
+      // delivers is the person's to review, once, with its basis and source. It stays when the review node goes.
+      if (by !== 'wfe') fail('shape', 'a review obligation is recorded by WFE itself')
+      if (s.input.cycle) fail('state', 'a cycle run\'s review follows its policy (review.condition), not an obligation')
+      const all = s.obligations ?? {}
+      const id = `o${Object.keys(all).length + 1}`
+      if (e.obligation !== id) fail('shape', `the next obligation is ${id}, not ${String(e.obligation)}`)
+      if (!['workflow', 'planning', 'request'].includes(e.basis)) fail('shape', 'basis is workflow, planning or request')
+      const ob: ReviewObligation = { id, kind: 'person-review', subject: 'delivered-results', reviewer: e.reviewer ?? null, basis: e.basis, source: { ...e.source }, reason: text(e.reason, 'the reason'), at, by, seq: e.seq }
+      s.obligations = { ...all, [id]: ob }
+      break
+    }
+    case 'cycle.reserve': {
+      // situation_aware_workflow p1: a cycle run reached a point reserved for the person (a named milestone or a
+      // decision/operation only the person makes). Recorded once per point; the routine review then stays required.
+      live()
+      const c = s.input.cycle
+      if (!c) fail('cycle-none', 'this run has no cycle context (it is one-off work): ask the person with an ordinary question or review')
+      const all = s.reserved ?? {}
+      const id = `r${Object.keys(all).length + 1}`
+      if (e.reserve !== id) fail('shape', `the next reserved point is ${id}, not ${String(e.reserve)}`)
+      let kind = e.kind, clause = e.clause
+      if (e.point !== undefined && e.point !== null) {
+        const p = c!.policy.points?.find(x => x.id === e.point)
+        if (!p) fail('point-unknown', `the cycle's policy (${c!.manifest}) names no point "${String(e.point)}"; its points: ${(c!.policy.points ?? []).map(x => x.id).join(', ') || 'none'} (or give --clause with the manifest's words)`)
+        if (Object.values(all).some(x => x.point === e.point)) fail('reserve-exists', `point ${e.point} is already recorded on this run`)
+        kind = kind ?? p!.kind; clause = clause ?? p!.clause
+      }
+      if (kind !== 'milestone' && kind !== 'reserved') fail('shape', 'kind is milestone or reserved')
+      if (e.node !== undefined && e.node !== null) node(e.node)
+      const rp: ReservedPoint = { id, point: e.point ?? null, kind: kind!, clause: text(clause, 'the clause (the manifest\'s words that reserve it)'), needs: text(e.needs, 'what needs the person\'s judgment'), node: e.node ?? null, question: e.question ?? null, at, by, seq: e.seq }
+      s.reserved = { ...all, [id]: rp }
       break
     }
     case 'review.take-up': {
@@ -2761,6 +3349,15 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
     const n = s.nodes[d.node]
     if (n?.state === 'waiting' && n.wait && 'delegation' in n.wait.on && n.wait.on.delegation === d.id) { n.wait = null; move(d.node, 'running') }
   }
+  // fixes/delegate_node_state: running while the parent owes a move on the
+  // delegation, waiting on the child otherwise. A stop read earlier keeps the
+  // node as its agent left it (deciding, or waiting for the child's holder);
+  // facts not taken up yet are the next take-up's to settle.
+  function settleDelegate(d: Delegation, taken: number[]) {
+    const owed = parentMove(d)
+    if (owed && (owed.owes !== 'stop' || taken.includes(owed.event))) resumeDelegate(d)
+    else if (!owed && isOpenDelegation(d) && !pendingEvents(d).length) waitOnDelegation(d)
+  }
   function waitOnDelegation(d: Delegation) {
     const n = s.nodes[d.node]
     if (n?.state !== 'running') return
@@ -2768,6 +3365,28 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
     move(d.node, 'waiting')
   }
 
+  // What a cancellation or a hand-back closes (run.cancel, run.hand-back).
+  function closeAll(reason: string) {
+    // Open delegations close with the parent (p10); their children are
+    // not cancelled by this — that is an explicit act of its own.
+    // Undecided and approved review rounds close with it (p17); what their
+    // reviews started is WFE's to stop (review.cleanup after the cancellation).
+    for (const r of Object.values(s.reviews ?? {})) {
+      if (r.state === 'complete' || r.state === 'cancelled') continue
+      const handed = r.state === 'changes-requested'
+      if (!handed) { r.cancelled = { at, by, reason }; r.state = 'cancelled' }
+      if (startedInstances(r).length && (!r.cleanup || r.cleanup.state !== 'done')) r.cleanup = { state: 'pending', owner: 'WFE (cancellation cleanup)', results: r.cleanup?.results ?? [], attempts: r.cleanup?.attempts ?? 0 }
+      else if (!handed) r.cleanup = r.cleanup ?? null
+    }
+    for (const d of Object.values(s.delegations ?? {})) if (isOpenDelegation(d)) d.closed = { at, by, reason: `the parent run was cancelled: ${reason}; the child ${d.child ? `${d.child.workflow}/${d.child.run} in ${d.child.project}` : '(not created yet)'} is left as it is` }
+    for (const [id, n] of Object.entries(s.nodes)) {
+      if (n.state === 'pending' || n.state === 'running' || n.state === 'waiting') {
+        n.cancellation = { reason: `run cancelled: ${reason}`, at, by }
+        n.wait = null; n.ended = at
+        move(id, 'cancelled')
+      }
+    }
+  }
   function resumeFrom(q: Question) {
     if (!q.node) return
     const n = s.nodes[q.node]
@@ -2781,7 +3400,7 @@ export function apply(prev: RunState | null, e: HistoryEntry | (OpInput & EntryM
   // arrived — an adjustment that adds work, a completed node started again.
   if (e.op !== 'correction.receive') {
     const open = openCorrections(s)
-    if (open.length && summarize({ nodes: s.nodes, cancelled: s.cancelled }, graph).state !== 'completed') {
+    if (open.length && summarize({ nodes: s.nodes, cancelled: s.cancelled, drops: s.drops }, graph).state !== 'completed') {
       for (const c of open) c.addressed = { seq: e.seq, at, how: 'work' }
       change.correction = [open[0].id, open[0].id]
     }
@@ -2891,7 +3510,11 @@ export function operate(record: RunRecord | null, input: OpInput & EntryMeta, ct
   if (ctx.expectSeq !== undefined && ctx.expectSeq !== (record?.seq ?? 0)) {
     fail('outdated', `the run changed since it was read (now at ${record?.seq ?? 0}, expected ${ctx.expectSeq}); reload and retry`)
   }
-  const entry = { ...input, seq, at: ctx.at, by: ctx.by, via: ctx.via } as HistoryEntry
+  const entry = { ...input, ...(record?.drops ? {} : { drops: 'cancelled' as const }), seq, at: ctx.at, by: ctx.by, via: ctx.via } as HistoryEntry
+  // general_workflow p3: a new start or completion follows the graph's order.
+  if (record) orderCheck(record, ctx.graph, input as { op: string; node?: string }, `${record.workflow}/${record.run}`)
+  // workflow_oriented p3: the choice of workflow, where it is open.
+  if (record) choiceCheck(record, ctx.graph, input as { op: string; node?: string }, `${record.workflow}/${record.run}`)
   const { state, change } = apply(record ? stateOf(record) : null, entry, ctx.graph)
   entry.change = change
   return { ...state, history: [...(record?.history ?? []), entry] }
@@ -2911,11 +3534,12 @@ export const runKey = (r: RunRef) => `${r.workflow}/${r.run}`
 // p18: `awaiting-input` — a standing conductor resting, open for the
 // conversation's next event (no slot, no polling turn); `suspended` — one
 // resting while nothing unsolicited comes to it (facilitation ended).
-export type Situation = 'executing' | 'stopping' | 'awaiting-person' | 'awaiting-review' | 'awaiting-delegation' | 'awaiting-external' | 'due' | 'stopped' | 'interrupted' | 'unknown' | 'completed' | 'cancelled' | 'not-started' | 'idle' | 'awaiting-input' | 'suspended'
+export type Situation = 'executing' | 'stopping' | 'awaiting-person' | 'awaiting-review' | 'awaiting-delegation' | 'awaiting-external' | 'due' | 'stopped' | 'interrupted' | 'unknown' | 'completed' | 'cancelled' | 'handed-back' | 'not-started' | 'idle' | 'awaiting-input' | 'suspended'
 export function situation(s: Pick<RunState, 'control' | 'execution' | 'cancelled'> & Partial<Pick<RunState, 'questions' | 'delegations' | 'instructions' | 'corrections' | 'reviews' | 'standing'>>): Situation {
-  if (s.cancelled) return 'cancelled'
+  if (s.cancelled) return s.execution.state === 'handed-back' ? 'handed-back' : 'cancelled'
   if (s.control.attempt) return s.control.stop ? 'stopping' : 'executing'
-  if (s.control.hold) return s.control.hold.kind
+  // failure_farming p2: a hold handed to a person is theirs to act on.
+  if (s.control.hold) return s.control.hold.handoff ? 'awaiting-person' : s.control.hold.kind
   if (s.execution.state === 'completed') return 'completed'
   if (s.execution.state === 'idle') return dueReason(s) ? 'due' : s.standing?.state === 'open' ? 'awaiting-input' : 'suspended'
   if (s.execution.state === 'not-started') return 'not-started'
@@ -2929,30 +3553,84 @@ export function situation(s: Pick<RunState, 'control' | 'execution' | 'cancelled
   return 'idle'
 }
 
-// Why the executor owes the run its next move, from the record alone; null
-// when the next move is someone else's (or nobody's).
-export function dueReason(s: Pick<RunState, 'execution'> & Partial<Pick<RunState, 'questions' | 'delegations' | 'instructions' | 'corrections' | 'reviews' | 'standing'>>): string | null {
-  for (const w of s.execution.waiting) {
-    if ('question' in w.on) { const q = s.questions?.[w.on.question]; if (q && questionState(q) === 'answered') return `answer to ${q.id} arrived` }
+// ---- continuation (fixes/chat_stall p1, docs/runs.md *Continuation*) ----------
+
+// What the record holds that the executor has not taken up, in the order a
+// continuation takes it. The only place that knows the kinds of input: the
+// scheduler (ExecStore.continue), the status (dueReason) and the observation
+// read this list. `receipt` is the job's receipt without its workspace
+// (`answer:<run>/q1/0`; receiptOf adds it); `work` entries have none — a
+// reading of work an attempt left, not scheduled (recovery's). `word`: one
+// of a standing conductor's words (standingWords), which wake it at rest.
+// `node` (doer p2): under scope node, the node the next attempt is begun for (rules 2 and 3), scheduled.
+export type OwedKind = 'answer' | 'delegation' | 'instruction' | 'correction' | 'review' | 'release' | 'start' | 'work' | 'node'
+export interface OwedInput { kind: OwedKind; id: string; reason: string; since: string | null; receipt: string | null; word?: boolean }
+type OwedSource = Pick<RunState, 'execution'> & Partial<Pick<RunState, 'questions' | 'delegations' | 'instructions' | 'corrections' | 'reviews' | 'standing' | 'control' | 'workflow' | 'run' | 'updated' | 'created' | 'definition' | 'seq'>> & { history?: { seq: number; op: string; change?: Change }[] }
+// `resume`: the person's explicit resume, which also continues a conductor
+// that stands suspended for its words. `attempt`: as standingWords.
+export function owedInputs(s: OwedSource, o: { resume?: boolean; attempt?: string } = {}): OwedInput[] {
+  const out: OwedInput[] = []
+  const run = s.workflow && s.run ? `${s.workflow}/${s.run}` : '?'
+  const st = s.standing
+  // p18: a closed room continues nothing; a suspended one only what its conductor asked for itself.
+  const closed = !!st && !!standingHold({ standing: st })
+  const wordsOpen = !!st && (st.state === 'open' || (st.state === 'suspended' && !!o.resume))
+  const words = st ? standingWords({ standing: st, instructions: s.instructions, execution: s.execution, questions: s.questions }, { attempt: o.attempt }) : []
+  const completed = s.execution.state === 'completed'
+  // Answers: to a question a node waits on (any run), or no node waits on
+  // (a standing conductor's word; on other runs owed until taken up).
+  const waited = new Set(s.execution.waiting.flatMap(w => 'question' in w.on ? [w.on.question] : []))
+  for (const q of Object.values(s.questions ?? {})) {
+    if (questionState(q) !== 'answered') continue
+    if (q.handBack) continue // workflow_oriented p3: the service acts on it (server/handBack.ts), not the run's agent
+    const k = q.answers.length - 1
+    if (waited.has(q.id) || !st) {
+      if (closed) continue
+      out.push({ kind: 'answer', id: q.id, reason: `answer to ${q.id} arrived`, since: q.answers[k].at, receipt: `answer:${run}/${q.id}/${k}` })
+      continue
+    }
+    if (!wordsOpen) continue
+    const mine = words.filter(w => w.question === q.id)
+    if (!mine.length) continue
+    const last = mine.at(-1)!
+    out.push({ kind: 'answer', id: q.id, reason: `answer to ${q.id} arrived`, since: last.at, receipt: `answer:${run}/${q.id}/${last.answer}`, word: true })
   }
-  // p18: a fact a closed room holds is not the executor's move yet.
-  const closed = !!s.standing && !!standingHold(s)
   for (const d of Object.values(s.delegations ?? {})) {
     const e = isOpenDelegation(d) && !closed ? pendingEvents(d).find(x => !heldFact(s, d.id, x.n)) : undefined
-    if (e) return `${e.type === 'completed' ? 'result' : e.type} from ${d.target.project} ${d.target.workflow} arrived`
+    if (e) out.push({ kind: 'delegation', id: `${d.id}#${e.n}`, reason: `${e.type === 'completed' ? 'result' : e.type} from ${d.target.project} ${d.target.workflow} arrived`, since: e.at, receipt: `delegation:${run}/${d.id}/${e.n}` })
   }
   // A standing run owes only the words no attempt was briefed with (p18).
-  const ins = s.standing ? standingEvents({ standing: s.standing, instructions: s.instructions }).map(id => s.instructions![id])[0] : Object.values(s.instructions ?? {}).find(i => !i.ack)
-  if (ins && s.execution.state !== 'completed' && !(s.standing && s.standing.state !== 'open')) return `instruction ${ins.id} arrived`
-  const cor = openCorrections(s)[0]
-  if (cor) return `correction ${cor.id} from ${cor.from} arrived`
-  const back = openContinuations(s)[0]
-  if (back) return `changes requested in review ${back.id} by ${back.decision?.by ?? 'the person'}`
+  const ins = st ? (wordsOpen ? words.filter(w => w.kind === 'instruction').map(w => s.instructions![w.id]) : []) : Object.values(s.instructions ?? {}).filter(i => !i.ack)
+  if (!completed) for (const i of ins) out.push({ kind: 'instruction', id: i.id, reason: `instruction ${i.id} arrived`, since: i.at, receipt: `instruction:${run}/${i.id}`, ...(st ? { word: true } : {}) })
+  for (const c of openCorrections(s)) out.push({ kind: 'correction', id: c.id, reason: `correction ${c.id} from ${c.from} arrived`, since: c.at, receipt: `correction:${run}/${c.id}` })
+  for (const v of openContinuations(s)) out.push({ kind: 'review', id: v.id, reason: `changes requested in review ${v.id} by ${v.decision?.by ?? 'the person'}`, since: v.decision?.at ?? null, receipt: `review:${run}/${v.id}` })
   const and = (xs: string[]) => xs.length <= 2 ? xs.join(' and ') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`
-  if (s.execution.ready.length && !s.execution.waiting.length) return `${and(s.execution.ready)} ready`
-  if (s.execution.active.length) return `${and(s.execution.active)} recorded as running`
-  if (s.execution.examples?.length && !s.execution.waiting.length) return `${and(s.execution.examples)} not specialized`
-  return null
+  if (!completed) for (const v of openReleases(s)) {
+    const ready = v.release!.unlocked.filter(n => s.execution.ready.includes(n))
+    out.push({ kind: 'release', id: v.id, reason: `${and(ready)} ready after ${v.decision?.by ?? 'the person'} approved review ${v.id}`, since: v.decision?.at ?? null, receipt: `review-approved:${v.uid}@${v.release!.seq}` })
+  }
+  if (s.execution.state === 'not-started' && s.control && s.control.attempts === 0) out.push({ kind: 'start', id: run, reason: 'not started', since: s.created ?? null, receipt: `start:${run}` })
+  // doer p2: under scope node the next node is scheduled, one job per node becoming ready (or resumed).
+  const scopedGraph = s.definition && scopedRun(s) ? graphOfState(s as { definition: DefinitionRef }) : undefined
+  // A completed run still owes its final report its own attempt (run-009: completion counts optional
+  // documentation as done, so _final-report was never begun).
+  const finalReady = scopedGraph && completed ? runGraphOrder(scopedGraph).find(id => scopedGraph.nodes[id]?.step?.kind === 'final-report' && s.execution.ready.includes(id) && !s.history?.some(h => h.op === 'attempt.begin' && (h as { node?: string }).node === id)) : undefined
+  const next = scopedGraph && !completed ? scopedNext(s, scopedGraph) : finalReady ? { node: finalReady, running: false } : null
+  if (next) out.push({ kind: 'node', id: next.node, reason: next.running ? `${next.node} recorded as running` : `${next.node} ready`, since: s.updated ?? null, receipt: `node:${run}/${next.node}@${madeReadySeq(s.history, scopedGraph!, next.node, s.seq ?? 0)}` })
+  else if (scopedGraph) { if (s.execution.examples?.length && !s.execution.waiting.length) out.push({ kind: 'work', id: s.execution.examples.join(','), reason: `${and(s.execution.examples)} not specialized`, since: s.updated ?? null, receipt: null }) }
+  else if (s.execution.ready.length && !s.execution.waiting.length) out.push({ kind: 'work', id: s.execution.ready.join(','), reason: `${and(s.execution.ready)} ready`, since: s.updated ?? null, receipt: null })
+  else if (s.execution.active.length) out.push({ kind: 'work', id: s.execution.active.join(','), reason: `${and(s.execution.active)} recorded as running`, since: s.updated ?? null, receipt: null })
+  else if (s.execution.examples?.length && !s.execution.waiting.length) out.push({ kind: 'work', id: s.execution.examples.join(','), reason: `${and(s.execution.examples)} not specialized`, since: s.updated ?? null, receipt: null })
+  return out
+}
+// A job's receipt for an owed input in workspace `ws`.
+export const receiptOf = (ws: string, x: Pick<OwedInput, 'receipt'>) => x.receipt ? x.receipt.replace(':', `:${ws}/`) : null
+
+// Why the executor owes the run its next move, from the record alone; null
+// when the next move is someone else's (or nobody's): the first owed input.
+// A run not started is said by its own situation, not here.
+export function dueReason(s: OwedSource): string | null {
+  return owedInputs(s).find(x => x.kind !== 'start')?.reason ?? null
 }
 
 // ---- coordination events (p4 selection) ----------------------------------
@@ -3057,6 +3735,7 @@ export function notableEvents(r: RunRecord, sinceSeq = 0): NotableEvent[] {
     if (e.op === 'run.resume') push('resumed', false, d.reason)
     // observer p3: continued by a recovering agent, said as such.
     if ((e.op as string) === 'run.recover') push('resumed', false, `continued by recovery (${e.by}, incident ${String(d.incident)}): ${String(d.reason)}`)
+    if ((e.op as string) === 'run.handoff') push('held', true, `handed to ${String(d.to)} by ${e.by}: ${String(d.needs)}${d.then ? ` — then: ${String(d.then)}` : ''}`)
     // p18: a standing conductor completes only when its room closes while it rests.
     if (e.change.execution?.[1] === 'completed' && !(step?.kind === 'final-report')) push('completed', true, e.op === 'standing.close' ? `conversation ${r.standing?.conversation ?? ''} closed while the conductor rested: finalized until it reopens (${d.reason})` : d.outcome ?? 'every node completed', e.op === 'node.complete' && !step ? { node: d.node } : {})
     if (e.op === 'run.decide') {

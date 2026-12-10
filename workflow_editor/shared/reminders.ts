@@ -267,6 +267,22 @@ export function evaluate(b: Boundary, f: Facts): Reminder[] {
     })
   }
 
+  // A completion that makes a human review node ready while the run has no
+  // presentation (particlelives/freework/run-016: present ran the native app
+  // and completed with nothing registered, so wfe review prepare had no
+  // subject; the attempt ended, the review never reached the person and the
+  // run sat held left-ready). A presentation is registered from a running
+  // node, so the time to register is before this completion.
+  if (completing && !pres.length) {
+    const reviews = after.execution.ready.filter(id => graph.nodes[id]?.type === 'review' && !record.execution.ready.includes(id))
+    if (reviews.length) add({
+      code: 'review-unpresented', refs: reviews,
+      text: `Completing ${completing} makes the human review ${list(reviews)} ready, and this run has registered no presentation. wfe review prepare names at least one presentation for the person to look at, and a presentation is registered only from a running node: once ${completing} is completed there is nothing to hand to the person.`,
+      repair: [`while ${completing} runs: wfe present register ${run} ${completing} --source <dir> --entry <file> --review <file.md> --title <text> (for a native app or a remote screen: a small page with its recording/screenshots and how to see it live), then complete ${completing}, then wfe review prepare ${run} ${reviews[0]} --summary "<what was done, what to check>" --subject p1`],
+      summary: `${completing} makes ${list(reviews)} ready with no presentation → wfe present register ${run} ${completing} … first, then wfe review prepare`,
+    })
+  }
+
   // improve_wfnode p1: scene-world/run-002 presented its gallery and finished
   // with its required webbrowser expectation unstated: the brief and the guide's
   // reference were not enough, and unverified on a finished run reads as neglect.
@@ -300,6 +316,27 @@ export function evaluate(b: Boundary, f: Facts): Reminder[] {
         summary: `no cleanup node is planned for this page → plan one (wfe nodes instantiate ${has(CLEANUP) ? CLEANUP : '…'} --run ${run} --after <review node> …)`,
       })
     }
+  }
+
+  // use_braindump_more p4: the planning boundary. A talk (the request's talk or the
+  // planning talk) completes while the graph has no work node, planned or done, and the
+  // copy already shows changes written while no node of its own ran: work matching a
+  // template may have been done inside the talk (particlelives/freework/run-005). Only
+  // file changes count here: a long planning-only talk is not evidence of implementation.
+  const planning = !!completing && isTalkType(graph.nodes[completing]?.type ?? '') && !graph.nodes[completing]?.activity && role(completing) === 'talk'
+  const workNode = ids.some(id => id !== completing && (role(id) === 'work' || role(id) === 'other') && ['pending', 'running', 'waiting', 'completed'].includes(after.nodes[id]?.state ?? ''))
+  const changed = f.signals.filter(x => !/ has been running for /.test(x))
+  if (planning && templates.length && !workNode && changed.length) {
+    const work = templates.filter(t => t.type === 'do' || t.type === 'study').map(t => t.id)
+    const t = work.includes(WORK) ? WORK : work[0] ?? '<template>'
+    add({
+      code: 'work-before-node', refs: [completing!],
+      text: `${completing} is a talk, the graph has no work node planned or done, and ${list(changed)}. If that is the requested work, it was done inside the talk. WFE sees only the files, not which activity wrote them. The person's catalog names ${list(work.length ? work : templates.map(x => x.id))} as steps they expect as nodes of their own.`,
+      repair: [`if the work is already done: give this completion again with --yes, then record the work afterwards with wfe run record-done ${run} --template ${t} --id <node> --after ${completing} --outcome "<what was actually done>" --reason "done inside ${completing}" --artifact <a changed file>… — with its real outcome and evidence, without redoing it`,
+        `if work is still ahead: add the matching node before starting it, ${instantiate(t, `--after ${completing}`)}`,
+        'if the changes are not work (notes, scratch files), give the same command with --yes and record nothing more'],
+      summary: `${completing} completes with changed files and no work node → record it (wfe run record-done ${run} --template ${t} …) or add the node before the work`,
+    })
   }
 
   // The self-check before speaking outward or completing the run: work done

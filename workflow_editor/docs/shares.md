@@ -49,7 +49,7 @@ the share layer's help:
   `resolve` printed.
 
 Whether a path names shared materials or the project's own files
-(`src/main.ts`) is the agent's reading of the request; the tools only say
+(`src/app.ts`) is the agent's reading of the request; the tools only say
 what the shares hold.
 
 ## Where a share is on this host
@@ -194,11 +194,15 @@ again and ask again.
 
 ## Large files and run branches
 
-Checkpointing and pushing run branches have no WFE file-size threshold.
-Intended large files are committed and pushed with the rest of the run's work.
-Shared storage (`wfe run publish`) remains available for inputs and outputs;
-choosing storage does not require a size-based exception. A remote Git service
-can still return its own storage or transport error, which publication records.
+Checkpointing and pushing run branches have no WFE file-size threshold. What of
+a run's own folder is committed is its record mode ([storage.md](storage.md) *What
+a run commits*). Under `documents` (the installation default since
+controllable_run p4) a run's outputs, presentation content and media are not
+committed and go with the envelope; what must last longer is published here with
+`wfe run publish`, and its manifest (`outputs/o<n>.json`) is committed, so the
+output stays listed under *Shared data* after the envelope is deleted. Work on the
+project's own files is committed as before. A remote Git service can still return
+its own storage or transport error, which publication records.
 
 ## Where things live
 

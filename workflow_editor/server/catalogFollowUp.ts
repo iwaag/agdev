@@ -18,20 +18,15 @@ import { join } from 'node:path'
 import { atomicWrite, readTextOrNull } from './files.ts'
 import { withLock } from './lock.ts'
 import type { CatalogContext } from './catalog.ts'
+import { guidanceRead } from './guidance.ts'
+import { type FollowUpBrief, type FollowUpItem, type FollowUpView } from '../shared/views/catalogFollowUp.ts'
+export { type FollowUpBrief, type FollowUpItem, type FollowUpRun, type FollowUpView } from '../shared/views/catalogFollowUp.ts'
 
 export const FOLLOWUP_SCHEMA = 'ag.catalog-followup.v1'
 export const FOLLOWUP_DELAY_MS = 120_000
 const TICK_MS = 15_000
 
-export interface FollowUpRun { workspace: string; workflow: string; run: string; href: string }
-export interface FollowUpItem {
-  by: string; first: string; last: string
-  state: 'waiting' | 'reading' | 'not-done'
-  run?: FollowUpRun; requestedAt?: string; tries: number; reason?: string; again?: boolean
-}
 interface FollowUpState { schema: typeof FOLLOWUP_SCHEMA; items: Record<string, FollowUpItem>; index: FollowUpItem | null }
-export type FollowUpBrief = Pick<FollowUpItem, 'state' | 'reason' | 'first' | 'by'> & { href?: string; run?: string; dueAt?: string }
-export interface FollowUpView { enabled: boolean; braindumps: Record<string, FollowUpBrief>; index: FollowUpBrief | null }
 
 const file = (area: string) => join(area, '.local', 'catalog-followup.json')
 const now = () => new Date().toISOString()
@@ -145,10 +140,11 @@ export class FollowUpLoop {
       if (due(i)) { const r = await ask('review', i, id); updates.set(id, r === 'gone' ? null : { ...i, ...r }) }
       else if (i.state === 'reading' && await ended(i)) {
         const b = (await fresh()).braindumps.find(x => x.id === id)
-        updates.set(id, b ? after(i, !!b.review && !b.changedAfterReview, 'a review') : null)
+        // use_braindump_more p2: done when the review is current and the guidance was read at this revision.
+        updates.set(id, b ? after(i, !!b.review && !b.changedAfterReview && await guidanceRead(area, id, b.updated?.commit ?? null), 'a current review and a reading of its guidance') : null)
       } else if (i.state === 'not-done') {
         const b = (await m.catalogSnapshot(this.ctx)).braindumps.find(x => x.id === id)
-        if (!b || (b.review && !b.changedAfterReview)) updates.set(id, null)
+        if (!b || (b.review && !b.changedAfterReview && await guidanceRead(area, id, b.updated?.commit ?? null))) updates.set(id, null)
       }
     }
     await change(area, s => {

@@ -60,7 +60,7 @@ export function definitionProjection(w: Workflow) {
       ...(n.activity ? { activity: n.activity } : {}),
       // improve_wfnode p1, when declared. Entries are cumulative, so their order means nothing.
       ...(n.example ? { example: true } : {}),
-      ...(n.expectations?.length ? { expectations: [...n.expectations].map(x => ({ key: x.key, strength: x.strength ?? 'preferred', note: normalizeText(x.note ?? '') })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) } : {}),
+      ...(n.expectations?.length ? { expectations: [...n.expectations].map(x => ({ key: x.key, strength: x.strength ?? 'preferred', note: normalizeText(x.note ?? ''), ...(x.condition ? { condition: x.condition } : {}) })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) } : {}),
       ...(n.specializes ? { specializes: { examples: [...n.specializes.examples].sort(), revision: n.specializes.revision } } : {}),
       // improve_workflow p3: what is selected, not how it is displayed.
       ...(n.knowledge?.length ? { knowledge: knowledgeSemantic(n.knowledge, normalizeText) } : {}),

@@ -5,61 +5,21 @@
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join as pathJoin } from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
-import { AccessError, host, list, read, run as readRun, runFile, tree, type AccessContext, type FailureState, type FetchInfo, type Provenance, type ReadOptions } from './access.ts'
+import { AccessError, host, list, read, run as readRun, runFile, tree, type AccessContext, type Provenance, type ReadOptions } from './access.ts'
 import { RequestError } from './workspace.ts'
 import { git } from './git.ts'
 import { loadRegistry } from './registry.ts'
 import { parseProject } from './yamlDoc.ts'
 import { KNOWLEDGE_CATEGORIES, type KnowledgeAttachment } from '../shared/knowledge.ts'
+import { type CollectionRead, type CollectionRef, type DecisionView, type DecisionsResult, type Finding, type FindingDetail, type FindingReference, KNOWLEDGE_SCHEMA, type KnowledgeList, type ResolvedReference } from '../shared/views/knowledge.ts'
+export { type CollectionRead, type CollectionRef, type DecisionView, type DecisionsResult, type DocumentProblem, type Finding, type FindingDetail, type FindingReference, KNOWLEDGE_SCHEMA, type KnowledgeList, type ReferenceState, type ResolvedReference } from '../shared/views/knowledge.ts'
 
-export const KNOWLEDGE_SCHEMA = 'ag.wfe-knowledge.v1'
 export const REFERENCE_ROLES = ['evidence', 'acceptance', 'illustration', 'context', 'unchecked']
 export const CATEGORIES = KNOWLEDGE_CATEGORIES
 export const DECISIONS = ['adopted', 'adapted', 'rejected', 'none']
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const SHA = /^[0-9a-f]{7,64}$/
 
-export interface CollectionRef {
-  id: string // <project>:<area>, or repo:<owner>/<name>: never a checkout path
-  kind: 'study' | 'wedo'
-  form: 'root-local' | 'shared'
-  project?: string
-  area?: string
-  description?: string
-  repository?: string // shared: owner/name
-  registered?: boolean
-  usedBy: { project: string; path: string }[]
-}
-export interface FindingReference { role: string; ref: string; by?: string; note?: string }
-export interface Finding {
-  qid: string
-  id: string
-  title: string
-  summary: string
-  categories: string[]
-  tags: string[]
-  status?: string
-  references: FindingReference[]
-  metadata: Record<string, unknown>
-  collection: string
-  kind: CollectionRef['kind']
-  repository: string
-  commit: string
-  path: string // in the repository at that commit
-  sha256: string
-  body: string
-  unpublished: boolean // read from a working tree with uncommitted changes
-}
-export interface DocumentProblem { path: string; code: 'invalid-header' | 'duplicate-id' | 'too-large'; message: string }
-export interface CollectionRead extends CollectionRef {
-  state: 'read' | FailureState
-  problem?: string
-  declaration?: { kind?: string; maintenance?: string; maintainer?: string; supplementer?: string }
-  revision?: { repository: string; commit: string; selector: string; resolvedBy: string; pinnedBy?: { repository: string; commit: string }; fetch?: FetchInfo; unpublished?: boolean }
-  findings: Finding[]
-  unstructured: string[] // documents under findings/ without a metadata header
-  problems: DocumentProblem[]
-}
 export interface KnowledgeOptions { rev?: string; as?: string; current?: string; upstream?: boolean; source?: ReadOptions['source']; workspace?: string }
 
 const areaKind = (path: string): CollectionRef['kind'] | null => path === 'wedo' || path.startsWith('wedo/') ? 'wedo' : path === 'study' || path.startsWith('study/') ? 'study' : null
@@ -88,6 +48,11 @@ export async function collections(ctx: AccessContext): Promise<CollectionRef[]> 
       if (kind) out.set(`${p.id}:${a.path}`, { id: `${p.id}:${a.path}`, kind, form: 'root-local', project: p.id, area: a.path, description: a.description, usedBy: [{ project: p.id, path: a.path }] })
     }
   }))
+  const reg = await loadRegistry(ctx.registryFile).catch(() => null)
+  for (const r of reg?.repositories ?? []) {
+    const c = out.get(`repo:${r.gitea.owner}/${r.gitea.name}`)
+    if (c && r.upstream?.follow) c.follows = r.upstream.url
+  }
   return [...out.values()].sort((a, b) => a.id.localeCompare(b.id))
 }
 
@@ -198,13 +163,6 @@ export async function readCollection(ctx: AccessContext, c: CollectionRef, o: Kn
 }
 
 export interface ListFilter extends KnowledgeOptions { collection?: string; project?: string; category?: string[]; tag?: string[]; text?: string; withBody?: boolean }
-export interface KnowledgeList {
-  schema: typeof KNOWLEDGE_SCHEMA
-  findings: (Omit<Finding, 'body' | 'metadata'> & { body?: string })[] // bodies on request (a picker shows limits beside the choice)
-  collections: Omit<CollectionRead, 'findings'>[]
-  counts: Record<string, number>
-  gitea?: string // base URL, for links to a document at its commit
-}
 export async function listFindings(ctx: AccessContext, f: ListFilter = {}): Promise<KnowledgeList> {
   const all = f.collection ? [await findCollection(ctx, f.collection)] : await collections(ctx)
   const chosen = f.project ? all.filter(c => c.usedBy.some(u => u.project === f.project)) : all
@@ -223,8 +181,6 @@ export function splitQualified(q: string): { collection: string; id: string } {
   return { collection: q.slice(0, i), id: q.slice(i + 1) }
 }
 
-export type ReferenceState = 'resolved' | 'missing' | 'unchecked'
-export interface ResolvedReference extends FindingReference { state: ReferenceState; reason?: string; target?: string; path?: string; rev?: string; view?: string }
 
 const rawUrl = (target: string, path: string, rev?: string) => `api/projects/${encodeURIComponent(target)}/raw?path=${encodeURIComponent(path)}${rev ? `&rev=${rev}` : ''}`
 
@@ -237,7 +193,7 @@ async function resolveReference(ctx: AccessContext, r: FindingReference, base: {
   let ro = base.ro
   let path = ref
   const named = /^([A-Za-z0-9_-]+|repo:[^/\s]+\/[^/\s@:]+)(?:@([0-9a-f]{6,64}))?:([^\s]+)$/.exec(ref)
-  const runRef = /^([A-Za-z0-9_-]+)\/([A-Za-z0-9_.-]+)\/(run-\d+)$/.exec(ref)
+  const runRef = /^([A-Za-z0-9_-]+)\/([A-Za-z0-9_.-]+)\/(run-[a-z0-9][a-z0-9_.-]*)$/.exec(ref)
   if (runRef && reg.projects.some(p => p.id === runRef[1])) {
     return readRun(ctx, runRef[1], `${runRef[2]}/${runRef[3]}`).then(() => ({ ...r, state: 'resolved' as const, target: runRef[1], path: `${runRef[2]}/${runRef[3]}` })).catch((e: unknown) => {
       if (e instanceof AccessError && e.state !== 'absent') return unchecked(`${e.state}: ${e.message}`)
@@ -275,7 +231,6 @@ const rootOf = (c: CollectionRead, f: Finding, o: KnowledgeOptions): { target: s
   return c.form === 'root-local' ? { target: c.project!, ro: { rev: f.commit } } : { target: `repo:${c.repository}`, ro: { rev: f.commit } }
 }
 
-export interface FindingDetail { schema: typeof KNOWLEDGE_SCHEMA; finding: Omit<Finding, 'references'> & { references: ResolvedReference[] }; revision: NonNullable<CollectionRead['revision']>; declaration?: CollectionRead['declaration']; document?: string }
 
 async function locateFinding(ctx: AccessContext, q: string, o: KnowledgeOptions): Promise<{ c: CollectionRead; f: Finding }> {
   const { collection, id } = splitQualified(q)
@@ -379,24 +334,6 @@ export async function citation(ctx: AccessContext, qs: string | string[], o: Kno
   return { entries, block: `\`\`\`knowledge-decisions\n${stringifyYaml(entries).trimEnd()}\n\`\`\`` }
 }
 
-export interface DecisionView {
-  finding: string
-  // The node the entry says it is about (improve_workflow p3). Absent: a run-level
-  // record. `unknown` names no node of any revision of this run, and stays visible.
-  node?: string
-  nodeState?: 'known' | 'unknown' | 'unchecked'
-  decision: string
-  reason?: string
-  state: 'resolved' | 'different' | 'missing' | 'unpublished' | 'unchecked' | 'none' | 'invalid'
-  detail?: string
-  recorded?: { repository?: string; commit?: string; path?: string; sha256?: string; title?: string }
-  atRevision?: { title: string; path: string; sha256: string; summary: string }
-  current?: { commit: string; path: string; sha256: string; title: string; changed: boolean } | { problem: string }
-  work: { ref: string; state: 'found' | 'missing' | 'unchecked' }[]
-  verification: { ref: string; state: 'found' | 'missing' | 'unchecked' }[]
-  entry: Record<string, unknown>
-}
-export interface DecisionsResult { schema: typeof KNOWLEDGE_SCHEMA; run: string; files: string[]; decisions: DecisionView[]; problems: string[] }
 
 // What a run says it did with a finding, set beside what that recorded revision
 // actually holds. It is the agent's claim; nothing here verifies the outcome.

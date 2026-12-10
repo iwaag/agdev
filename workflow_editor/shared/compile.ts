@@ -23,7 +23,7 @@
 // dependency stays A → B and the final report follows the authored terminal
 // nodes themselves.
 import { DOC_POLICIES, docSteps, ID_PATTERN, type DocPolicy, type DocSteps, type Edge, type NodeExpectation, type Specializes, type Workflow } from './model.ts'
-import { EXPECTATION_KEYS, strengthOf } from './expectations.ts'
+import { EXPECTATION_KEYS, strengthOf, type Vocabulary } from './expectations.ts'
 import type { KnowledgeAttachment } from './knowledge.ts'
 import { findCycle } from './validate.ts'
 
@@ -45,7 +45,15 @@ import { findCycle } from './validate.ts'
 // expectation keys it uses, frozen with the run. An example gets no report
 // step. Graphs without any of them are node for node and edge for edge what
 // v5 made. A changed meaning (shared/expectations.ts) changes this version.
-export const COMPILER_VERSION = 'ag.wfe-compile.v7'
+// v8 (use_braindump_more p3): the `conditional` expectation key and its meaning.
+// Graphs without it are node for node and edge for edge what v7 made; a v7 graph
+// that carried `conditional` as an unknown key keeps having no meaning for it.
+// v9 (use_braindump_more p4): the meanings come from the run's vocabulary (its
+// catalog snapshot: WFE's keys with the owner's adopted wording, and the owner's own
+// descriptive keys), each with its revision (0: WFE's default wording). A run is
+// compiled, adjusted and checked against the vocabulary it was created with. Graphs
+// without expectations are node for node and edge for edge what v8 made.
+export const COMPILER_VERSION = 'ag.wfe-compile.v9'
 
 // Generated identities start with "_", which an authored id never does
 // (ID_PATTERN), so the two can never collide.
@@ -78,7 +86,7 @@ export interface EffectiveGroup { name: string; kind: string; cardinality: strin
 // and is read by its policy (docStepsOf).
 // `groups` and `meanings` (v6): present when the definition has any; `meanings`
 // is each documented key's words as this run was given them.
-export interface EffectiveGraph { compiler: string; policy: DocPolicy; documentation?: DocSteps; nodes: Record<string, EffectiveNode>; edges: Edge[]; groups?: Record<string, EffectiveGroup>; meanings?: Record<string, { label: string; about: string; meaning: string }> }
+export interface EffectiveGraph { compiler: string; policy: DocPolicy; documentation?: DocSteps; nodes: Record<string, EffectiveNode>; edges: Edge[]; groups?: Record<string, EffectiveGroup>; meanings?: Record<string, { label: string; about: string; meaning: string; revision?: number }> }
 
 // The documentation steps a frozen graph was compiled with.
 export function docStepsOf(g: Pick<EffectiveGraph, 'policy' | 'documentation'>): DocSteps {
@@ -110,7 +118,7 @@ export function authoredNode(n: Pick<Workflow['nodes'][string], 'type' | 'workfl
   return {
     type: n.type, ...(n.workflow ? { workflow: n.workflow } : {}), ...(n.project ? { project: n.project } : {}), ...(n.instance ? { instance: n.instance } : {}), ...(n.accepts ? { accepts: n.accepts } : {}), ...(n.confirms ? { confirms: n.confirms } : {}), ...(n.activity ? { activity: n.activity } : {}),
     ...(n.example ? { example: true } : {}),
-    ...(n.expectations?.length ? { expectations: n.expectations.map(x => ({ key: x.key, strength: strengthOf(x), ...(x.note ? { note: x.note } : {}) })) } : {}),
+    ...(n.expectations?.length ? { expectations: n.expectations.map(x => ({ key: x.key, strength: strengthOf(x), ...(x.note ? { note: x.note } : {}), ...(x.condition ? { condition: x.condition } : {}) })) } : {}),
     ...(n.specializes ? { specializes: { examples: [...n.specializes.examples], revision: n.specializes.revision } } : {}),
     ...(n.knowledge?.length ? { knowledge: n.knowledge.map(a => ({ ...a, ...(a.findings ? { findings: a.findings.map(f => ({ ...f })) } : {}) })) } : {}),
   }
@@ -119,7 +127,7 @@ export function authoredNode(n: Pick<Workflow['nodes'][string], 'type' | 'workfl
 // Compiles an authored definition. Refuses what is not an executable graph
 // (no nodes, broken or cyclic edges, malformed ids, an unknown policy)
 // instead of letting generated steps make it look executable.
-export function compile(w: Pick<Workflow, 'nodes' | 'edges' | 'documentation' | 'groups'>): CompileResult {
+export function compile(w: Pick<Workflow, 'nodes' | 'edges' | 'documentation' | 'groups'>, vocabulary: Vocabulary = EXPECTATION_KEYS): CompileResult {
   const policy = w.documentation.policy as DocPolicy
   if (!(DOC_POLICIES as readonly string[]).includes(policy)) return { ok: false, code: 'documentation-policy', message: policy ? `documentation policy "${policy}" is not supported` : 'no documentation policy is declared' }
   const docs = docSteps(w.documentation)
@@ -172,13 +180,13 @@ export function compile(w: Pick<Workflow, 'nodes' | 'edges' | 'documentation' | 
   for (const e of edges) expanded.push({ from: after(e.from), to: e.to })
   if (docs.final) nodes[FINAL_STEP] = { type: 'report', step: step('final-report', null, docs.reports) }
   const groups = Object.entries(w.groups ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([g, x]) => [g, { name: x.name, kind: x.kind, cardinality: x.cardinality, description: x.description, members: [...x.members] } as EffectiveGroup] as const)
-  const keys = [...new Set(ids.flatMap(id => (w.nodes[id].expectations ?? []).map(x => x.key)))].filter(k => k in EXPECTATION_KEYS).sort()
+  const keys = [...new Set(ids.flatMap(id => (w.nodes[id].expectations ?? []).map(x => x.key)))].filter(k => k in vocabulary).sort()
   return {
     ok: true,
     graph: {
       compiler: COMPILER_VERSION, policy, documentation: docs, nodes, edges: expanded.sort(byEdge),
       ...(groups.length ? { groups: Object.fromEntries(groups) } : {}),
-      ...(keys.length ? { meanings: Object.fromEntries(keys.map(k => [k, { ...EXPECTATION_KEYS[k] }])) } : {}),
+      ...(keys.length ? { meanings: Object.fromEntries(keys.map(k => [k, { label: vocabulary[k].label, about: vocabulary[k].about, meaning: vocabulary[k].meaning, revision: vocabulary[k].revision ?? 0 }])) } : {}),
     },
   }
 }

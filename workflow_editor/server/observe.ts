@@ -16,16 +16,19 @@ import { execFile } from 'node:child_process'
 import { hostname } from 'node:os'
 import { promisify } from 'node:util'
 import { canonicalJson } from '../shared/canonical.ts'
-import { EXECUTOR_OPS, hostOf, questionState, replay, runKey, runUid, situation, standingEvents, type HoldCause, type RunRecord, type RunRef } from '../shared/run.ts'
+import { EXECUTOR_OPS, hostOf, owedInputs, questionState, replay, runKey, runUid, situation, type Handoff, type HoldCause, type RunRecord, type RunRef } from '../shared/run.ts'
 import { requestFrom } from '../shared/run.ts'
-import { hostOwes, openContinuations, reviewStateText } from '../shared/humanReview.ts'
+import { hostOwes, reviewStateText } from '../shared/humanReview.ts'
 import { DEFAULT_LANE, sessionPolicyOf } from '../shared/model.ts'
+import { methodSessionPolicy } from '../shared/method.ts'
 import { laneOn } from './workers.ts'
 import { activityOf, logFacts } from './activity.ts'
 import type { AttemptRow, ExecStore, JobRow } from './exec.ts'
 import { loadRegistry, observe as observeRegistration, recordedWorkspace } from './registry.ts'
-import { readRun, runRefs } from './runs.ts'
+import { readRun, runExists, runNames } from './runs.ts'
+import { copyKey, execChanged, INDEX_SCHEMA, readIndex, runKeyOf as indexKeyOf, currentKey, workspaceKey, writeIndex, type IndexEntry, type SettledIndex } from './observeIndex.ts'
 import { readCopy } from './runspace.ts'
+import { Profiler, profileOn, timed, timedSync, withProfile, currentProfile, type ObserveProfile } from './observeProfile.ts'
 import { areaInstance, codeVersion } from './version.ts'
 import { Workspace } from './workspace.ts'
 
@@ -39,10 +42,16 @@ export interface ObserveOptions {
   terminal?: boolean // also completed/cancelled runs with nothing outstanding
   now?: () => Date
   between?: (ref: RunRef) => Promise<void> // tests: runs between the executor rows and the second record read
+  profile?: boolean // a timing breakdown in the answer (also AGDEV_OBSERVE_PROFILE=1)
+  // The settled index (fixes/longtask_board p1, D4): `use` reads and rewrites
+  // it, `read` reads it only (the CLI's local fallback), `full` ignores and
+  // rewrites it (the daily safety net). Absent: not used. Never used with
+  // `terminal` or named runs.
+  index?: 'use' | 'read' | 'full'
 }
 
 export interface RunIdentity { project: string; workspace: string; workflow: string; run: string; creation: string; uid: string; created: string; receipt: string | null; branch: string | null }
-type SourceState = 'ok' | 'unreadable' | 'copy-missing' | 'copy-damaged' | 'copy-creating'
+type SourceState = 'ok' | 'unreadable' | 'copy-missing' | 'copy-damaged' | 'copy-creating' | 'deleted'
 export interface ObservedRun {
   identity: RunIdentity
   source: { state: SourceState; problem: string | null; location: 'copy' | 'workspace'; readAt: string; reads: number; consistent: boolean }
@@ -51,7 +60,7 @@ export interface ObservedRun {
   situation: string | null
   execution: { state: string; ready: string[]; active: string[]; failed: string[]; blocked: string[]; waiting: { node: string; on: unknown; holder: string; since: string | null; deadline: string | null }[] } | null
   // `cause` (project_migration p8 ex1): why the attempt's end held the run, when its entry recorded it.
-  hold: { kind: string; since: string; by: string; reason: string; because: unknown; human: boolean; cause: HoldCause | null } | null
+  hold: { kind: string; since: string; by: string; reason: string; because: unknown; human: boolean; cause: HoldCause | null; handoff: Handoff | null } | null
   stop: unknown
   cancelled: unknown
   // `ends` (p8 ex1): the last attempt ends, oldest first, each with the
@@ -66,7 +75,7 @@ export interface ObservedRun {
   // `job.decision` (improve_wfrun p4): how the job is admitted — `start`
   // (warden decided), `defer` (deferred; `deferUntil`, `reconsider`), null:
   // awaiting warden's decision. `admission` reads the same in one word.
-  queue: { job: (Pick<JobRow, 'id' | 'kind' | 'state' | 'created' | 'reason' | 'receipt'> & { decision: 'start' | 'defer' | null; decisionId: number | null; deferUntil: string | null; reconsider: import('./exec.ts').Reconsider | null; admission: 'awaiting' | 'deferred' | 'admitted' | 'claimed' }) | null; position: number | null; ahead: { uid: string | null; ref: string; workspace: string; kind: 'attempt' | 'job'; state: string }[] }
+  queue: { job: (Pick<JobRow, 'id' | 'kind' | 'state' | 'created' | 'reason' | 'receipt'> & { decision: 'start' | 'defer' | null; decisionId: number | null; deferUntil: string | null; reconsider: import('./exec.ts').Reconsider | null; admission: 'awaiting' | 'deferred' | 'admitted' | 'claimed'; blocked: { since: string; reason: string } | null }) | null; position: number | null; ahead: { uid: string | null; ref: string; workspace: string; kind: 'attempt' | 'job'; state: string }[] }
   inputs: { questions: { id: string; node: string | null; to: string; asked: string; state: string }[]; answeredNotTakenUp: string[]; instructionsPending: number }
   waiting: { reason: string; responsible: string; since: string | null } | null
   progress: { seq: number; at: string; op: string; by: string; attempt: string | null } | null
@@ -120,7 +129,7 @@ export interface Observation {
   // project_migration p7: every execution node. `executor` above is the
   // local worker's (what it always was); a remote worker's state is its last
   // contact — `unavailable` means contact is lost, not that its work ended.
-  workers: { id: string; label: string; local: boolean; default: boolean; state: string; heartbeatAt: string | null; ageSeconds: number | null; detail: string; slot: { attempt: string; workspace: string; run: string; uid: string | null; stopRequested: string | null } | null; slots: { attempt: string; workspace: string; run: string; uid: string | null; stopRequested: string | null; lane: string; decision: number | null }[]; lanes: string[]; coordination: boolean; load: import('./exec.ts').WorkerLoad | null; queued: number; awaiting: number; deferred: number; waiting: { job: number; run: string; note: string; decision: string | null; deferUntil: string | null }[]; profiles: string[] | null }[]
+  workers: { id: string; label: string; local: boolean; default: boolean; state: string; heartbeatAt: string | null; ageSeconds: number | null; detail: string; slot: { attempt: string; workspace: string; run: string; uid: string | null; stopRequested: string | null } | null; slots: { attempt: string; workspace: string; run: string; uid: string | null; stopRequested: string | null; lane: string; decision: number | null }[]; lanes: string[]; coordination: boolean; load: import('./exec.ts').WorkerLoad | null; health: import('./exec.ts').AgentHealth[]; degraded: string | null; accepting: boolean; queued: number; awaiting: number; deferred: number; waiting: { job: number; run: string; note: string; decision: string | null; deferUntil: string | null }[]; profiles: string[] | null }[]
   // improve_wfrun p4: the coordination path's own state. `configured` false:
   // every job is admitted as queued. `turn`: the coordination run open now;
   // `stalled`: turns keep ending without a decision while something awaits
@@ -132,6 +141,7 @@ export interface Observation {
   workspaces: { id: string; available: boolean; problem: string | null }[]
   runs: ObservedRun[]
   problems: { code: string; message: string }[]
+  profile?: ObserveProfile
 }
 
 const alive = (pid: number | null) => { if (!pid) return false; try { process.kill(pid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' } }
@@ -165,9 +175,14 @@ async function processGroups(): Promise<Map<number, { members: number; cpuSecond
 export const creationOf = (r: RunRecord) => createHash('sha256').update(canonicalJson(r.history[0] ?? null)).digest('hex').slice(0, 16)
 
 // The run's source: where its live record is and whether it can be read.
-async function sourceOf(ws: Workspace, ref: RunRef): Promise<{ state: SourceState; problem: string | null; location: 'copy' | 'workspace' }> {
+async function sourceOf(ws: Workspace, ref: RunRef): Promise<{ state: SourceState; problem: string | null; location: 'copy' | 'workspace'; tombstone?: import('./discard.ts').Tombstone }> {
   const c = await readCopy(ws, ref).catch(e => ({ problem: (e as Error).message, manifest: null }))
-  if (!c) return { state: 'ok', problem: null, location: 'workspace' }
+  if (!c) {
+    // fixes/longtask_board p3: a deleted run is finished by construction; it is named as such, never as a problem.
+    const t = await (await import('./discard.ts')).tombstoneOf(ws, ref)
+    if (t) return { state: 'deleted', problem: `the run was deleted on ${t.at} (${t.why}; last state ${t.cancelled ? 'cancelled' : t.state ?? 'unknown'})`, location: 'copy', tombstone: t }
+    return { state: 'ok', problem: null, location: 'workspace' }
+  }
   if (!c.problem && c.manifest) return { state: 'ok', problem: null, location: 'copy' }
   const p = c.problem ?? 'the copy cannot be read'
   return { state: /still being created/.test(p) ? 'copy-creating' : /is missing|has no/.test(p) ? 'copy-missing' : 'copy-damaged', problem: p, location: 'copy' }
@@ -182,22 +197,28 @@ function waitingOf(r: RunRecord, job: JobRow | null, coordinated = false): Obser
     : { reason: `executing ${r.execution.active.join(', ') || '(between nodes)'}`, responsible: `agent:${r.executor.name}`, since: ctl.attempt.began }
   if (ctl.hold) {
     if (ctl.hold.kind === 'stopped') return { reason: `held by ${ctl.hold.by}: ${ctl.hold.reason}`, responsible: `person:${ctl.hold.because?.from ?? ctl.hold.by}`, since: ctl.hold.since }
+    // failure_farming p2: a hold handed to a person is theirs, with what they must do.
+    const ho = ctl.hold.handoff
+    if (ho) return { reason: `needs ${ho.to}: ${ho.needs}${ho.then ? ` (then: ${ho.then})` : ''}`, responsible: `person:${ho.to}`, since: ho.at }
     return { reason: `held: ${ctl.hold.kind} (${ctl.hold.reason})`, responsible: 'recovery', since: ctl.hold.since }
   }
   // improve_wfrun p4: a queued job is warden's move until a decision admits it.
   if (job && job.state === 'queued' && coordinated && job.decision !== 'start') return { reason: `${job.kind} queued${job.worker ? ` for ${job.worker}` : ''}, ${job.decision === 'defer' ? `deferred by coordination${job.defer_until ? ` until ${job.defer_until}` : ''}` : 'awaiting coordination\'s decision'} (${job.reason})`, responsible: 'coordination', since: job.created }
   if (job) return { reason: `${job.kind} ${job.state}${job.worker ? ` for ${job.worker}` : ''} (${job.note ?? job.reason})`, responsible: 'executor', since: job.created }
+  // fixes/run_selflock, fixes/chat_stall p1: input the record owes the
+  // executor comes before any waiting node's holder, from the one list
+  // (owedInputs) the scheduler and the status read. audioanlys
+  // freework/run-005 had requested changes and an instruction nobody would
+  // take up behind a stale external wait; ponderer conduct/run-099 had two
+  // answers to a question no node waited on behind its delegation.
+  const owed = owedInputs(r).filter(x => x.kind !== 'start' && x.kind !== 'work')
+  if (owed.length) return { reason: `${owed.map(x => x.reason).join('; ')}: not taken up, no job queued`, responsible: 'executor', since: owed[0].since ?? r.updated }
   for (const w of r.execution.waiting) {
     if ('question' in w.on) {
       const q = r.questions[w.on.question]
-      if (q && q.answers.length && !q.takenUp && !q.withdrawn) return { reason: `answer to ${q.id} recorded, not yet taken up, no job queued`, responsible: 'executor', since: q.answers.at(-1)!.at }
       if (q) return { reason: `question ${q.id} to ${q.to}`, responsible: `person:${q.to}`, since: q.asked }
     } else if ('delegation' in w.on) {
-      // p10: a delegate node waits on its child; a fact of the child not
-      // taken up is the parent's agent's to read.
       const d = r.delegations?.[w.on.delegation]
-      const pending = d ? d.events.filter(e => e.wakes && !e.takenUp) : []
-      if (d && pending.length) return { reason: `delegation ${d.id}: ${pending.map(e => `${e.type} #${e.n}`).join(', ')} relayed, not yet taken up, no job queued`, responsible: 'executor', since: pending[0].at }
       // The child's move (its own record says whose), or a dispatch that has no child yet.
       if (d?.child) return { reason: `delegation ${d.id} to ${d.target.project}/${d.target.workflow}: child ${d.child.run}`, responsible: `delegation:${d.child.uid}`, since: r.nodes[w.node]?.updated ?? null }
       if (d) return { reason: `delegation ${d.id} to ${d.target.project}/${d.target.workflow}: dispatched ${d.dispatched.at}, no child yet`, responsible: `delegation-unbound:${d.uid}`, since: d.dispatched.at }
@@ -212,17 +233,13 @@ function waitingOf(r: RunRecord, job: JobRow | null, coordinated = false): Obser
       return { reason: `external: ${w.on.external}${deadline ? ` (expected by ${deadline})` : ''}`, responsible: `external:${w.on.external}`, since: r.nodes[w.node]?.updated ?? null }
     }
   }
-  const owed = openContinuations(r)[0]
-  if (owed) return { reason: `changes requested in review ${owed.id} by ${owed.decision?.by}, not addressed, no job queued`, responsible: 'executor', since: owed.decision?.at ?? r.updated }
   if (r.execution.ready.length || r.execution.active.length) return { reason: `${r.execution.active.length ? `${r.execution.active.join(', ')} recorded as running` : `${r.execution.ready.join(', ')} ready`}, no attempt and no job`, responsible: 'executor', since: r.updated }
   if (r.execution.examples?.length) return { reason: `${r.execution.examples.join(', ')} not specialized, no attempt and no job`, responsible: 'executor', since: r.updated }
   if (r.execution.state === 'not-started') return { reason: 'not started, no job', responsible: 'executor', since: r.created }
   // p18: a standing conductor at rest is the conversation's next event's to
-  // continue — not stalled, not anyone's work — unless words it was not
-  // woken for are waiting (then the executor owes it, as for any run).
+  // continue — not stalled, not anyone's work (words it was not woken for
+  // are owed input, above).
   if (r.execution.state === 'idle' && r.standing) {
-    const due = r.standing.state === 'open' ? standingEvents(r) : []
-    if (due.length) return { reason: `${due.join(', ')} arrived for the standing conductor of ${r.standing.conversation}, not woken, no job queued`, responsible: 'executor', since: r.updated }
     return { reason: `at rest: the standing conductor of ${r.standing.conversation} (${r.standing.state}); the conversation's next event continues it`, responsible: `conversation:${r.standing.conversation}`, since: r.standing.since }
   }
   return { reason: `execution ${r.execution.state}`, responsible: 'none', since: r.updated }
@@ -259,36 +276,89 @@ function progressOf(r: RunRecord): ObservedRun['progress'] {
 export class Observer {
   readonly exec: ExecStore | null
   readonly registryFile: string
-  constructor(exec: ExecStore | null, registryFile: string) { this.exec = exec; this.registryFile = registryFile }
+  // `indexArea`: where the settled index lives, when not the execution area (checks on a scratch copy).
+  readonly indexArea: string | undefined
+  constructor(exec: ExecStore | null, registryFile: string, indexArea?: string) { this.exec = exec; this.registryFile = registryFile; this.indexArea = indexArea }
 
   async observe(o: ObserveOptions = {}): Promise<Observation> {
+    const prof = o.profile || profileOn() ? new Profiler() : undefined
+    return withProfile(prof, async () => { const out = await this.observeAll(o); if (prof) out.profile = prof.result(); return out })
+  }
+
+  private async observeAll(o: ObserveOptions): Promise<Observation> {
+    const prof = currentProfile()
     const now = o.now ?? (() => new Date())
     const host = hostname()
     const problems: Observation['problems'] = []
-    const reg = await loadRegistry(this.registryFile)
-    const queue = this.exec ? this.exec.queueView() : null
-    const groups = await processGroups()
+    const reg = await timed('registry', () => loadRegistry(this.registryFile))
+    const queue = this.exec ? timedSync('queueView', () => this.exec!.queueView()) : null
+    const groups = await timed('ps', () => processGroups())
     if (typeof groups === 'string') problems.push({ code: 'ps', message: groups })
     const workspaces: Observation['workspaces'] = []
     const runs: ObservedRun[] = []
     const wanted = (o.runs ?? []).map(s => { const m = /^(?:([^:]+):)?([a-z0-9][a-z0-9_.-]*)\/(run-[a-z0-9][a-z0-9_.-]*)$/.exec(s); if (!m) throw new Error(`--run "${s}" is <workspace>:<workflow>/<run> or <workflow>/<run>`); return { ws: m[1], workflow: m[2], run: m[3] } })
+    // The settled index applies to the default question only (D4).
+    const useIndex = o.index && !o.terminal && !wanted.length ? o.index : undefined
+    const area = this.indexArea ?? this.exec?.ctx.area ?? dirname(this.registryFile)
+    const started = now().toISOString()
+    const old = useIndex === 'use' || useIndex === 'read' ? await timed('index.read', () => readIndex(area)) : null
+    const changed = old ? timedSync('index.execChanged', () => execChanged(this.exec, old.watermark)) : new Set<string>()
+    const next: SettledIndex | null = useIndex && useIndex !== 'read' ? { schema: INDEX_SCHEMA, written: '', watermark: started, workspaces: {} } : null
     for (const w of reg.workspaces) {
       if (o.workspace && w.id !== o.workspace) continue
       if (wanted.length && !wanted.some(x => !x.ws || x.ws === w.id)) continue
-      const avail = await observeRegistration(w)
+      const wt = performance.now()
+      const avail = await timed('availability', () => observeRegistration(w))
       workspaces.push({ id: w.id, available: avail.available, problem: avail.available ? null : avail.reason ?? 'unavailable' })
-      if (!avail.available) continue
+      if (!avail.available) {
+        // An unavailable workspace keeps what was known of it: nothing about it changed here.
+        if (next && old?.workspaces[w.id]) next.workspaces[w.id] = old.workspaces[w.id]
+        continue
+      }
       const ws = new Workspace(w)
+      // Named runs are resolved directly, by their names (D10): no listing.
+      if (wanted.length) {
+        for (const x of wanted) {
+          if (x.ws && x.ws !== w.id) continue
+          const ref = { workflow: x.workflow, run: x.run }
+          if (!(await timed('named.exists', () => runExists(ws, ref)))) continue
+          runs.push(await this.observeRun(ws, ref, groups, now, o.between))
+        }
+        continue
+      }
       let refs: RunRef[]
-      try { refs = await runRefs(ws) } catch (e) { problems.push({ code: 'workspace', message: `${w.id}: runs cannot be listed: ${(e as Error).message}` }); continue }
+      try { refs = await timed('list', () => runNames(ws)) } catch (e) { problems.push({ code: 'workspace', message: `${w.id}: runs cannot be listed: ${(e as Error).message}` }); continue }
+      const wkey = useIndex ? await workspaceKey(ws) : ''
+      const known: Record<string, IndexEntry> = old && old.workspaces[w.id]?.key === wkey ? old.workspaces[w.id].runs : {}
+      const keep: Record<string, IndexEntry> | null = next ? (next.workspaces[w.id] = { key: wkey, runs: {} }).runs : null
       for (const ref of refs) {
-        const pick = wanted.filter(x => (!x.ws || x.ws === w.id) && x.workflow === ref.workflow && x.run === ref.run)
-        if (wanted.length && !pick.length) continue
-        const run = await this.observeRun(ws, ref, groups, now, o.between)
-        const explicit = pick.length > 0
-        if (!explicit && !o.terminal && this.settled(run)) continue
+        const k = `${ref.workflow}/${ref.run}`
+        const e = known[k]
+        if (e && !changed.has(`${w.id}\0${k}`) && await timed('index.stat', () => currentKey(ws, ref, e.dir)) === e.key) {
+          if (keep) keep[k] = e
+          prof?.count('index.skipped')
+          continue
+        }
+        let got = null as IndexEntry | null
+        const run = await this.observeRun(ws, ref, groups, now, o.between, useIndex ? g => { got = g } : undefined)
+        const isSettled = this.settled(run)
+        if (keep && isSettled && got) keep[k] = got
+        if (prof) {
+          prof.count(e ? 'index.reread' : 'index.new')
+          const s = prof.workspaces[w.id] ??= { refs: 0, settled: 0, unsettled: 0, ms: 0, situations: {} }
+          s.refs++
+          if (isSettled) { s.settled++; if (run.process?.log) prof.count('log.readForSettled') } else s.unsettled++
+          const sk = run.situation ?? run.source.state
+          s.situations[sk] = (s.situations[sk] ?? 0) + 1
+        }
+        if (!o.terminal && isSettled) continue
         runs.push(run)
       }
+      if (prof) (prof.workspaces[w.id] ??= { refs: 0, settled: 0, unsettled: 0, ms: 0, situations: {} }).ms += performance.now() - wt
+    }
+    if (next && !o.workspace) {
+      next.written = now().toISOString()
+      await timed('index.write', () => writeIndex(area, next)).catch(e => problems.push({ code: 'index', message: `the settled index cannot be written: ${(e as Error).message}` }))
     }
     // The same display identity from two registrations: listed apart, never merged.
     const byKey = new Map<string, ObservedRun[]>()
@@ -330,10 +400,10 @@ export class Observer {
       workers: (queue?.workers ?? []).map(w => ({ id: w.id, label: w.label, local: w.local, default: w.default, state: w.state, heartbeatAt: w.at, ageSeconds: w.ageSeconds === null ? null : Math.round(w.ageSeconds * 10) / 10, detail: w.detail,
         slot: w.busy ? { attempt: w.busy.attempt, workspace: w.busy.workspace, run: `${w.busy.workflow}/${w.busy.run}`, uid: uidOf(w.busy.workspace, `${w.busy.workflow}/${w.busy.run}`), stopRequested: w.busy.stopRequested } : null,
         // Every open attempt with its lane (p8); `slot` stays the default lane's.
-        slots: w.slots.map(a => ({ attempt: a.attempt, workspace: a.workspace, run: `${a.workflow}/${a.run}`, uid: uidOf(a.workspace, `${a.workflow}/${a.run}`), stopRequested: a.stopRequested, lane: a.lane, decision: a.decision })), lanes: w.lanes, coordination: w.coordination, load: w.load,
+        slots: w.slots.map(a => ({ attempt: a.attempt, workspace: a.workspace, run: `${a.workflow}/${a.run}`, uid: uidOf(a.workspace, `${a.workflow}/${a.run}`), stopRequested: a.stopRequested, lane: a.lane, decision: a.decision })), lanes: w.lanes, coordination: w.coordination, load: w.load, health: w.health, degraded: w.degraded, accepting: w.accepting,
         queued: w.queued.length, awaiting: w.queued.filter(j => !j.decision).length, deferred: w.queued.filter(j => j.decision === 'defer').length,
         waiting: w.queued.filter(j => j.note || j.decision !== 'start').map(j => ({ job: j.id, run: `${j.workflow}/${j.run}`, note: j.note ?? (j.decision === 'defer' ? 'deferred by coordination' : 'awaiting coordination\'s decision'), decision: j.decision, deferUntil: j.deferUntil })), profiles: w.profiles })),
-      coordination: this.coordinationFacts(uidOf),
+      coordination: timedSync('coordination', () => this.coordinationFacts(uidOf)),
       workspaces, runs, problems,
     }
   }
@@ -364,6 +434,11 @@ export class Observer {
 
   // A run with nothing left to watch: completed or cancelled, nothing
   // unpublished or unintegrated, no recovery since its last attempt.
+  // Invariant (fixes/longtask_board p1, D3): a pure function of the record,
+  // the copy's state, the run's problems and its `checkpoints` and
+  // `integrations` rows — never of the clock, nor of any other table. The
+  // settled index keys exactly that evidence; a rule that needs more must
+  // keep the run out of the index, not change this function.
   private settled(r: ObservedRun): boolean {
     if (r.source.state !== 'ok' || r.problems.length) return false
     const terminal = r.execution?.state === 'completed' || r.cancelled
@@ -374,10 +449,13 @@ export class Observer {
     return !r.attempts.open
   }
 
-  async observeRun(ws: Workspace, ref: RunRef, groups: Map<number, { members: number; cpuSeconds: number }> | string, now: () => Date, between?: (ref: RunRef) => Promise<void>): Promise<ObservedRun> {
+  // `keyOut` (D1): told the run's index key, made of stats taken before the reads it keys.
+  async observeRun(ws: Workspace, ref: RunRef, groups: Map<number, { members: number; cpuSeconds: number }> | string, now: () => Date, between?: (ref: RunRef) => Promise<void>, keyOut?: (k: { dir: string; key: string }) => void): Promise<ObservedRun> {
     const unavailable: Record<string, string> = {}
     const problems: ObservedRun['problems'] = []
-    const source = await sourceOf(ws, ref)
+    const copy = keyOut ? await timed('index.stat', () => copyKey(ws, ref)) : ''
+    let place: { dir: string; runSig: string | null } | null = null
+    const source = await timed('run.source', () => sourceOf(ws, ref))
     const blank = (state: SourceState, problem: string | null, location: 'copy' | 'workspace'): ObservedRun => ({
       identity: { project: '', workspace: ws.reg.id, workflow: ref.workflow, run: ref.run, creation: '', uid: '', created: '', receipt: null, branch: null },
       source: { state, problem, location, readAt: now().toISOString(), reads: 1, consistent: true },
@@ -387,6 +465,11 @@ export class Observer {
       publication: { failed: [], attention: [], pending: [] }, integration: { queued: [], running: [], failed: [], refused: [], attention: [] },
       input: { kind: 'unknown', requester: null, source: null }, executor: null, problems, unavailable: { record: problem ?? state },
     })
+    if (source.state === 'deleted') {
+      const b = blank(source.state, source.problem, source.location)
+      const t = source.tombstone!
+      return this.withRows({ ...b, situation: t.cancelled ? 'cancelled' : t.state === 'completed' ? 'completed' : b.situation }, ws, ref, groups)
+    }
     if (source.state !== 'ok') return this.withRows(blank(source.state, source.problem, source.location), ws, ref, groups)
     // Record, rows, record again: a transition in between is read again.
     let reads = 0
@@ -397,17 +480,19 @@ export class Observer {
     let policy: 'fresh' | 'run' = 'fresh'
     for (; reads < MAX_READS && !consistent;) {
       reads++
-      const first = await readRun(ws, ref).catch(e => ({ record: undefined, problem: { message: (e as Error).message }, bundle: undefined }))
+      const first = await timed('run.read', () => readRun(ws, ref)).catch(e => ({ record: undefined, problem: { message: (e as Error).message }, bundle: undefined }))
       if (!first.record) { readProblem = first.problem?.message ?? 'the record cannot be read'; break }
-      policy = sessionPolicyOf(first.bundle?.entries[first.record.definition.root]?.workflow?.execution)
-      rows = this.exec ? this.exec.runRows(ws.reg.id, ref) : null
+      policy = (((first.record.definition.method ? methodSessionPolicy(first.record.definition.method) : null)) ?? sessionPolicyOf(first.bundle?.entries[first.record.definition.root]?.workflow?.execution))
+      rows = this.exec ? timedSync('run.execRows', () => this.exec!.runRows(ws.reg.id, ref)) : null
       if (between) await between(ref)
-      const second = await readRun(ws, ref).catch(() => ({ record: undefined }))
+      const second = await timed('run.read', () => readRun(ws, ref)).catch(() => ({ record: undefined }))
       rec = second.record ?? first.record
+      place = second.record ? second as { dir: string; runSig: string | null } : first as { dir: string; runSig: string | null }
       consistent = !!second.record && second.record.seq === first.record.seq && (second.record.control.attempt?.id ?? null) === (first.record.control.attempt?.id ?? null)
     }
     if (!rec) return this.withRows(blank('unreadable', readProblem, source.location), ws, ref, groups)
     const r = rec
+    const bt = performance.now()
     const openJob = rows?.jobs.find(j => j.state === 'queued' || j.state === 'claimed') ?? null
     const hold = r.control.hold
     const out: ObservedRun = {
@@ -422,7 +507,7 @@ export class Observer {
         state: r.execution.state, ready: r.execution.ready, active: r.execution.active, failed: r.execution.failed, blocked: r.execution.blocked,
         waiting: r.execution.waiting.map(w => ({ node: w.node, on: w.on, holder: w.holder, since: nodeSince(r, w.node), deadline: r.nodes[w.node]?.wait?.deadline ?? null })),
       },
-      hold: hold ? { kind: hold.kind, since: hold.since, by: hold.by, reason: hold.reason, because: hold.because ?? null, human: hold.kind === 'stopped', cause: hold.cause ?? null } : null,
+      hold: hold ? { kind: hold.kind, since: hold.since, by: hold.by, reason: hold.reason, because: hold.because ?? null, human: hold.kind === 'stopped', cause: hold.cause ?? null, handoff: hold.handoff ?? null } : null,
       stop: r.control.stop, cancelled: r.cancelled,
       attempts: {
         count: r.control.attempts,
@@ -448,9 +533,11 @@ export class Observer {
       executor: { name: r.executor.name, host: hostOf(r.executor), node: this.exec ? this.exec.nodeOf(r) : r.executor.node ?? null, lane: r.executor.lane ?? DEFAULT_LANE },
       problems, unavailable,
     }
+    currentProfile()?.add('run.build', performance.now() - bt)
     if (!consistent) problems.push({ code: 'changing', message: `the record changed while it was read ${reads} times; its facts may straddle a transition` })
     if (!rows) unavailable.executor = 'execution is not configured on this host'
-    if (r.delegations) out.delegations = await this.delegationFacts(r).catch(e => { unavailable.delegations = (e as Error).message; return [] })
+    if (keyOut && place) keyOut({ dir: place.dir, key: indexKeyOf(copy, place.runSig) })
+    if (r.delegations) out.delegations = await timed('run.delegations', () => this.delegationFacts(r)).catch(e => { unavailable.delegations = (e as Error).message; return [] })
     return this.withRows(out, ws, ref, groups, rows ?? undefined, r)
   }
 
@@ -474,7 +561,10 @@ export class Observer {
           const reg = recordedWorkspace(regs, d.child!.workspace)
           const cref = { workflow: d.child.workflow, run: d.child.run }
           const c = reg ? (await readRun(new Workspace(reg), cref).catch(() => null))?.record : undefined
-          if (!c) problem = `the child ${d.child.project} ${cref.workflow}/${cref.run} cannot be read here`
+          const gone = !c && reg ? await (await import('./discard.ts')).tombstoneOf(new Workspace(reg), cref) : null
+          // fixes/longtask_board p3: a deleted child was finished; its last state is its tombstone's.
+          if (gone) child = { uid: d.child.uid, workspace: d.child.workspace, ref: `${cref.workflow}/${cref.run}`, situation: gone.cancelled ? 'cancelled' : gone.state === 'completed' ? 'completed' : null, execution: gone.state, waitingFor: [], hold: null, failed: [] }
+          else if (!c) problem = `the child ${d.child.project} ${cref.workflow}/${cref.run} cannot be read here`
           else if (runUid(c, creationOf(c)) !== d.child.uid) problem = `the child's record is another run now (bound ${d.child.uid})`
           else {
             child = { uid: d.child.uid, workspace: d.child.workspace, ref: `${cref.workflow}/${cref.run}`, situation: situation(c), execution: c.execution.state, waitingFor: c.execution.waiting.map(w => w.holder), hold: c.control.hold?.kind ?? null, failed: c.execution.failed }
@@ -520,7 +610,7 @@ export class Observer {
   // The executor's facts of one run: its process (the open or last
   // attempt), publication and integration problems.
   private async withRows(out: ObservedRun, ws: Workspace, ref: RunRef, groups: Map<number, { members: number; cpuSeconds: number }> | string, given?: ReturnType<ExecStore['runRows']>, rec?: RunRecord): Promise<ObservedRun> {
-    const rows = given ?? (this.exec ? this.exec.runRows(ws.reg.id, ref) : null)
+    const rows = given ?? (this.exec ? timedSync('run.execRows', () => this.exec!.runRows(ws.reg.id, ref)) : null)
     if (!rows) return out
     if (!out.queue.job) { const j = rows.jobs.find(x => x.state === 'queued' || x.state === 'claimed'); if (j) out.queue.job = jobFacts(j, this.exec) }
     const a: AttemptRow | undefined = rows.attempts.find(x => x.state !== 'ended') ?? rows.attempts.at(-1)
@@ -538,7 +628,8 @@ export class Observer {
       } else if (!local) out.unavailable.process = `attempt ${a.id} runs on ${a.host}; its process and log are observable there only`
       let log: ProcessFacts['log'] = null
       if ((local || remote) && a.log) {
-        const [act, facts] = await Promise.all([activityOf(a.log).catch(e => ({ problem: (e as Error).message, last: null, bytes: 0, count: null, unit: null })), logFacts(a.log).catch(() => null)])
+        currentProfile()?.count(isOpen ? 'log.readOpen' : 'log.readEnded')
+        const [act, facts] = await timed('run.log', () => Promise.all([activityOf(a.log).catch(e => ({ problem: (e as Error).message, last: null, bytes: 0, count: null, unit: null })), logFacts(a.log).catch(() => null)]))
         log = { last: act?.last ?? null, bytes: act?.bytes ?? 0, turns: act?.count ?? null, session: facts?.session ?? null, problem: act?.problem ?? null, openTool: facts?.openTool ?? null, ended: facts?.ended ?? null, backgroundStopped: facts?.backgroundStopped ?? 0, partial: facts?.partial ?? false }
       }
       const ses = rec?.sessions?.find(x => x.attempts.includes(a.id))
@@ -572,7 +663,9 @@ function jobFacts(j: JobRow, exec: ExecStore | null): NonNullable<ObservedRun['q
   const d = j.decision_id && exec ? exec.db.prepare('SELECT reconsider FROM decisions WHERE id = ?').get(j.decision_id) as { reconsider: string | null } | undefined : undefined
   return { id: j.id, kind: j.kind, state: j.state, created: j.created, reason: j.reason, receipt: j.receipt, decision: j.decision, decisionId: j.decision_id, deferUntil: j.defer_until,
     reconsider: d?.reconsider ? JSON.parse(d.reconsider) as import('./exec.ts').Reconsider : null,
-    admission: j.state === 'claimed' ? 'claimed' : j.decision === 'start' ? 'admitted' : j.decision === 'defer' ? 'deferred' : exec?.workers().coordination ? 'awaiting' : 'admitted' }
+    admission: j.state === 'claimed' ? 'claimed' : j.decision === 'start' ? 'admitted' : j.decision === 'defer' ? 'deferred' : exec?.workers().coordination ? 'awaiting' : 'admitted',
+    // fixes/run_selflock: queued, and the run's own state keeps it from starting.
+    blocked: j.state === 'queued' && j.blocked ? { since: j.blocked, reason: (j.note ?? '').replace(/^blocked: /, '') } : null }
 }
 
 // agent_session p1: what the record says of the run's sessions.

@@ -40,7 +40,7 @@ export interface BraindumpAttachmentRef { kind: 'braindump'; id: string; commit:
 export type AttachmentRef = ChallengeAttachmentRef | BraindumpAttachmentRef | FileAttachmentRef
 export const attachmentLabel = (a: AttachmentRef) => a.kind === 'file' ? `file "${a.name}" (${a.id}, ${a.bytes} bytes) of ${a.conversation} #${a.message}` : a.kind === 'braindump' ? `cited braindump ${a.id} "${a.title}" at ${a.commit.slice(0, 12)}` : `challenge ${a.id} "${a.title}" at ${a.commit.slice(0, 12)}`
 // The run-relative file a cited braindump is written to.
-export const citedFile = (a: { id: string; commit: string }) => `attachments/braindump-${a.id.replaceAll('/', '--')}@${a.commit.slice(0, 12)}.md`
+export const citedFile = (a: { id: string; commit: string }) => `attachments/braindump-${a.id.replace(/^cluster:/, 'cluster_').replaceAll('/', '--')}@${a.commit.slice(0, 12)}.md`
 // cluster_teamwork p2: an envelope another installation delivered over HTTP —
 // the authenticated sending instance and the envelope's own id, never a
 // manufactured Zulip post.
@@ -51,7 +51,7 @@ export interface PeerSource { kind: 'peer'; route: 'http'; peer: string; message
 export interface DelegationSource { kind: 'delegation'; route: 'direct'; delegation: string; item: string; at: string }
 // cluster_teamwork p4: a machine requester's submission through WFE (Observer's
 // recovery request): who submitted it, its receipt, what it is about.
-export interface SubmissionSource { kind: 'submission'; requester: string; receipt: string; at: string; about?: string }
+export interface SubmissionSource { kind: 'submission'; requester: string; receipt: string; at: string; about?: string; subject?: string } // subject: the run it is about (fixes/run-status-gaps)
 export type SourceRef = ZulipSource | ConversationSource | PeerSource | DelegationSource | SubmissionSource
 // How a source is named to a reader. The Zulip form is the one recorded
 // decisions were written with (their evidence is derived from it on replay).

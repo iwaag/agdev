@@ -40,6 +40,21 @@ def exact_commit(revision: str) -> str:
     return done.stdout.strip()
 
 
+def instance_id() -> str:
+    """The installation's id: the services' AGDEV_INSTANCE_ID, else the area's instance.json beside the lifecycle
+    root (<data>/lifecycle and <data>/area), so a request made outside an attempt names its installation too."""
+    if os.environ.get("AGDEV_INSTANCE_ID"):
+        return os.environ["AGDEV_INSTANCE_ID"]
+    for area in ([Path(os.environ["WFE_REGISTRY"]).parent] if os.environ.get("WFE_REGISTRY") else []) + [ROOT.parent / "area"]:
+        try:
+            found = json.loads((area / "instance.json").read_text()).get("id")
+        except (OSError, ValueError):
+            continue
+        if found:
+            return found
+    sys.exit(f"agdev-update: the installation's id is unknown (no AGDEV_INSTANCE_ID, no instance.json in {ROOT.parent / 'area'}); nothing was requested")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -51,7 +66,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "request":
         identity = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(3)
-        record = {"id": identity, "instance": os.environ.get("AGDEV_INSTANCE_ID", ""), "commit": exact_commit(args.commit), "asked": args.commit,
+        record = {"id": identity, "instance": instance_id(), "commit": exact_commit(args.commit), "asked": args.commit,
                   "onBranch": "main", "reason": args.reason, "requestedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                   "run": os.environ.get("WFE_RUN", ""), "attempt": os.environ.get("WFE_ATTEMPT", "")}
         if not record["attempt"]:

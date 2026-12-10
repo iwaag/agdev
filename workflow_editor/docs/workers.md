@@ -9,8 +9,17 @@ attempt per lane.
 Code: `server/workers.ts` (configuration, node choice, record-copy
 alignment), `server/exec.ts` (the store), `server/workerApi.ts` (HTTP),
 `cli/remote.ts` (`wfe` on a remote worker).
-agdev does not package the installation of a remote worker yet: a worker runs
-this repository's `agautolab` and `workflow_editor` from an installed release.
+A remote worker runs this repository's `agautolab` and `workflow_editor/cli`
+from a release of its own, installed and updated by `agdevctl worker …` and
+`agdevctl worker-host …` ([install.md](../../docs/install.md#workers)); it
+reports that release with its heartbeat (`release`, `releaseDiffers` in
+`GET /api/workers`) and follows the coordinator's by itself: its follower builds
+a new release, claims nothing new once it is built and switches when no attempt
+is live (`update` in `GET /api/workers`; double_layer_network p3).
+A worker host may be Linux (systemd user units) or a Mac (LaunchAgents in the user's GUI session, which is where
+Claude Code's keychain login is readable): [install.md](../../docs/install.md#a-mac-as-a-worker-host).
+When a node should be a worker rather than an installation: [nodes.md](../../docs/nodes.md).
+A worker also runs the **project services** declared for it, from each project's `main` ([services.md](services.md)).
 
 ## Configuration
 
@@ -26,6 +35,9 @@ this repository's `agautolab` and `workflow_editor` from an installed release.
 
 - Ids match `^[a-z][a-z0-9-]{0,31}$`; they are logical names recorded in
   runs, not host names.
+- `"address"` (optional, any worker): the host name people's browsers reach
+  the node by, for links to its project services ([services.md](services.md)
+  *Seeing it*). Without it: the name the node reports, its host's own.
 - Exactly one worker is `local`: it shares the coordinator's files, its
   agents work in the run's record copy itself, and its executor reaches the
   store through the CLI (`wfe exec … [--worker <id>]`, the local one by
@@ -38,7 +50,10 @@ this repository's `agautolab` and `workflow_editor` from an installed release.
 - `coordination` (optional, improve_wfrun p4): the worker and lane that carry
   coordination runs, and the workspace and workflow they are created from
   ([coordination.md](coordination.md)). Without it every job is admitted as
-  it is queued and each lane holds one attempt.
+  it is queued and each lane holds one attempt. `coordination.admit`
+  (controllable_run p3) declares the admission rule: listed workflows, and
+  jobs on an idle worker, are admitted without a turn
+  ([coordination.md](coordination.md) *Admission by rule*).
 
 On a remote worker, `<worker area>/worker.json`:
 
@@ -63,7 +78,11 @@ Chosen once, when the run is created, and recorded as `executor.node` in
 3. the project's `execution.node` (`project.yaml`);
 4. the area's `default`.
 
-An unknown node is refused before anything is created. Every attempt of the
+An unknown node is refused before anything is created, saying who named it (the request, which workflow, which
+project's `project.yaml`) and which nodes this installation has. A project names a node only when it needs that
+one (a GPU, a display); without the name the installation's default runs it, so the same source runs on any
+installation (double_layer_network p6). The lane needs no node name either: a lane the node does not declare is
+served by its default lane. Every attempt of the
 run is performed by that node. `wfe run assign <run> --node <id> --reason …
 --by …` (`run.assign`) changes it between attempts, recorded with who and
 why; nothing changes it by itself, and a lost worker's run is never sent
@@ -177,9 +196,8 @@ never forced), `run.json` kept as it is. Until that checkpoint is published,
 the coordinator publishes nothing of the run and integration waits; then
 integration runs on the coordinator as before, on the worker's commits.
 
-**Retirement** ([storage.md](storage.md) *Retirement*). A run's retirement asks every worker that ran it to archive
-what only it holds, and removes the worker's copy once the run is retired. Lost contact holds it at `retiring`; a stale report
-or upload changes nothing; files of a run that is not ready are refused.
+**Deletion** ([storage.md](storage.md) *Lifetime*). A deleted run's worker copies are removed: each worker that ran it gets
+a storage task `remove`, picked up on its heartbeat.
 
 ## Contact lost, restarts
 
@@ -203,12 +221,105 @@ or upload changes nothing; files of a run that is not ready are refused.
   existing record (`attempt.session replaced`), and an assignment to another
   worker starts a new session.
 
+## Agent login (failure_farming p3)
+
+A node whose agent cannot log in takes no work that needs that agent. The **offer** already decides what a node
+claims; this rule only removes from it the profiles that need the lost agent. Today the only such agent is
+Claude Code (`claude`): a profile or default whose backend is `claude_code / …`.
+
+- **Health.** The coordinator keeps one entry per worker and agent: `{ok, reason, since, by, attempt, checked}`
+  (exec store, table `health`).
+  - It turns false when an attempt there ends with kind `auth`: WFE reads that from the attempt's log
+    ([observation.md](observation.md) *End kinds*), by `wfe`. It also turns false when the worker's own check fails,
+    by the worker.
+  - It turns true only when a passing check made **after `since`** arrives.
+  - A node with no entry is healthy.
+- **The worker's check.** The executor (`wfexec`) runs `claude auth status`, as `agdevctl host_checks` does at
+  install. It runs the check at start, every 10 minutes, and at once after an attempt it ran ended with a non-zero
+  exit. The check passes when the output says `loggedIn` and its `loginExpiresAt` (if any) has not passed. The result
+  (`{ok, at, detail}`) travels with the next heartbeat as `facts.agentLogin.claude`, on the local and the remote
+  path alike. A worker on an older release sends nothing: the coordinator still marks the loss from an `auth` end,
+  but only a check clears it (workers follow the coordinator's release by themselves).
+- **While false:**
+  - a queued job that would launch that agent on the node waits with the note "waiting for worker <id>: the agent's
+    login is lost on <id> (…)", and reads `servable: false` in the coordination view; work of other agents goes on;
+  - `wfe exec workers` and `GET /api/workers` show `health`, `degraded` (the reason) and "(degraded: …)" in
+    `detail`; `wfe observe` shows `workers[].health` and `degraded`;
+  - coordination hears `worker-degraded` once per episode, so warden may place a waiting run on another node where
+    the placement is not a person's.
+- **When it returns:** coordination hears `worker-available`. WFE then continues every run it handed off itself
+  for that node's lost login (`run.recover` by `wfe`, incident `login:<node>:<attempt>`, reason "login restored on
+  <node>"), once per run and node. If a run ends `auth` again after that, the new hand-off says that the check
+  passes while sessions fail, and the run stays with the person. A hand-off written by anyone else (warden, a person)
+  is never lifted this way.
+- **Observer** tells the owners once per episode ("the agent's login is lost on <node>"). The message names the
+  runs held for it, if any; it is the same message as for the hand-offs. A second message says when the login is
+  back.
+
+## Accepting new runs (worker_gate p1)
+
+A person can close a remote worker to new runs, and open it again, from aghangout's top page, the long-task
+dashboard, the CLI or HTTP.
+
+- **The flag.** One row per worker that was ever switched, in the coordinator's exec store (table `gate`:
+  `worker, accepting, since, by, reason`). No row means accepting. It is not configuration: `workers.json` is not
+  touched, and each change records who and when.
+- **Closed** means the worker starts no attempt of a run it has **not worked on yet**:
+  - a run that already has an attempt on that worker goes on to its end there (continuations, later nodes, resumed
+    sessions), so a half-done run never hangs on a node that refuses it;
+  - running attempts are never stopped by the switch (the stop controls do that);
+  - a new job for the worker stays queued with the note "waiting for worker <id>: closed to new runs (by <who>,
+    since <time>[; reason])"; it is not dropped. It reads `servable: false` in the coordination view, so warden may
+    place it elsewhere where the placement is not a person's or a project's requirement. A run that needs that node
+    waits until it is opened;
+  - the check is made in `claim`, before admission, so warden is not asked to admit a start that cannot happen.
+    Every start passes `claim` on the coordinator, so nothing changes on the worker hosts.
+- **The coordinator's host has no gate.** The local worker (coordination, conversations) always accepts; switching
+  it is refused (`gate-local`), and the pages draw no switch for it.
+- **Coordination** hears `worker-degraded` when a worker is closed and `worker-available` when it is opened, once per
+  change, the detail naming the gate.
+- **Where it shows.** `wfe exec workers` and `GET /api/workers`: `gate: {accepting, since, by, reason} | null` (null
+  for the local worker and a worker never switched), `accepting`, and "(closed to new runs)" in `detail`. `wfe
+  observe` and the coordination view: `workers[].accepting`.
+- **Switching.**
+  - `wfe exec gate <worker> --close|--open [--reason <text>] [--by <name>]`;
+  - `POST /api/workers/<id>/gate` with `{"accepting": true|false, "by"?: <name>, "reason"?: <text>}`, no token
+    (like the person's other writes from a browser). `by` defaults to the installation's person. It answers
+    `{worker: <state>}`; 404 for an unknown worker, 400 `gate-local` for the local one.
+
 ## HTTP (`/api/workers`)
 
-`GET /api/workers` — every worker's state (no token). With `Authorization:
+`GET /api/workers` — every worker's state (no token). `POST /api/workers/<id>/gate` — a person opens or closes
+a remote worker to new runs (no token; *Accepting new runs*). With `Authorization:
 Bearer <token>`, for `/api/workers/<id>/…`: `POST heartbeat`, `POST claim`,
 `POST started`, `POST finished`, `POST session`, `POST context`, `GET stops`,
-`GET due` (open attempts, owed checkpoints), `POST checkpoint`,
-`GET|POST log?attempt=&offset=`, `POST manifest`, `PUT|GET files`
+`GET due` (open attempts, owed checkpoints), `GET queued`, `POST checkpoint`,
+`GET|POST log?attempt=&offset=`, `POST manifest`, `GET|POST services`, `PUT|GET files`
 (tar streams of a run's record copy, confined to its tree), `POST cli`.
 Every route acts for that worker and refuses runs assigned to another.
+
+`GET queued` (idle_cost_watch p3) answers `{"queued": <bool>}`: whether any job of any worker or lane is
+queued (`jobs.state = 'queued'`, indexed). It decides nothing. A remote worker's executor asks it before a claim and
+skips that pass's `wfe exec claim` (one CLI start, ≈ 0.4 CPU-s on a worker host) only on `false` with no claim
+receipt pending in its client state (`.local/worker/state.json` `claim`: an answer that never arrived is replayed by
+the next claim). It still claims in full at its first pass and at least every 60 s. A queued job of another worker
+costs one extra full claim. While the update follower drains (`update.json` `drain`) the executor asks nothing; the
+claim would answer idle. A coordinator without the route (404) is not asked again for 10 minutes, and a failed or
+slow check (5 s limit) means the ordinary claim, with its failure backoff. The coordinator's own local worker keeps
+reading its SQLite store directly.
+
+## Attempts in a window (big_long_task p7)
+
+`GET /api/attempts?from=<ISO>&to=<ISO>[&after=<cursor>][&limit=<n>]` (no token, read-only;
+`ExecStore.attemptsWindow`): which worker ran what, when, for a timetable. Every attempt that overlaps
+`[from, to)` — begun before `to` and not ended before `from`, so an attempt begun before the window and still
+open, or ended inside it, is included — in `(began, id)` order, `limit` per page (default 500, at most 1000).
+`next` is the cursor of the following page (`<began>|<id>`), `null` on the last; it stays valid while new
+attempts are added. Answer `ag.wfe-attempts.v1`: `observed` (the store's read time), `total` (the store's count
+for the window, to check coverage), `attempts[]` (`id`, `worker` (a pre-p7 row: the default worker),
+`workspace`, `workflow`, `run`, `lane`, `job`, `state`, `began`, `ended`, `outcome`, `stopRequested`, and the
+coordination `decision` that admitted it: `id`, `by`, `at`, `action`, `reason`) and, on the first page only,
+`queued[]`: the jobs queued or claimed now with their admission (`admitted`, `deferred`, `awaiting`),
+`deferUntil` and the deciding decision's worker, reason and reconsideration. Nothing is read from logs; cost
+and tokens stay in `/api/usage`. Checked once: 620 attempts over seven days in 4 pages of 200, equal to the
+store's count. The long-task dashboard (aghangout `?cluster`) reads it.

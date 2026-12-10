@@ -19,44 +19,19 @@ import { join } from 'node:path'
 import { braindumpPath, isBraindumpId, PROJECTS_PATH, summonplanPath } from '../shared/catalog.ts'
 import { catalogSnapshot, internals, type CatalogContext, type CatalogSnapshot } from './catalog.ts'
 import { noteFollowUp } from './catalogFollowUp.ts'
-import { holds, loose } from './catalogRules.ts'
+import { holds, loose, readRules, RULES_PATH, type AnyRule, type RulesFile } from './catalogRules.ts'
 import { atomicWrite, readTextOrNull } from './files.ts'
 import { git, gitOk } from './git.ts'
 import { withLock } from './lock.ts'
 import { loadRegistry } from './registry.ts'
 import { RequestError } from './workspace.ts'
 import { changeBecause } from './yamlDoc.ts'
+import { LINKS_SCHEMA, type LinkSuggestion, type LinksView, type ProposedDisclosure, type ProposedLicence, type SuggestedLink } from '../shared/views/catalogLinks.ts'
+export { LINKS_SCHEMA, type LinkSuggestion, type LinksView, type ProposedDisclosure, type ProposedLicence, type SuggestedLink } from '../shared/views/catalogLinks.ts'
 
-export const LINKS_SCHEMA = 'ag.catalog-links.v1'
 export const GROUND = { project: 'summoner', workflow: 'ground' } as const
-export interface SuggestedLink {
-  n: number; kind: 'add' | 'drop'; braindump: string; project: string; quote?: string; why?: string
-  state: 'suggested' | 'agreed' | 'declined' | 'gone'
-  decided?: { by: string; at: string; commit?: string; reason?: string }
-}
-// p8: what a braindump states about a project's disclosure, and the owner's default licence, proposed with the links.
-// A proposed never-publish refuses a publication of the project until the owner answers No; a proposed publish does nothing until OK.
-// improve_publish p2: with `content` (runs, workflows, episodes) it is a statement on a kind of content, for one project
-// (`project`) or for all (`project` absent); follows suggest-publish or never-publish.
-export interface ProposedDisclosure {
-  n: number; project: string; content?: string; follows: 'never-publish' | 'publish' | 'suggest-publish'; braindump: string; quote: string; why?: string
-  state: 'suggested' | 'agreed' | 'declined' | 'gone'
-  decided?: { by: string; at: string; commit?: string; reason?: string }
-}
-export interface ProposedLicence { licence: string; braindump: string; quote: string; why?: string; state: ProposedDisclosure['state']; decided?: ProposedDisclosure['decided'] }
-export interface LinkSuggestion {
-  schema: typeof LINKS_SCHEMA; id: string; head: string; at: string; by: string; run?: string
-  links: SuggestedLink[]; uncovered: { braindump: string; why: string }[]; ungrounded: string[]; note?: string
-  existing: number // links it named that existed already
-  disclosure?: ProposedDisclosure[]; licence?: ProposedLicence | null
-}
-export interface LinksView {
-  suggestion: (LinkSuggestion & { open: number; openDisclosure: number; behind: boolean }) | null
-  // Braindumps put in or changed since the last suggestion (without one: those that ground no project).
-  pending: string[]
-}
 
-const { commitChanges, checkoutDir, settingFile, needSetting, showAt } = internals
+const { commitChanges, checkoutDir, settingFile, needSetting } = internals
 const file = (area: string) => join(area, '.local', 'catalog-links.json')
 const exists = (p: string) => stat(p).then(() => true, () => false)
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -68,16 +43,61 @@ async function read(area: string): Promise<LinkSuggestion | null> {
   if (!t) return null
   try { const s = JSON.parse(t) as LinkSuggestion; return s?.schema === LINKS_SCHEMA ? s : null } catch { return null }
 }
-export const readLinkSuggestion = read
 const write = (area: string, s: LinkSuggestion) => atomicWrite(file(area), `${JSON.stringify(s, null, 1)}\n`)
 
+// fixes/suggest: what the owner answered is not asked again. A statement is adopted already when rules.yaml has
+// the rule it would become (same project or content, same follows; the same default licence) and that rule's
+// sentence is still in its braindump at the commit read: the owner said OK to it. A rule whose sentence is gone
+// may be proposed again from a new one.
+type Subject = { project: string; content?: string; follows: string }
+const ruleOf = (rd: RulesFile, x: Subject): AnyRule | undefined => x.content
+  ? rd.contents.find(r => r.content === x.content && (r.project ?? '') === x.project && r.follows === x.follows)
+  : rd.projects.find(r => r.project === x.project && r.follows === x.follows)
+const stands = async (r: AnyRule | null | undefined, textOf: (id: string) => Promise<string | null>) => {
+  if (!r) return false
+  const t = await textOf(r.source.braindump)
+  return t !== null && holds(t, r.source.sentence)
+}
+const adoptedAs = (r: AnyRule) => ({ by: r.adopted.by, at: r.adopted.at, reason: `adopted already as rule ${r.id}` })
+const textsAt = (dir: string, commit: string) => {
+  const texts = new Map<string, Promise<string | null>>()
+  return (id: string) => { if (!texts.has(id)) texts.set(id, isBraindumpId(id) ? internals.showAt(dir, commit, braindumpPath(id)) : Promise.resolve(null)); return texts.get(id)! }
+}
+// The suggestion as it waits now: open statements that became rules meanwhile (adopted from another suggestion,
+// from an answer or with wfe catalog rules adopt) are closed in the file, which the publication tool reads too.
+async function settled(ctx: CatalogContext): Promise<LinkSuggestion | null> {
+  const s0 = await read(ctx.area)
+  if (!s0 || (!(s0.disclosure ?? []).some(x => x.state === 'suggested') && s0.licence?.state !== 'suggested')) return s0
+  const hit = await inCheckout(ctx, async dir => {
+    const rd = readRules(await readTextOrNull(join(dir, RULES_PATH)).catch(() => null))
+    const textOf = textsAt(dir, s0.head)
+    const by = new Map<number | 'licence', AnyRule>()
+    for (const x of s0.disclosure ?? []) { const r = x.state === 'suggested' ? ruleOf(rd, x) : undefined; if (r && await stands(r, textOf)) by.set(x.n, r) }
+    if (s0.licence?.state === 'suggested' && rd.licence?.licence === s0.licence.licence && await stands(rd.licence, textOf)) by.set('licence', rd.licence)
+    return by
+  }).catch(() => new Map<number | 'licence', AnyRule>())
+  if (!hit.size) return s0
+  return withLock(file(ctx.area), async () => {
+    const s = await read(ctx.area)
+    if (!s || s.id !== s0.id) return s
+    for (const x of s.disclosure ?? []) { const r = hit.get(x.n); if (r && x.state === 'suggested') { x.state = 'agreed'; x.decided = adoptedAs(r) } }
+    const lr = hit.get('licence')
+    if (lr && s.licence?.state === 'suggested') { s.licence.state = 'agreed'; s.licence.decided = adoptedAs(lr) }
+    await write(ctx.area, s)
+    return s
+  }, { what: 'the link suggestion' })
+}
+export const readLinkSuggestion = settled
 // Where each project is listed, and which braindump paths its because holds there.
-function listed(snap: CatalogSnapshot) {
+// cluster: projects of the cluster made from this catalog elsewhere (cluster_building p2): a
+// statement on their disclosure may be proposed; a link (a because here) may not.
+function listed(snap: CatalogSnapshot, cluster: Set<string> = new Set()) {
   const plan = new Map((snap.plans.find(p => p.name === snap.setting.plan)?.plan?.entries ?? []).map(e => [e.project, e.because]))
   const shared = new Map((snap.projects.doc?.projects ?? []).map(p => [p.project, p.because]))
   const has = (project: string, path: string) => !!(plan.get(project)?.includes(path) || shared.get(project)?.includes(path))
   const everywhere = (project: string, path: string) => (plan.has(project) || shared.has(project)) && (!plan.has(project) || plan.get(project)!.includes(path)) && (!shared.has(project) || shared.get(project)!.includes(path))
-  return { plan, shared, has, everywhere, known: (project: string) => plan.has(project) || shared.has(project) }
+  const known = (project: string) => plan.has(project) || shared.has(project)
+  return { plan, shared, has, everywhere, known, disclosable: (project: string) => known(project) || cluster.has(project) }
 }
 
 // The run's only write: its suggestion for the whole catalog at the commit it read.
@@ -87,19 +107,23 @@ export async function suggestLinks(ctx: CatalogContext, o: { suggestion: unknown
   const raw = isObj(o.suggestion) ? o.suggestion : null
   if (!raw) throw new RequestError(400, 'the suggestion is a JSON object: {"links": [{"braindump", "project", "quote"}], "drop": [...], "uncovered": [...], "ungrounded": [...]}')
   const snap = await catalogSnapshot(ctx, { maxAgeMs: 0 })
-  const l = listed(snap)
+  const l = listed(snap, await clusterSet(ctx, snap))
   const problems: string[] = []
   const list = (k: string) => Array.isArray(raw[k]) ? raw[k] as unknown[] : []
   const out: SuggestedLink[] = []
-  let existing = 0
+  let existing = 0, adopted = 0
   const disclosure: ProposedDisclosure[] = []
   let licence: ProposedLicence | null = null
+  const prev = await read(ctx.area)
   const head = await inCheckout(ctx, async dir => {
     const r = await git(dir, ['rev-parse', '--verify', '--quiet', `${o.head}^{commit}`])
     if (r.code !== 0) throw new RequestError(404, `the catalog has no commit ${o.head}`)
     const head = r.stdout.trim()
-    const texts = new Map<string, string | null>()
-    const textOf = async (id: string) => { if (!texts.has(id)) texts.set(id, isBraindumpId(id) ? await showAt(dir, head, braindumpPath(id)) : null); return texts.get(id)! }
+    const textOf = textsAt(dir, head)
+    const rd = readRules(await readTextOrNull(join(dir, RULES_PATH)).catch(() => null))
+    const seen = new Set<string>()
+    // Adopted already (the rule stands): counted once per rule, not kept.
+    const isAdopted = async (x: Subject) => { const r = ruleOf(rd, x); if (!r || !await stands(r, textOf)) return false; if (!seen.has(r.id)) { seen.add(r.id); adopted++ } return true }
     for (const [i, x] of list('links').entries()) {
       const at = `links[${i + 1}]`
       if (!isObj(x)) { problems.push(`${at}: not an object`); continue }
@@ -132,18 +156,20 @@ export async function suggestLinks(ctx: CatalogContext, o: { suggestion: unknown
         if (follows !== 'never-publish' && follows !== 'suggest-publish') { problems.push(`${at} (${content}): follows is suggest-publish (the sentence is the criterion for publishing) or never-publish`); continue }
         const text = await textOf(b)
         if (text === null) { problems.push(`${at}: no braindump "${b}" in the catalog at ${head.slice(0, 7)}`); continue }
-        if (p && !l.known(p)) { problems.push(`${at}: project "${p}" is neither in the plan ${snap.setting.plan || '(none)'} nor in ${PROJECTS_PATH}`); continue }
+        if (p && !l.disclosable(p)) { problems.push(`${at}: project "${p}" is neither in the plan ${snap.setting.plan || '(none)'} nor in ${PROJECTS_PATH} nor a project of the cluster made from this catalog`); continue }
         if (!quote || !holds(text, quote)) { problems.push(`${at} (${b}: ${content}${p ? ` of ${p}` : ''} ${follows}): the quote is not in the braindump's text at ${head.slice(0, 7)}; a statement needs the sentence, copied as it is written`); continue }
         if (disclosure.some(y => y.content === content && y.project === p && y.follows === follows)) continue
+        if (await isAdopted({ project: p, content, follows })) continue
         disclosure.push({ n: disclosure.length + 1, project: p, content, follows: follows as ProposedDisclosure['follows'], braindump: b, quote: loose(quote).slice(0, 2000), ...(str(x.why) ? { why: str(x.why).slice(0, 1000) } : {}), state: 'suggested' })
         continue
       }
       if (follows !== 'never-publish' && follows !== 'publish') { problems.push(`${at} (${p}): follows is never-publish (stated private) or publish (stated public)`); continue }
       const text = await textOf(b)
       if (text === null) { problems.push(`${at}: no braindump "${b}" in the catalog at ${head.slice(0, 7)}`); continue }
-      if (!l.known(p)) { problems.push(`${at}: project "${p}" is neither in the plan ${snap.setting.plan || '(none)'} nor in ${PROJECTS_PATH}`); continue }
+      if (!l.disclosable(p)) { problems.push(`${at}: project "${p}" is neither in the plan ${snap.setting.plan || '(none)'} nor in ${PROJECTS_PATH} nor a project of the cluster made from this catalog`); continue }
       if (!quote || !holds(text, quote)) { problems.push(`${at} (${b}: ${p} ${follows}): the quote is not in the braindump's text at ${head.slice(0, 7)}; a statement needs the sentence, copied as it is written`); continue }
       if (disclosure.some(y => !y.content && y.project === p && y.follows === follows)) continue
+      if (await isAdopted({ project: p, follows })) continue
       disclosure.push({ n: disclosure.length + 1, project: p, follows, braindump: b, quote: loose(quote).slice(0, 2000), ...(str(x.why) ? { why: str(x.why).slice(0, 1000) } : {}), state: 'suggested' })
     }
     if (isObj(raw.licence)) {
@@ -152,7 +178,24 @@ export async function suggestLinks(ctx: CatalogContext, o: { suggestion: unknown
       if (!/^[A-Za-z0-9][A-Za-z0-9.+-]{1,63}$/.test(lic)) problems.push(`licence: "${lic}" is not an SPDX id`)
       else if (text === null) problems.push(`licence: no braindump "${b}" in the catalog at ${head.slice(0, 7)}`)
       else if (!quote || !holds(text, quote)) problems.push(`licence (${b}): the quote is not in the braindump's text at ${head.slice(0, 7)}`)
+      else if (rd.licence?.licence === lic && await stands(rd.licence, textOf)) adopted++
       else licence = { licence: lic, braindump: b, quote: loose(quote).slice(0, 2000), ...(str(x.why) ? { why: str(x.why).slice(0, 1000) } : {}), state: 'suggested' }
+    }
+    // What the owner declined in the suggestion this one replaces stays declined while the braindump it was read
+    // from has the same text: the same words are not asked twice.
+    if (prev) {
+      const before = textsAt(dir, prev.head)
+      const same = async (b: string) => { const t = await textOf(b); return t !== null && t === await before(b) }
+      for (const x of out) {
+        const y = prev.links.find(y => y.state === 'declined' && y.kind === x.kind && y.braindump === x.braindump && y.project === x.project)
+        if (y && await same(x.braindump)) { x.state = 'declined'; x.decided = y.decided }
+      }
+      for (const x of disclosure) {
+        const y = (prev.disclosure ?? []).find(y => y.state === 'declined' && (y.content ?? '') === (x.content ?? '') && y.project === x.project && y.follows === x.follows && y.braindump === x.braindump)
+        if (y && await same(x.braindump)) { x.state = 'declined'; x.decided = y.decided }
+      }
+      const pl = prev.licence
+      if (licence && pl?.state === 'declined' && pl.licence === licence.licence && pl.braindump === licence.braindump && await same(licence.braindump)) { licence.state = 'declined'; licence.decided = pl.decided }
     }
     return head
   })
@@ -166,29 +209,32 @@ export async function suggestLinks(ctx: CatalogContext, o: { suggestion: unknown
   if (problems.length) throw new RequestError(400, `the suggestion was not taken; nothing was kept:\n${problems.map(p => `  ${p}`).join('\n')}`)
   out.forEach((x, i) => { x.n = i + 1 })
   const s: LinkSuggestion = { schema: LINKS_SCHEMA, id: `ls-${head.slice(0, 12)}-${randomBytes(3).toString('hex')}`, head, at: new Date().toISOString(), by: o.by.trim(), ...(o.run ? { run: o.run } : {}),
-    links: out, uncovered, ungrounded, ...(str(raw.note) ? { note: str(raw.note).slice(0, 2000) } : {}), existing, disclosure, licence }
+    links: out, uncovered, ungrounded, ...(str(raw.note) ? { note: str(raw.note).slice(0, 2000) } : {}), existing, ...(adopted ? { adopted } : {}), disclosure, licence }
   await withLock(file(ctx.area), () => write(ctx.area, s), { what: 'the link suggestion' })
   const adds = out.filter(x => x.kind === 'add').length
   const priv = disclosure.filter(x => !x.content && x.follows === 'never-publish').length
   const onContent = disclosure.filter(x => x.content).length
   const lic = licence as ProposedLicence | null
-  return { ok: true, message: `Kept the suggestion for catalog ${head.slice(0, 7)}: ${adds} link${adds === 1 ? '' : 's'} to add, ${out.length - adds} to drop, ${uncovered.length} braindump${uncovered.length === 1 ? '' : 's'} no project serves, ${ungrounded.length} project${ungrounded.length === 1 ? '' : 's'} without a ground${existing ? `; ${existing} named link${existing === 1 ? ' exists' : 's exist'} already` : ''}; ${disclosure.length - onContent} statement${disclosure.length - onContent === 1 ? '' : 's'} on disclosure (${priv} private, ${disclosure.length - onContent - priv} public)${onContent ? `, ${onContent} on run records, workflows or episodes` : ''}${lic ? `, the default licence ${lic.licence}` : ''}. Nothing is written to any because or rule until the owner agrees on the Catalog page${priv ? '; a project proposed private is refused by the publication tool from now on, until the owner answers No' : ''}.`, suggestion: s }
+  return { ok: true, message: `Kept the suggestion for catalog ${head.slice(0, 7)}: ${adds} link${adds === 1 ? '' : 's'} to add, ${out.length - adds} to drop, ${uncovered.length} braindump${uncovered.length === 1 ? '' : 's'} no project serves, ${ungrounded.length} project${ungrounded.length === 1 ? '' : 's'} without a ground${existing ? `; ${existing} named link${existing === 1 ? ' exists' : 's exist'} already` : ''}; ${disclosure.length - onContent} statement${disclosure.length - onContent === 1 ? '' : 's'} on disclosure (${priv} private, ${disclosure.length - onContent - priv} public)${onContent ? `, ${onContent} on run records, workflows or episodes` : ''}${lic ? `, the default licence ${lic.licence}` : ''}${adopted ? `; ${adopted} statement${adopted === 1 ? ' is' : 's are'} adopted already and not asked again` : ''}. Nothing is written to any because or rule until the owner agrees on the Catalog page${priv ? '; a project proposed private is refused by the publication tool from now on, until the owner answers No' : ''}.`, suggestion: s }
 }
 
 export async function linksView(ctx: CatalogContext, snap: CatalogSnapshot): Promise<LinksView> {
-  const s = await read(ctx.area)
-  const l = listed(snap)
+  const s = await settled(ctx)
+  const l = listed(snap, await clusterSet(ctx, snap))
   const ids = new Set(snap.braindumps.map(b => b.id))
   if (!s) return { suggestion: null, pending: snap.braindumps.filter(b => ![...l.plan.values(), ...l.shared.values()].some(bc => bc.includes(b.path))).map(b => b.id) }
   const pending = await inCheckout(ctx, async dir => {
     const out: string[] = []
-    for (const b of snap.braindumps) if (!b.updated || (b.updated.commit !== s.head && (await git(dir, ['merge-base', '--is-ancestor', b.updated.commit, s.head])).code !== 0)) out.push(b.id)
+    for (const b of snap.braindumps) if (!b.updated || (b.updated.commit !== s.head && !await internals.isAfter(dir, s.head, b.updated.commit))) out.push(b.id)
     return out
   })
   // What is gone by now is shown as such, never written.
   const links = s.links.map(x => x.state === 'suggested' && (!ids.has(x.braindump) || !l.known(x.project)) ? { ...x, state: 'gone' as const } : x)
-  const disclosure = (s.disclosure ?? []).map(x => x.state === 'suggested' && (!ids.has(x.braindump) || ((!x.content || x.project) && !l.known(x.project))) ? { ...x, state: 'gone' as const } : x)
+  const disclosure = (s.disclosure ?? []).map(x => x.state === 'suggested' && (!ids.has(x.braindump) || ((!x.content || x.project) && !l.disclosable(x.project))) ? { ...x, state: 'gone' as const } : x)
   return { suggestion: { ...s, links, disclosure, uncovered: s.uncovered.filter(u => ids.has(u.braindump)), open: links.filter(x => x.state === 'suggested').length, openDisclosure: disclosure.filter(x => x.state === 'suggested').length + (s.licence?.state === 'suggested' ? 1 : 0), behind: s.head !== snap.head }, pending }
+}
+async function clusterSet(ctx: CatalogContext, snap: CatalogSnapshot): Promise<Set<string>> {
+  return new Set((await (await import('./catalogCluster.ts')).clusterProjects(ctx, snap.setting).catch(() => [])).map(p => p.project))
 }
 export async function links(ctx: CatalogContext, o: { maxAgeMs?: number } = {}) { return linksView(ctx, await catalogSnapshot(ctx, o)) }
 

@@ -18,6 +18,13 @@
 //
 // Discovery grants nothing: a listing is not an acceptance, an advertised
 // endpoint does not enroll a peer, parentage gives no work access.
+//
+// cluster_building p2: the advertisement also lists the installation's
+// projects from its plan (`projects`: id, name, intent, state, root
+// repository and head, grounds, the workflows that accept requests), rebuilt
+// when the plan or the registry changes. A collector keeps them with the
+// entry's freshness. The peers.json defaults acceptCreated/requestOffered
+// (server/peerlink.ts) read them from these caches.
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { canonicalJson } from '../shared/canonical.ts'
@@ -38,15 +45,35 @@ export const COLLECT_CONCURRENCY = 4
 const MAX_TEXT = 600
 
 export interface OfferSetting { project: string; workflow: string; purpose?: string; input?: string; delivery?: string; consult?: string | null }
-export interface ClusterSetting { endpoint: string | null; offers: OfferSetting[]; collect: boolean }
+export interface ClusterSetting { endpoint: string | null; offers: OfferSetting[]; collect: boolean; about: string | null }
+// cluster_building p3: what the installation is for, in the owner's words (free text).
+export const ABOUT_MAX = 800
+export const aboutText = (v: unknown): string | null => typeof v === 'string' && v.trim() ? v.replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, ABOUT_MAX) : null
 export interface Offer {
   project: string; workflow: string; name: string | null; purpose: string; input: string | null; delivery: string | null; consult: string | null
   requests: boolean | null; source: { repository: string; branch: string; commit: string } | null; problem: string | null
+  derived?: 'created' // cluster_building p2: offered because a peer has acceptCreated, not listed in cluster.json
+  // general_workflow p3: a shared workflow of the catalog this installation reads (on a
+  // child the parent's): its revision and the catalog commit, beside the project's source.
+  shared?: { id: string; revision: number; catalog: string }
+}
+// cluster_building p2: one project of the installation, from its plan (state
+// as the plan has it; `none`: registered, not in the plan). No run names,
+// request text or paths.
+export const PROJECT_STATES = ['created', 'summoned', 'adopted', 'none'] as const
+export interface AdProject {
+  id: string; name: string | null; intent: string; state: string
+  repository: string | null; head: string | null
+  because: string[]; cluster: string | null
+  workflows: { id: string; name: string | null; shared?: { id: string; revision: number; catalog: string } }[]
+  problem: string | null
 }
 export interface Advertisement {
   agdev: typeof CLUSTER_PROTOCOL; instance: string; name: string | null; host: string | null; endpoint: string | null; view: string | null
   capabilities: { peer: string[]; transports: string[]; directory: boolean }
   offers: Offer[]; activity: { queued: number; running: number; at: string } | null
+  about?: string | null // cluster_building p3: cluster.json `about`, the owner's statement
+  projects?: AdProject[] // cluster_building p2; absent from an older release
   revision: string; built: string
 }
 export interface DirectoryEntry {
@@ -62,7 +89,7 @@ const TARGET = /^[a-z0-9][a-z0-9-]*$/
 
 export function loadClusterSetting(area: string): { setting: ClusterSetting; mtime: number } | { problems: string[] } {
   const file = join(area, 'cluster.json')
-  if (!existsSync(file)) return { setting: { endpoint: null, offers: [], collect: false }, mtime: 0 }
+  if (!existsSync(file)) return { setting: { endpoint: null, offers: [], collect: false, about: null }, mtime: 0 }
   let raw: unknown
   try { raw = JSON.parse(readFileSync(file, 'utf8')) } catch (e) { return { problems: [`${file}: ${(e as Error).message}`] } }
   const problems: string[] = []
@@ -75,8 +102,22 @@ export function loadClusterSetting(area: string): { setting: ClusterSetting; mti
     offers.push({ project: o.project, workflow: o.workflow, ...(typeof o.purpose === 'string' ? { purpose: o.purpose } : {}), ...(typeof o.input === 'string' ? { input: o.input } : {}), ...(typeof o.delivery === 'string' ? { delivery: o.delivery } : {}), ...(typeof o.consult === 'string' ? { consult: o.consult } : {}) })
   }
   const collect = isObj(raw.directory) && raw.directory.collect === true
+  if (raw.about !== undefined && raw.about !== null && typeof raw.about !== 'string') problems.push('about is free text (what this installation is for)')
   if (problems.length) return { problems: problems.map(p => `${file}: ${p}`) }
-  return { setting: { endpoint: endpoint as string | null, offers, collect }, mtime: statSync(file).mtimeMs }
+  return { setting: { endpoint: endpoint as string | null, offers, collect, about: aboutText(raw.about) }, mtime: statSync(file).mtimeMs }
+}
+
+// cluster_building p3: writes cluster.json `about` (null clears), keeping the rest as it is.
+export function setAbout(area: string, text: string | null): { about: string | null; changed: boolean } {
+  const file = join(area, 'cluster.json')
+  const raw = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> : { version: 1, offers: [] }
+  if (!isObj(raw) || raw.version !== 1) throw new RequestError(409, `${file} is not a version 1 cluster setting`, { code: 'cluster-config' })
+  const about = aboutText(text)
+  if ((aboutText(raw.about) ?? null) === about) return { about, changed: false }
+  if (about === null) delete raw.about
+  else raw.about = about
+  writeJson(file, raw)
+  return { about, changed: true }
 }
 
 // This installation's API base: cluster.json `endpoint`, else peers.json viewBase + "api".
@@ -118,14 +159,28 @@ export class Cluster {
   // The cached advertisement, rebuilt when older than ADVERTISE_TTL_MS or
   // cluster.json changed (or `force`). Reads published definitions only.
   async advertisement(o: { force?: boolean; ifStale?: boolean } = {}): Promise<Advertisement> {
-    const cached = readJson<{ ad: Advertisement; settingMtime: number; at: number }>(this.file('advertisement.json'))
+    const cached = readJson<{ ad: Advertisement; settingMtime: number; at: number; source?: string }>(this.file('advertisement.json'))
     const s = loadClusterSetting(this.ctx.area)
     if ('problems' in s) throw new RequestError(409, s.problems.join('; '), { code: 'cluster-config' })
-    const fresh = cached && cached.settingMtime === s.mtime && this.ms() - cached.at < ADVERTISE_TTL_MS
+    const source = this.sourceSignature()
+    const fresh = cached && cached.settingMtime === s.mtime && cached.source === source && this.ms() - cached.at < ADVERTISE_TTL_MS
     if (cached && !o.force && (fresh || o.ifStale === false)) return cached.ad
     const ad = await this.build(s.setting)
-    writeJson(this.file('advertisement.json'), { ad, settingMtime: s.mtime, at: this.ms() })
+    writeJson(this.file('advertisement.json'), { ad, settingMtime: s.mtime, at: this.ms(), source: this.sourceSignature() })
     return ad
+  }
+
+  // What the projects are read from (cluster_building p2): catalog.json,
+  // the registry, peers.json and the plan's text in the service's catalog
+  // checkout. A change of any rebuilds the advertisement on the next pass.
+  private sourceSignature(): string {
+    const mt = (f: string) => { try { return String(statSync(f).mtimeMs) } catch { return '-' } }
+    let plan = ''
+    try {
+      const c = JSON.parse(readFileSync(join(this.ctx.area, 'catalog.json'), 'utf8')) as { plan?: string }
+      if (c.plan) plan = readFileSync(join(this.ctx.area, '.local', 'catalog', 'summonplans', `${c.plan}.yaml`), 'utf8')
+    } catch { /* no catalog or plan */ }
+    return sha256([mt(join(this.ctx.area, 'catalog.json')), mt(this.ctx.registryFile), mt(join(this.ctx.area, 'peers.json')), plan].join('\n'))
   }
   cachedAdvertisement(): Advertisement | null { return readJson<{ ad: Advertisement }>(this.file('advertisement.json'))?.ad ?? null }
 
@@ -149,14 +204,65 @@ export class Cluster {
         if (!sum) { offers.push({ ...base, source: { repository: pub.source.repository, branch: pub.source.branch, commit: pub.source.commit }, problem: `${o.project} publishes no workflow ${o.workflow}` }); continue }
         let intent = ''
         try { intent = clip((await pub.workflowResponse(sum.file)).workflow?.intent) } catch { /* the summary is enough */ }
-        offers.push({ ...base, name: sum.name ?? null, purpose: base.purpose || intent, requests: sum.intake ?? true, source: { repository: pub.source.repository, branch: pub.source.branch, commit: pub.source.commit } })
+        offers.push({ ...base, name: sum.name ?? null, purpose: base.purpose || intent, requests: sum.intake ?? true, source: { repository: pub.source.repository, branch: pub.source.branch, commit: pub.source.commit }, ...(sum.shared ? { shared: { id: sum.shared.id, revision: sum.shared.revision, catalog: sum.shared.catalog } } : {}) })
       } catch (e) { offers.push({ ...base, problem: clip((e as Error).message) }) }
     }
+    const projects = await this.projects(access).catch(() => [] as AdProject[])
+    // A peer that accepts every project made here: those workflows are offered too.
+    if (cfg?.peers.some(p => p.acceptCreated)) {
+      for (const p of projects.filter(x => x.state === 'created' && !x.problem)) for (const w of p.workflows) {
+        if (offers.some(o => o.project === p.id && o.workflow === w.id)) continue
+        offers.push({ project: p.id, workflow: w.id, name: w.name, purpose: p.intent, input: null, delivery: null, consult: null, requests: true, source: p.head && p.repository ? { repository: p.repository, branch: 'main', commit: p.head } : null, problem: null, derived: 'created', ...(w.shared ? { shared: w.shared } : {}) })
+      }
+    }
     const body: Omit<Advertisement, 'activity' | 'revision' | 'built'> = {
-      agdev: CLUSTER_PROTOCOL, instance: self, name: id.name, host: id.host, endpoint: selfEndpoint(setting, cfg), view: cfg?.viewBase ?? null,
-      capabilities: { peer: [...CAPABILITIES] as string[], transports: ['http'], directory: setting.collect }, offers,
+      agdev: CLUSTER_PROTOCOL, instance: self, name: id.name, host: id.host, endpoint: selfEndpoint(setting, cfg), view: cfg?.viewBase ?? null, about: setting.about,
+      capabilities: { peer: [...CAPABILITIES] as string[], transports: ['http'], directory: setting.collect }, offers, projects,
     }
     return { ...body, activity: this.activity(), revision: `sha256:${sha256(canonicalJson(body))}`, built: this.now() }
+  }
+
+  // The installation's projects (cluster_building p2): each plan entry, then
+  // each registered project outside the plan, enriched from its published
+  // project.yaml and workflows. A project that cannot be read keeps its plan
+  // facts and says why.
+  private async projects(access: ReturnType<ExecStore['accessContext']> | null): Promise<AdProject[]> {
+    const reg = await loadRegistry(this.ctx.registryFile)
+    const gitea = this.ctx.exec.ctx.gitea
+    let entries: { project: string; state: string; because: string[]; source: string }[] = []
+    let planCluster: string | null = null
+    const { loadCatalogSetting, catalogSnapshot } = await import('./catalog.ts')
+    const setting = await loadCatalogSetting(this.ctx.area).catch(() => null)
+    if (setting?.plan && gitea) {
+      try {
+        const snap = await catalogSnapshot({ area: this.ctx.area, registryFile: this.ctx.registryFile, gitea }, { maxAgeMs: 60_000 })
+        const plan = snap.plans.find(p => p.name === setting.plan)?.plan
+        entries = (plan?.entries ?? []).map(e => ({ project: e.project, state: e.state, because: e.because, source: e.source }))
+        planCluster = plan?.cluster ?? setting.cluster?.url ?? null
+      } catch { /* the catalog cannot be read now: registered projects only */ }
+    }
+    const ids = [...entries.map(e => e.project), ...reg.projects.map(p => p.id).filter(id => !entries.some(e => e.project === id)).sort()]
+    const out: AdProject[] = []
+    for (const id of ids) {
+      const e = entries.find(x => x.project === id)
+      const project = reg.projects.find(p => p.id === id)
+      const root = project ? reg.repositories.find(r => r.key === project.root) : undefined
+      const p: AdProject = { id, name: null, intent: '', state: e?.state ?? 'none', repository: root && gitea ? gitea.cloneUrl(root.gitea.owner, root.gitea.name) : e?.source ?? null, head: null, because: e?.because ?? [], cluster: e?.because.some(b => b.startsWith('cluster:')) ? planCluster : null, workflows: [], problem: null }
+      const ws = reg.workspaces.find(w => w.project === id && w.id === id) ?? reg.workspaces.find(w => w.project === id)
+      try {
+        if (!project || !ws) throw new Error('not registered here')
+        if (!access) throw new Error('no Gitea access: the published definition cannot be read')
+        const { publishedWorkspace } = await import('./published.ts')
+        const pub = await publishedWorkspace(access, ws, { discovery: true })
+        p.head = pub.source.commit
+        const y = (await pub.readProject().catch(() => ({ project: undefined }))).project as { name?: string; intent?: string } | undefined
+        p.name = y?.name ?? null
+        p.intent = clip(y?.intent)
+        p.workflows = (await pub.workflowSummaries()).list.filter(w => w.id && (w.intake ?? false)).map(w => ({ id: w.id!, name: w.name ?? null, ...(w.shared ? { shared: { id: w.shared.id, revision: w.shared.revision, catalog: w.shared.catalog } } : {}) }))
+      } catch (x) { p.problem = clip((x as Error).message) }
+      out.push(p)
+    }
+    return out
   }
 
   // Workload counts only (no run names, no text): queued and running jobs.
@@ -207,6 +313,13 @@ export class Cluster {
       }
     }
     for (let i = 0; i < members.length; i += COLLECT_CONCURRENCY) await Promise.all(members.slice(i, i + COLLECT_CONCURRENCY).map(one))
+    // An installation that is no longer a peer (wfe peer unlink --remove) is
+    // no longer a member: its entry and those it relayed leave the directory
+    // (double_layer_network p2). A member that only fails to answer stays, stale.
+    for (const [instance, m] of Object.entries(state)) {
+      const by = m.via ?? instance
+      if (!members.some(p => p.instance === by)) { delete state[instance]; notes.push(`directory: ${instance} left with ${by === instance ? 'its peer entry' : `${by}, which relayed it`}`) }
+    }
     writeJson(this.file('members.json'), state)
     writeJson(this.file('collected.json'), { at: this.ms() })
     return { notes }
@@ -257,6 +370,13 @@ export class Cluster {
     }
   }
 
+  // cluster_building p2: every installation's projects as the directory has them.
+  static projectsOf(d: Directory | null): { instance: string; name: string | null; state: DirectoryEntry['state']; via: string | null; view: string | null; fetched: string | null; project: AdProject }[] {
+    const out: ReturnType<typeof Cluster.projectsOf> = []
+    for (const e of d?.entries ?? []) for (const project of e.advertisement?.projects ?? []) out.push({ instance: e.instance, name: e.advertisement?.name ?? null, state: e.state, via: e.via, view: e.advertisement?.view ?? null, fetched: e.fetched, project })
+    return out
+  }
+
   static offersOf(d: Directory | null, q?: string): { instance: string; state: DirectoryEntry['state']; via: string | null; endpoint: string | null; fetched: string | null; offer: Offer }[] {
     const out: ReturnType<typeof Cluster.offersOf> = []
     for (const e of d?.entries ?? []) for (const offer of e.advertisement?.offers ?? []) {
@@ -295,7 +415,7 @@ export class Cluster {
         else if (r.body.instance !== f.instance) confirmed = { ok: false, detail: `${endpoint} is ${r.body.instance}, not ${f.instance}` }
         else {
           const offer = r.body.offers.find(x => x.project === project && x.workflow === workflow)
-          confirmed = offer ? { ok: !offer.problem && offer.requests !== false, detail: offer.problem ?? (offer.requests === false ? 'it no longer accepts requests' : `offered now (${offer.source ? `${offer.source.repository}@${offer.source.commit.slice(0, 10)}` : 'source unknown'}; advertisement ${r.body.revision.slice(0, 19)}…)`), revision: r.body.revision } : { ok: false, detail: `${f.instance} no longer offers ${target}` }
+          confirmed = offer ? { ok: !offer.problem && offer.requests !== false, detail: offer.problem ?? (offer.requests === false ? 'it no longer accepts requests' : `offered now (${offer.source ? `${offer.source.repository}@${offer.source.commit.slice(0, 10)}` : 'source unknown'}${offer.shared ? `; shared ${offer.shared.id} r${offer.shared.revision} of catalog ${offer.shared.catalog.slice(0, 10)}` : ''}; advertisement ${r.body.revision.slice(0, 19)}…)`), revision: r.body.revision } : { ok: false, detail: `${f.instance} no longer offers ${target}` }
         }
       } catch (e) { confirmed = { ok: false, detail: `unavailable: ${(e as Error).name === 'TimeoutError' ? 'no answer' : (e as Error).message}` } }
       const token = peer ? readCredential(this.ctx.area, peer) : null

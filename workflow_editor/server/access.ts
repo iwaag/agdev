@@ -23,11 +23,13 @@ import { inside } from './files.ts'
 import { git, gitBytes } from './git.ts'
 import { repoOfUrl, type GiteaRepo } from './gitea.ts'
 import { withLock } from './lock.ts'
-import { loadRegistry, observe, type Registration, type RepoCategory, type RepoEntry } from './registry.ts'
+import { findRepo, loadRegistry, observe, type Registration, type RepoCategory, type RepoEntry } from './registry.ts'
 import { listRuns, readFrom, readRun, summaryOf, type Source } from './runs.ts'
 import { runSpace } from './runspace.ts'
 import { RequestError, Workspace } from './workspace.ts'
 import { parseProject, parseWorkflow } from './yamlDoc.ts'
+import { type FailureState, type FetchInfo } from '../shared/views/access.ts'
+export { type FailureState, type FetchInfo } from '../shared/views/access.ts'
 
 export const ACCESS_SCHEMA = 'ag.wfe-access.v1'
 
@@ -39,6 +41,8 @@ export interface RepoHost {
   gitEnv(): Promise<Record<string, string>>
   repoById(id: number): Promise<GiteaRepo | null>
   repo(owner: string, name: string): Promise<GiteaRepo | null>
+  // shared_remote p1: the Gitea of another origin (a shared remote), as this host reaches it.
+  remote?(origin: string, owner?: string): RepoHost
 }
 
 export interface AccessContext {
@@ -53,7 +57,6 @@ export interface AccessContext {
   now?: () => Date
 }
 
-export type FailureState = 'absent' | 'inaccessible' | 'uninitialized' | 'fetch-failed'
 const STATUS: Record<FailureState, number> = { absent: 404, inaccessible: 403, uninitialized: 409, 'fetch-failed': 502 }
 
 export class AccessError extends RequestError {
@@ -64,7 +67,6 @@ export class AccessError extends RequestError {
   }
 }
 
-export interface FetchInfo { state: 'fresh' | 'recent' | 'stale'; at: string; error?: string }
 export interface RepoRef {
   key: string | null // registry key (gitea:<id>) when registered
   fullName: string // owner/name on Gitea now
@@ -72,6 +74,7 @@ export interface RepoRef {
   category: RepoCategory
   registered: boolean
   defaultBranch: string
+  url?: string // clone URL, without credentials (shared_remote p1: the server it lives on)
 }
 export interface Revision {
   selector: 'branch' | 'commit' | 'pinned' | 'upstream' | 'worktree'
@@ -115,7 +118,17 @@ const categoryOf = (path: string, fallback?: RepoCategory): RepoCategory =>
 
 // ---- caches -------------------------------------------------------------------------
 
-interface Cached { dir: string; fetch: FetchInfo; repo: GiteaRepo }
+interface Cached { dir: string; fetch: FetchInfo; repo: GiteaRepo; url: string; origin?: string }
+interface At { id?: number; owner: string; name: string; origin?: string }
+// The host of a repository: this Gitea, or the shared remote it lives on (shared_remote p1).
+export function hostAt(ctx: AccessContext, origin?: string, owner?: string): RepoHost {
+  const g = host(ctx)
+  if (!origin) return g
+  if (!g.remote) throw new AccessError('inaccessible', `${origin} is a shared remote, which this host cannot reach`)
+  return g.remote(origin, owner)
+}
+// The cache folder of a repository: by Gitea id (and, on a shared remote, its host).
+const cacheName = (at: At, id?: number) => id !== undefined ? `gitea-${id}${at.origin ? `@${at.origin.replace(/^[a-z+]+:\/\//, '').replace(/[^A-Za-z0-9._-]+/g, '_')}` : ''}.git` : `${at.origin ? `${at.origin.replace(/^[a-z+]+:\/\//, '').replace(/[^A-Za-z0-9._-]+/g, '_')}--` : ''}${at.owner}--${at.name}.git`
 
 const cacheRoot = (ctx: AccessContext) => join(ctx.area, '.local', 'access-cache')
 
@@ -126,24 +139,25 @@ export function host(ctx: AccessContext): RepoHost {
 
 // The current identity of a Gitea repository (by id when known; a rename keeps
 // the id), and its fetched cache.
-async function cached(ctx: AccessContext, at: { id?: number; owner: string; name: string }): Promise<Cached> {
-  const g = host(ctx)
+async function cached(ctx: AccessContext, at: At): Promise<Cached> {
+  const g = hostAt(ctx, at.origin, at.owner)
   // Inside the fetch window a registered repository is read from its cache
   // without asking Gitea anything (improve_wfrun p1: discovery reads every
   // project's workflows and their peers; an API call per read made the
   // intake pass exceed its time). A rename shows on the next fetch.
   const ttl0 = ctx.fetchTtlMs ?? 10_000
   if (at.id !== undefined && !ctx.refresh && ttl0 > 0) {
-    const dir0 = join(cacheRoot(ctx), `gitea-${at.id}.git`)
+    const dir0 = join(cacheRoot(ctx), cacheName(at, at.id))
     const stamp0 = await readFile(join(dir0, 'wfe-access.json'), 'utf8').then(t => JSON.parse(t) as { fetchedAt: string; repo: GiteaRepo }, () => null)
-    if (stamp0?.repo?.id === at.id && Date.now() - Date.parse(stamp0.fetchedAt) < ttl0) return { dir: dir0, repo: stamp0.repo, fetch: { state: 'recent', at: stamp0.fetchedAt } }
+    if (stamp0?.repo?.id === at.id && Date.now() - Date.parse(stamp0.fetchedAt) < ttl0) return { dir: dir0, repo: stamp0.repo, url: g.cloneUrl(stamp0.repo.owner, stamp0.repo.name), origin: at.origin, fetch: { state: 'recent', at: stamp0.fetchedAt } }
   }
   let repo: GiteaRepo | null
   let apiError: string | undefined
   try { repo = at.id !== undefined ? await g.repoById(at.id) : await g.repo(at.owner, at.name) } catch (e) { repo = null; apiError = (e as Error).message }
-  if (repo === null && !apiError) throw new AccessError('absent', `${at.owner}/${at.name}${at.id !== undefined ? ` (Gitea id ${at.id})` : ''} does not exist on Gitea`, { repository: `${at.owner}/${at.name}` })
+  if (repo === null && !apiError) throw new AccessError('absent', `${at.owner}/${at.name}${at.id !== undefined ? ` (Gitea id ${at.id})` : ''} does not exist on ${at.origin ?? 'Gitea'}`, { repository: `${at.owner}/${at.name}` })
   const id = repo?.id ?? at.id
-  const dir = join(cacheRoot(ctx), id !== undefined ? `gitea-${id}.git` : `${at.owner}--${at.name}.git`)
+  const dir = join(cacheRoot(ctx), cacheName(at, id))
+  const urlOf = (r: GiteaRepo) => g.cloneUrl(r.owner, r.name)
   const stampFile = join(dir, 'wfe-access.json')
   await mkdir(cacheRoot(ctx), { recursive: true })
   return withLock(dir, async () => {
@@ -154,18 +168,18 @@ async function cached(ctx: AccessContext, at: { id?: number; owner: string; name
     const stamp = await readFile(stampFile, 'utf8').then(t => JSON.parse(t) as { fetchedAt: string; repo: GiteaRepo }, () => null)
     const ttl = ctx.fetchTtlMs ?? 10_000
     if (stamp && !ctx.refresh && !apiError && Date.now() - Date.parse(stamp.fetchedAt) < ttl && stamp.repo?.id === repo?.id) {
-      return { dir, repo: repo!, fetch: { state: 'recent' as const, at: stamp.fetchedAt } }
+      return { dir, repo: repo!, url: urlOf(repo!), origin: at.origin, fetch: { state: 'recent' as const, at: stamp.fetchedAt } }
     }
     const fail = (error: string): Cached => {
       if (!stamp) throw new AccessError('fetch-failed', `${at.owner}/${at.name} could not be read from Gitea and nothing is cached: ${error}`, { repository: `${at.owner}/${at.name}` })
-      return { dir, repo: repo ?? stamp.repo, fetch: { state: 'stale', at: stamp.fetchedAt, error } }
+      return { dir, repo: repo ?? stamp.repo, url: urlOf(repo ?? stamp.repo), origin: at.origin, fetch: { state: 'stale', at: stamp.fetchedAt, error } }
     }
     if (apiError) return fail(apiError)
     const f = await git(dir, ['fetch', '-q', '--prune', '--', g.cloneUrl(repo!.owner, repo!.name), '+refs/heads/*:refs/heads/*'], { env: await g.gitEnv(), timeoutMs: 180_000 })
     if (f.code !== 0) return fail(f.stderr.trim().split('\n').at(-1) ?? `git fetch exited ${f.code}`)
     const at2 = now(ctx)
     await writeFile(stampFile, `${JSON.stringify({ fetchedAt: at2, repo })}\n`)
-    return { dir, repo: repo!, fetch: { state: 'fresh' as const, at: at2 } }
+    return { dir, repo: repo!, url: urlOf(repo!), origin: at.origin, fetch: { state: 'fresh' as const, at: at2 } }
   }, { what: `access cache ${at.owner}/${at.name}`, timeoutMs: 240_000 })
 }
 
@@ -178,24 +192,24 @@ export async function invalidate(ctx: AccessContext, project: string): Promise<s
   const p = reg.projects.find(x => x.id === project)
   const entry = p && reg.repositories.find(r => r.key === p.root)
   if (!entry) return []
-  const ids = new Set<number>([entry.gitea.id])
-  const rootDir = join(cacheRoot(ctx), `gitea-${entry.gitea.id}.git`)
+  const dirs = new Map<string, string>([[entry.key, cacheName(entry.gitea, entry.gitea.id)]])
+  const rootDir = join(cacheRoot(ctx), cacheName(entry.gitea, entry.gitea.id))
   const branch = await readFile(join(rootDir, 'wfe-access.json'), 'utf8').then(t => (JSON.parse(t) as { repo?: GiteaRepo }).repo?.defaultBranch, () => undefined)
   const mods = branch ? await git(rootDir, ['show', `refs/heads/${branch}:.gitmodules`]) : { code: 1, stdout: '' }
-  const giteaUrl = ctx.gitea?.url
+  const giteaUrl = entry.gitea.origin ?? ctx.gitea?.url
   for (const m of mods.code === 0 && giteaUrl ? gitmodules(mods.stdout) : []) {
     const at = repoOfUrl(m.url, { giteaUrl: giteaUrl!, owner: entry.gitea.owner, name: entry.gitea.name })
-    const hit = at && reg.repositories.find(r => r.gitea.owner === at.owner && r.gitea.name === at.name)
-    if (hit) ids.add(hit.gitea.id)
+    const hit = at && findRepo(reg.repositories, at.owner, at.name, entry.gitea.origin)
+    if (hit) dirs.set(hit.key, cacheName(hit.gitea, hit.gitea.id))
   }
   const out: string[] = []
-  for (const id of ids) {
-    const dir = join(cacheRoot(ctx), `gitea-${id}.git`)
+  for (const [key, name] of dirs) {
+    const dir = join(cacheRoot(ctx), name)
     const stampFile = join(dir, 'wfe-access.json')
     const stamp = await readFile(stampFile, 'utf8').then(t => JSON.parse(t) as { fetchedAt: string }, () => null)
     if (!stamp) continue
-    await withLock(dir, () => writeFile(stampFile, `${JSON.stringify({ ...stamp, fetchedAt: new Date(0).toISOString() })}\n`), { what: `access cache gitea:${id}` })
-    out.push(`gitea:${id}`)
+    await withLock(dir, () => writeFile(stampFile, `${JSON.stringify({ ...stamp, fetchedAt: new Date(0).toISOString() })}\n`), { what: `access cache ${key}` })
+    out.push(key)
   }
   return out
 }
@@ -219,7 +233,7 @@ interface Located {
   chain: { path: string; repository: string; pinned: string; commit: string }[]
 }
 
-interface Start { project: string; entry?: RepoEntry; at: { id?: number; owner: string; name: string }; category: RepoCategory }
+interface Start { project: string; entry?: RepoEntry; at: At; category: RepoCategory }
 
 // A project id, or `repo:<owner>/<name>` / `gitea:<id>` for a registered repository.
 async function start(ctx: AccessContext, target: string): Promise<Start> {
@@ -237,13 +251,13 @@ async function start(ctx: AccessContext, target: string): Promise<Start> {
     entry = reg.repositories.find(r => r.key === p.root)
   }
   if (!entry) throw new AccessError('absent', `the root repository of ${target} is not registered`)
-  const retired = retiredById(boundary, entry.gitea.id)
+  const retired = entry.gitea.origin ? undefined : retiredById(boundary, entry.gitea.id)
   if (retired) throw new AccessError('inaccessible', `${entry.gitea.owner}/${entry.gitea.name} is a retired repository (${retired.why})`)
   return { project: target, entry, at: entry.gitea, category: entry.category }
 }
 
 function repoRef(c: Cached, path: string, registered: RepoEntry | undefined, fallback?: RepoCategory): RepoRef {
-  return { key: registered?.key ?? null, fullName: c.repo.fullName, path, category: registered && path === '.' ? registered.category : categoryOf(path, registered?.category ?? fallback), registered: !!registered, defaultBranch: c.repo.defaultBranch }
+  return { key: registered?.key ?? null, fullName: c.repo.fullName, path, category: registered && path === '.' ? registered.category : categoryOf(path, registered?.category ?? fallback), registered: !!registered, defaultBranch: c.repo.defaultBranch, url: c.url }
 }
 
 export async function locate(ctx: AccessContext, target: string, rawPath: string, opts: ReadOptions = {}): Promise<Located> {
@@ -263,6 +277,7 @@ export async function locate(ctx: AccessContext, target: string, rawPath: string
     fetch: root.fetch, chain: [],
   }
   let mount = '.'
+  let origin = root.origin // shared_remote p1: relative submodule URLs resolve on the server of their owner
   for (let depth = 0; cur.inner && depth < 8; depth++) {
     const mods = await git(cur.dir, ['show', `${cur.commit}:.gitmodules`])
     const subs = mods.code === 0 ? gitmodules(mods.stdout) : []
@@ -273,12 +288,12 @@ export async function locate(ctx: AccessContext, target: string, rawPath: string
     const link = /^160000 commit ([0-9a-f]+)\t/.exec(tree.stdout)?.[1]
     if (!link) throw new AccessError('absent', `${here} is in .gitmodules of ${cur.repository.fullName} but has no gitlink at ${cur.commit.slice(0, 10)}`)
     const [owner, name] = cur.repository.fullName.split('/')
-    const at = repoOfUrl(sm.url, { giteaUrl: host(ctx).url, owner, name })
-    if (!at) throw new AccessError('inaccessible', `${here} is ${sm.url}, which is not a repository of this Gitea; its content cannot be read here`, { path: here, url: sm.url, pinned: link })
-    const retired = retiredByName(boundary, at.owner, at.name)
+    const at = repoOfUrl(sm.url, { giteaUrl: origin ?? host(ctx).url, owner, name })
+    if (!at) throw new AccessError('inaccessible', `${here} is ${sm.url}, which is not a repository of ${origin ?? 'this Gitea'}; its content cannot be read here`, { path: here, url: sm.url, pinned: link })
+    const retired = origin ? undefined : retiredByName(boundary, at.owner, at.name)
     if (retired) throw new AccessError('inaccessible', `${here} is the retired repository ${at.owner}/${at.name} (${retired.why})`)
-    const entry = reg.repositories.find(r => r.gitea.owner === at.owner && r.gitea.name === at.name)
-    const sub = await cached(ctx, { id: entry?.gitea.id, ...at })
+    const entry = findRepo(reg.repositories, at.owner, at.name, origin)
+    const sub = await cached(ctx, { id: entry?.gitea.id, ...at, ...(origin ? { origin } : {}) })
     const upstream = opts.upstream && depth === 0
     let subCommit = link
     if (upstream) {
@@ -296,6 +311,7 @@ export async function locate(ctx: AccessContext, target: string, rawPath: string
       chain: [...cur.chain, { path: here, repository: sub.repo.fullName, pinned: link, commit: subCommit }],
     }
     mount = here
+    origin = sub.origin
   }
   if (opts.require) {
     const req = await git(cur.dir, ['rev-parse', '--verify', '-q', `${opts.require}^{commit}`])
@@ -513,8 +529,8 @@ export async function search(ctx: AccessContext, target: string, pattern: string
 
 // The committed text of one file of a project at its default branch, as an
 // execution host reads a guide of another project (contract.md, *Execution*).
-export async function committedText(ctx: AccessContext, project: string, path: string): Promise<{ text: string; sha256: string; commit: string; repository: string }> {
-  const r = await read(ctx, project, path, { maxBytes: LIMITS.read.max })
+export async function committedText(ctx: AccessContext, project: string, path: string, rev?: string): Promise<{ text: string; sha256: string; commit: string; repository: string }> {
+  const r = await read(ctx, project, path, { maxBytes: LIMITS.read.max, ...(rev ? { rev } : {}) })
   if (r.binary || r.text === undefined) throw new RequestError(409, `${project}:${path} is not text`)
   if (r.truncated) throw new RequestError(409, `${project}:${path} is larger than ${LIMITS.read.max} bytes`)
   if (r.provenance.fetch?.state === 'stale') throw new AccessError('fetch-failed', `${project}:${path} could not be refreshed from Gitea (${r.provenance.fetch.error}); its cache dates from ${r.provenance.fetch.at}`)
@@ -533,6 +549,9 @@ export interface WorkflowView {
   nodes?: { id: string; type: string; name?: string; delegate?: { project?: string; workflow?: string } }[]
   execution?: Workflow['execution']
   intake?: boolean
+  serves?: import('../shared/model.ts').Serves // workflow_oriented p1
+  shared?: { id: string; revision: number; scope?: string } // a shared workflow the project has (file shared:<id>)
+  ready?: boolean
   problem?: string
 }
 export interface SubmoduleView {
@@ -566,7 +585,7 @@ function workflowView(file: string, text: string): WorkflowView {
     file, id: w.id, name: w.name, intent: w.intent, documentation: w.documentation.policy,
     repositories: Object.fromEntries(Object.entries(w.repositories).map(([k, b]) => [k, { path: b.path, access: b.access, ...(b.integrate ? { integrate: b.integrate } : {}) }])),
     nodes: Object.entries(w.nodes).map(([id, n]) => ({ id, type: n.type, ...(n.name ? { name: n.name } : {}), ...(n.type === 'delegate' ? { delegate: { project: n.project, workflow: n.workflow } } : {}) })),
-    execution: w.execution, intake: acceptsRequests(w),
+    execution: w.execution, intake: acceptsRequests(w), ...(w.serves?.when ? { serves: w.serves } : {}),
   }
 }
 
@@ -634,12 +653,29 @@ export async function show(ctx: AccessContext, target: string, opts: ReadOptions
       view.workflows = await Promise.all(files.map(async f => workflowView(f.path.split('/').pop()!, (await git(wl.dir, ['cat-file', 'blob', f.object])).stdout)))
     }
   } catch (e) { view.workflowsProblem = (e as Error).message }
+  // workflow_oriented p1: at the published head, the rows of `wfe workflows` (readiness, and
+  // the shared workflows the project has, which are not files of its own).
+  if (!opts.rev && !opts.source) {
+    const reg = (await loadRegistry(ctx.registryFile)).workspaces.find(w => w.project === target)
+    if (reg) {
+      try {
+        const { projectChoice } = await import('./workflowChoice.ts')
+        const pc = await projectChoice(ctx, reg)
+        for (const r of pc.workflows) {
+          const own = view.workflows.find(v => v.id && v.id === r.id && r.own)
+          if (own) { own.ready = r.ready; continue }
+          if (!r.own) view.workflows.push({ file: r.file, ...(r.id ? { id: r.id } : {}), ...(r.name ? { name: r.name } : {}), intake: r.requests, ready: r.ready, ...(r.serves ? { serves: r.serves } : {}), ...(r.shared ? { shared: r.shared } : {}), ...(r.problem ? { problem: r.problem } : {}) })
+        }
+      } catch (e) { view.workflowsProblem = `${view.workflowsProblem ? `${view.workflowsProblem}; ` : ''}shared workflows: ${(e as Error).message}` }
+    }
+  }
   return view
 }
 
 export interface ProjectListItem {
   id: string
   root: { key: string; fullName: string }
+  remote?: { url: string; branch: string } // shared_remote p1: the root is used in place on another Gitea
   name?: string
   intent?: string
   devdocs?: string
@@ -674,9 +710,10 @@ export async function list(ctx: AccessContext): Promise<ProjectList> {
       if (parsed?.ok) { item.name = parsed.model.name; item.intent = parsed.model.intent; item.devdocs = parsed.model.devdocs } else item.problem = y.code !== 0 ? 'no project.yaml' : `project.yaml: ${parsed && !parsed.ok ? parsed.problem.message : 'unreadable'}`
       const mods = await git(l.dir, ['show', `${l.commit}:.gitmodules`])
       const [owner, name] = l.repository.fullName.split('/')
+      if (entry.gitea.origin) item.remote = { url: l.repository.url ?? '', branch: l.repository.defaultBranch }
       for (const m of mods.code === 0 ? gitmodules(mods.stdout) : []) {
-        const at = repoOfUrl(m.url, { giteaUrl: host(ctx).url, owner, name })
-        const hit = at && reg.repositories.find(r => r.gitea.owner === at.owner && r.gitea.name === at.name)
+        const at = repoOfUrl(m.url, { giteaUrl: entry.gitea.origin ?? host(ctx).url, owner, name })
+        const hit = at && findRepo(reg.repositories, at.owner, at.name, entry.gitea.origin)
         const path = normalizeRepoPath(m.path) ?? m.path
         item.uses.push({ path, repository: at ? `${at.owner}/${at.name}` : null })
         if (hit) usedBy.set(hit.key, [...(usedBy.get(hit.key) ?? []), { project: p.id, path }])

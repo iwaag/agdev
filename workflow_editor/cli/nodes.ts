@@ -4,7 +4,7 @@
 // draft of a run's definition.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { EXAMPLES, TEMPLATE_TYPES, type NodeTemplate, type TemplateContent } from '../shared/nodeCatalog.ts'
+import { EXAMPLES, provenanceLine, sourceLine, TEMPLATE_TYPES, type NodeTemplate, type TemplateContent } from '../shared/nodeCatalog.ts'
 import { APPEARANCE_COLORS, APPEARANCE_ICONS } from '../shared/model.ts'
 import type { Workspace } from '../server/workspace.ts'
 
@@ -43,6 +43,36 @@ decides whether and where an activity becomes a node.
                              add it as your own template, to edit
   instantiate <template> (--workflow <workflow> | --file <path>) [--run <run>]
              [--id <node id>] [--bind <binding key>]… [--after <node>]… [--before <node>]…
+             [--expect <key>[:<strength>[:<note>]]]…   a tag added to the node (e.g.
+                             --expect conditional::<the condition>); the template's own
+                             entry of that key is replaced
+  policy [set --file <path> --expect-revision <n> [--braindump <path> --at <its commit> --passage-file <f> [--note <text>]] [--by <name>]]
+                             the owner's instruction on using these templates
+                             (use_braindump_more p3): when a matching template becomes a
+                             node, how missed work is recorded, when a placeholder is
+                             resolved. Every new run is given it with the templates, an
+                             authoring session as context; --expect-revision 0 when there
+                             is none. A braindump passage it was written from is its ground
+  tags [set <key> --expect-revision <n> [--label <text>] [--about use|audience|delivery|descriptive] (--meaning <text> | --meaning-file <f>) [--by <name>]]
+                             the tags a node can carry and what each means (use_braindump_more
+                             p4): WFE's documented keys at their default wording (revision 0)
+                             or the owner's adopted wording, and the owner's own descriptive
+                             keys. A run is given them pinned with the policy. For a control
+                             key (conditional) the wording says when to use it; WFE's
+                             execution contract stays after it. Adopting from a braindump:
+                             wfe catalog nodes; set is a manual edit, checked against the
+                             revision you read (0 for a key with no adopted wording)
+  provider [cluster|area] [--preview] [--expect-area-sha256 <h>] [--by <name>]
+                             a child installation (bd-to-wfnode p2): read the parent's
+                             templates from the cluster's catalog, read-only
+                             (catalog.json "nodes": "cluster"), or its area file again.
+                             Without an argument: which provider is used
+  import --expect-generation <n> [--expect-head <catalog commit>] [--no-switch] [--by <name>]
+                             move <area>/node-catalog.json into the catalog repository
+                             (bd-to-wfnode p1): one commit when the catalog has none,
+                             nothing when it already holds the same records, refused
+                             when the two differ; then the readback is compared and the
+                             reader switched (catalog.json "nodes": "catalog")
 
 Fields of a template:
   name         the card label of nodes made from it
@@ -89,13 +119,25 @@ A node made from a template keeps no link to the catalog: its provenance is
 outside both approval digests and the compiled graph; its type, name,
 description and repositories are ordinary definition content.
 
-The catalog is <area>/node-catalog.json, beside the registry. A file that
-cannot be read is reported and never replaced with defaults.`
+Where it is: <area>/node-catalog.json, beside the registry, or (bd-to-wfnode
+p1, catalog.json "nodes": "catalog") node-catalog.json at the root of the
+owner's catalog repository, where every change is one commit. A file that
+cannot be read is reported and never replaced with defaults. In the catalog a
+template also records its grounds: the braindump passages adopted for its
+revisions (wfe catalog nodes, the braindump's card on the Catalog page).
+On a child with "nodes": "cluster" (bd-to-wfnode p2) the templates are the
+parent's, read at one commit of the cluster's catalog without their grounds;
+create, update, delete, example and import are refused there, and
+instantiate stays a local edit.`
 
+// bd-to-wfnode p2: the cluster provider's refresh state, under the commit used.
+export const refreshLine = (f: import('../server/nodeCatalog.ts').ClusterRefresh | undefined) => !f ? '' : `${f.stale ? 'STALE: the parent could not be reached; serving the last validated revision' : 'current'}${f.validatedAt ? ` (validated ${f.validatedAt})` : ''}; last refresh attempt ${f.attempt.at} ${f.attempt.ok ? `ok${f.attempt.head ? ` at ${f.attempt.head.slice(0, 12)}` : ''}` : `failed: ${f.attempt.problem}`}${f.edit ? `\nRead-only here: edit and adopt on the parent, ${f.edit}` : ''}\n`
 const line = (t: Pick<NodeTemplate, 'id' | 'revision' | 'type' | 'name' | 'expectation'>) => `  ${t.id.padEnd(24)} r${String(t.revision).padEnd(3)} ${t.type.padEnd(6)} ${t.name}\n      expects: ${t.expectation.split('\n').join('\n               ')}`
-export const full = (t: Pick<NodeTemplate, 'id' | 'revision' | 'type' | 'name' | 'expectation' | 'description' | 'appearance' | 'expectations' | 'example' | 'knowledge'> & Partial<Pick<NodeTemplate, 'updated' | 'by'>>) => [
+export const full = (t: Pick<NodeTemplate, 'id' | 'revision' | 'type' | 'name' | 'expectation' | 'description' | 'appearance' | 'expectations' | 'example' | 'knowledge'> & Partial<Pick<NodeTemplate, 'updated' | 'by' | 'grounds' | 'origin'>>) => [
   `${t.id} (revision ${t.revision}) — ${t.name}, type ${t.type}${t.appearance ? `, icon ${t.appearance.icon || '(type)'} color ${t.appearance.color || '(type)'}` : ''}`,
   ...(t.updated ? [`changed ${t.updated}${t.by ? ` by ${t.by}` : ''}`] : []),
+  ...(t.updated && t.by ? [provenanceLine(t as NodeTemplate)] : []),
+  ...(t.grounds?.length ? ['', 'Grounds (braindump passages adopted for its revisions):', ...t.grounds.map(g => `  r${g.revision} ${g.kind} from ${g.braindump}@${g.commit.slice(0, 7)} — proposed by ${g.proposer}, adopted by ${g.adopter} ${g.at.slice(0, 16)}Z (${g.proposal})${g.replaced ? `; replaced at r${g.replaced.revision}` : ''}`)] : []),
   '', 'Expectation (for the workflow designer):', ...t.expectation.split('\n').map(l => `  ${l}`),
   '', 'Description (for the agent performing it; copied into the node):', ...t.description.split('\n').map(l => `  ${l}`),
   ...(t.example ? ['', 'Starts as an example: a model for concrete work, specialized in a run.'] : []),
@@ -104,7 +146,7 @@ export const full = (t: Pick<NodeTemplate, 'id' | 'revision' | 'type' | 'name' |
 ].join('\n')
 
 export async function nodesCommand(c: NodesCli): Promise<number> {
-  const { addExample, createTemplate, deleteTemplate, instantiateIntoWorkflow, instantiateText, readCatalog, templateIn, updateTemplate } = await import('../server/nodeCatalog.ts')
+  const { addExample, createTemplate, deleteTemplate, importAreaCatalog, instantiateIntoWorkflow, instantiateText, readCatalog, templateIn, updateTemplate } = await import('../server/nodeCatalog.ts')
   const [sub, arg] = c.positional
   const text = (k: string) => { const f = c.opt(`${k}-file`); return f !== undefined ? readFileSync(resolve(f), 'utf8') : c.opt(k) }
   const by = () => { const b = c.opt('by') ?? c.by(); if (!b?.trim()) throw c.usage('--by <name> is required: who makes the change'); return b }
@@ -136,20 +178,23 @@ export async function nodesCommand(c: NodesCli): Promise<number> {
   const exampleOf = (base?: boolean) => ((c.flag('example') || base) && !c.flag('no-example') ? { example: true } : {})
   const live = async () => {
     const r = await readCatalog(c.area())
-    if (r.state !== 'ok') throw c.refused(`the node catalog is unavailable: ${r.problem}`)
+    if (r.state !== 'ok') throw c.refused(`the node catalog is unavailable: ${r.problem}${r.refresh ? `\n${refreshLine(r.refresh)}` : ''}`)
     return r
   }
+  // A template that is not there (or was retired) is a refusal, not a crash.
+  const pick = (cat: Parameters<typeof templateIn>[0], id: string) => { try { return templateIn(cat, id) } catch (e) { throw c.refused((e as Error).message) } }
   switch (sub ?? 'list') {
     case 'help': console.log(NODES_HELP); return 0
     case 'list': {
       const r = await live()
       const head = r.initializedNow ? `Created ${r.file} with the presets present and cleanup as your templates.\n` : ''
-      c.out(r.catalog.templates.length ? `${head}${r.catalog.templates.map(line).join('\n')}` : `${head}The catalog has no templates (${r.file}). Add one with wfe nodes create, or an example (wfe nodes example).`, { state: r.state, file: r.file, generation: r.catalog.generation, templates: r.catalog.templates })
+      const where = `${r.file}, generation ${r.catalog.generation}${r.source.kind === 'area' ? '' : ` at ${sourceLine(r.source)}`}\n${refreshLine(r.refresh)}`
+      c.out(r.catalog.templates.length ? `${head}${where}${r.catalog.templates.map(line).join('\n')}` : `${head}The catalog has no templates (${r.file}). Add one with wfe nodes create, or an example (wfe nodes example).`, { state: r.state, file: r.file, source: r.source, ...(r.refresh ? { refresh: r.refresh } : {}), generation: r.catalog.generation, templates: r.catalog.templates })
       return 0
     }
     case 'show': {
       if (!arg) throw c.usage('show <id>')
-      const t = templateIn((await live()).catalog, arg)
+      const t = pick((await live()).catalog, arg)
       c.out(full(t), t)
       return 0
     }
@@ -161,7 +206,7 @@ export async function nodesCommand(c: NodesCli): Promise<number> {
     }
     case 'update': {
       if (!arg) throw c.usage('update <id> --expect-revision <n> …')
-      const cur = templateIn((await live()).catalog, arg)
+      const cur = pick((await live()).catalog, arg)
       const r = await updateTemplate(c.area(), arg, { name: c.opt('name') ?? cur.name, type: c.opt('type') ?? cur.type, description: text('description') ?? cur.description, expectation: text('expectation') ?? cur.expectation, ...appearance(cur.appearance), ...target(cur.target), ...expects(cur.expectations), ...exampleOf(cur.example), ...knowledgeOf(cur.knowledge) }, rev(), by())
       c.out(r.changed ? `Template ${arg} is now revision ${r.template.revision}.` : `Nothing changed; template ${arg} stays at revision ${r.template.revision}.`, { ok: true, changed: r.changed, template: r.template })
       return 0
@@ -183,10 +228,15 @@ export async function nodesCommand(c: NodesCli): Promise<number> {
     }
     case 'instantiate': {
       if (!arg) throw c.usage('instantiate <template> (--workflow <wf> | --file <path>) …')
-      const o = { id: c.opt('id'), repositories: c.opts('bind'), after: c.opts('after'), before: c.opts('before') }
+      const expect = c.opts('expect').map(v => { const [key, strength, ...note] = v.split(':'); return { key, ...(strength ? { strength } : {}), ...(note.join(':') ? { note: note.join(':') } : {}) } })
+      const o = { id: c.opt('id'), repositories: c.opts('bind'), after: c.opts('after'), before: c.opts('before'), ...(expect.length ? { expect } : {}) }
       const wf = c.opt('workflow'), file = c.opt('file'), runArg = c.opt('run')
       if (!!wf === !!file) throw c.usage('instantiate takes --workflow <workflow> or --file <path>')
       let template: Parameters<typeof instantiateText>[1]
+      // use_braindump_more p4: a tag is read against the vocabulary in force (the run's, or
+      // the live catalog's); a key outside it is kept, and said so.
+      let vocabulary: import('../shared/expectations.ts').Vocabulary | undefined
+      const unknownNote = () => { const u = expect.filter(x => vocabulary && !(x.key in vocabulary)).map(x => x.key); return u.length ? ` Note: ${u.join(', ')} ${u.length === 1 ? 'is' : 'are'} not in the ${runArg ? "run's" : "catalog's"} tag vocabulary (wfe nodes tags): kept with ${u.length === 1 ? 'its' : 'their'} note, and nothing executes ${u.length === 1 ? 'it' : 'them'}.` : '' }
       if (runArg) {
         const ws = await c.workspace()
         const { resolveRef, runCatalog } = await import('../server/runs.ts')
@@ -195,18 +245,80 @@ export async function nodesCommand(c: NodesCli): Promise<number> {
         const t = rc.snapshot.templates.find(x => x.id === arg)
         if (!t) throw c.refused(`run ${runArg}'s catalog snapshot has no template "${arg}" (wfe run nodes ${runArg})`)
         template = t
-      } else template = templateIn((await live()).catalog, arg)
+        vocabulary = (await import('../shared/nodeCatalog.ts')).snapshotVocabulary(rc.snapshot)
+      } else { const cat = (await live()).catalog; template = pick(cat, arg); vocabulary = (await import('../shared/nodeCatalog.ts')).catalogVocabulary(cat) }
       if (file) {
         const path = resolve(file)
         const r = instantiateText(readFileSync(path, 'utf8'), template, o)
         writeFileSync(path, r.text)
-        c.out(`Added node ${r.node} from template ${arg} (revision ${template.revision}) to ${file}.`, { ok: true, node: r.node, file: path, template: { id: arg, revision: template.revision } })
+        c.out(`Added node ${r.node} from template ${arg} (revision ${template.revision}) to ${file}.${unknownNote()}`, { ok: true, node: r.node, file: path, template: { id: arg, revision: template.revision } })
         return 0
       }
       if (runArg) throw c.usage('--run takes the template from a run; it goes into a draft --file of that run\'s definition, not into a project workflow')
       const ws = await c.workspace()
       const r = await instantiateIntoWorkflow(c.area(), ws, await c.workflowFile(ws, wf!), arg, o)
-      c.out(`Added node ${r.node} from template ${arg} (revision ${r.template.revision}) to devdocs/workflows/${r.file}. Saved, not committed.`, { ok: true, node: r.node, file: r.file, template: { id: arg, revision: r.template.revision } })
+      c.out(`Added node ${r.node} from template ${arg} (revision ${r.template.revision}) to devdocs/workflows/${r.file}. Saved, not committed.${unknownNote()}`, { ok: true, node: r.node, file: r.file, template: { id: arg, revision: r.template.revision } })
+      return 0
+    }
+    case 'import': {
+      const g = Number(c.opt('expect-generation'))
+      if (!Number.isInteger(g) || g < 1) throw c.usage('import --expect-generation <n>: the area catalog\'s generation you inventoried')
+      const r = await importAreaCatalog(c.area(), { expectGeneration: g, expectHead: c.opt('expect-head'), by: by(), switchReader: !c.flag('no-switch') })
+      c.out(r.message, r)
+      return 0
+    }
+    case 'policy': {
+      const r = await live()
+      const p = r.catalog.policy
+      if (arg !== 'set') {
+        c.out(p ? [`Node policy revision ${p.revision}, by ${p.by} on ${p.updated}${r.source.kind === 'area' ? '' : ` (${sourceLine(r.source)})`}:`, '', p.text.trim(), ...(p.grounds?.length ? ['', 'Grounds:', ...p.grounds.map(g => `  r${g.revision} from ${g.braindump}@${g.commit.slice(0, 7)}, ${g.proposal ? `proposed by ${g.proposer} (${g.proposal}), adopted by ${g.adopter}` : `by ${g.by}`} ${g.at.slice(0, 16)}Z${g.replaced ? `; replaced at r${g.replaced.revision}` : ''}${g.note ? ` (${g.note})` : ''}`)] : [])].join('\n') : 'The node catalog has no policy: runs are given the general meaning of the templates.', { policy: p ?? null, source: r.source })
+        return 0
+      }
+      const file = c.opt('file')
+      if (!file) throw c.usage('policy set --file <path> --expect-revision <n>')
+      const er = Number(c.opt('expect-revision'))
+      if (!Number.isInteger(er) || er < 0) throw c.usage('--expect-revision <n> is required: the policy revision you read (0 when there is none)')
+      const bd = c.opt('braindump')
+      const ground = bd ? { braindump: bd, commit: c.opt('at') ?? '', passage: readFileSync(resolve(c.opt('passage-file') ?? ''), 'utf8'), note: c.opt('note') } : undefined
+      const { setPolicy } = await import('../server/nodeCatalog.ts')
+      const res = await setPolicy(c.area(), { text: readFileSync(resolve(file), 'utf8'), expectRevision: er, by: by(), ground })
+      c.out(res.changed ? `The node policy is now revision ${res.catalog.policy!.revision}.` : `Nothing changed; the node policy stays at revision ${res.catalog.policy?.revision}.`, { ok: true, changed: res.changed, policy: res.catalog.policy })
+      return 0
+    }
+    case 'tags': {
+      const r = await live()
+      const { catalogVocabulary } = await import('../shared/nodeCatalog.ts')
+      const { controlContract, isBuiltinKey } = await import('../shared/expectations.ts')
+      const v = catalogVocabulary(r.catalog)
+      if (arg !== 'set') {
+        const rec = (k: string) => r.catalog.tags?.find(t => t.key === k)
+        c.out([`Tags of ${r.file}${r.source.kind === 'area' ? '' : ` at ${sourceLine(r.source)}`}:`, ...Object.entries(v).map(([k, x]) => {
+          const t = rec(k)
+          return [`  ${k.padEnd(14)} r${String(x.revision ?? 0).padEnd(3)} ${x.about.padEnd(11)} ${x.label}${t ? ` — adopted wording by ${t.by} ${t.updated.slice(0, 10)}` : isBuiltinKey(k) ? " — WFE's default wording" : ''}`,
+            `      ${(t?.meaning ?? x.meaning).split('\n').join(' ')}`,
+            ...(controlContract(k) ? [`      WFE's execution contract (fixed): ${controlContract(k)}`] : []),
+            ...(t?.grounds ?? []).map(g => `      ground r${g.revision} from ${g.braindump}@${g.commit.slice(0, 7)}${g.proposer ? ` — proposed by ${g.proposer}, adopted by ${g.adopter}` : ` — by ${g.by}`} ${g.at.slice(0, 16)}Z${g.replaced ? `; replaced at r${g.replaced.revision}` : ''}`)].join('\n')
+        })].join('\n'), { vocabulary: v, tags: r.catalog.tags ?? [], source: r.source })
+        return 0
+      }
+      const key = c.positional[2]
+      if (!key) throw c.usage('tags set <key> --expect-revision <n> --meaning <text>')
+      const er = Number(c.opt('expect-revision'))
+      if (!Number.isInteger(er) || er < 0) throw c.usage('--expect-revision <n> is required: the tag revision you read (wfe nodes tags; 0 for a key with no adopted wording)')
+      const cur = r.catalog.tags?.find(t => t.key === key)
+      const { builtinWording } = await import('../shared/expectations.ts')
+      const meaning = text('meaning') ?? cur?.meaning ?? builtinWording(key) ?? ''
+      const { setTag } = await import('../server/nodeCatalog.ts')
+      const res = await setTag(c.area(), { key, content: { label: c.opt('label') ?? cur?.label ?? v[key]?.label ?? key, about: c.opt('about') ?? cur?.about ?? v[key]?.about ?? 'descriptive', meaning }, expectRevision: er, by: by() })
+      c.out(res.changed ? `Tag ${key} is now revision ${res.tag.revision}.` : `Nothing changed; tag ${key} stays at revision ${res.tag.revision}.`, { ok: true, changed: res.changed, tag: res.tag })
+      return 0
+    }
+    case 'provider': {
+      const { nodeProvider, setNodeProvider } = await import('../server/nodeCatalog.ts')
+      if (!arg) { c.out(`This installation reads its node templates from: ${await nodeProvider(c.area())}`, { provider: await nodeProvider(c.area()) }); return 0 }
+      if (arg !== 'cluster' && arg !== 'area') throw c.usage('provider [cluster|area] [--preview] [--expect-area-sha256 <h>] [--by <name>]')
+      const r = await setNodeProvider(c.area(), arg, { preview: c.flag('preview'), expectAreaSha256: c.opt('expect-area-sha256'), by: by() })
+      c.out([r.message, ...(r.preview ? r.preview.compared.map(x => `  ${x.id.padEnd(16)} here ${x.here === null ? '-' : `r${x.here}`}  parent ${x.there === null ? '-' : `r${x.there}`}${x.same ? '  same' : ''}`) : [])].join('\n'), r)
       return 0
     }
     default: throw c.usage(`no subcommand "${sub}"`)

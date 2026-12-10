@@ -2,12 +2,16 @@
 
 This area: {{AREA}}
 
-1. Start the editor in a terminal and keep it running (restart it after the
-   editor is updated):
+1. Start the editor service in a terminal and keep it running (restart it
+   after the editor is updated):
 
        {{SERVE}}
 
-   Then open {{URL}} in a browser.
+   It answers the API at {{URL}}api/. The browser page is a separate project
+   (the editor-page role, agdevgui): an installation serves it at its web
+   origin's /wfe/; here, run that project's dev server with
+   WFE_ORIGIN={{URL}} and open what it prints. The CLI does everything the page
+   does.
 2. Open this folder in VS Code and start the IDE agent with this folder as
    its working directory. It reads `AGENTS.md`; Claude Code reaches it
    through `CLAUDE.md`.

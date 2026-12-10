@@ -17,12 +17,16 @@ const COMMON = `Common options: --by <name> (outside an attempt: who records), -
   directory). <run> is <workflow>/<run-id>; <rv> is a round (rv1, rv2, …).`
 
 export const REVIEW_HELP: Record<string, string> = {
-  prepare: `wfe review prepare <run> <node> --summary <text> --subject <ref>… [--reviewer <person>]
+  prepare: `wfe review prepare <run> <node> --summary <text> --subject <ref>… [--reviewer <person>] [--draft <file>]… [--trial <project>]
 
 Hands completed work to a person's review on a review node (type: review)
 that is ready (its predecessors are completed) or running. Your own work
 is done after this: end the attempt. Nothing waits in a process; the person
 starts the review with one button, later.
+  --draft    (workflow_oriented p3) a draft file this round presents, recorded by hash (and the id it names)
+  --trial    (workflow_oriented p3 ex2) the project where the presented workflow is tried: after the approval
+             the service writes that project's reference to it (wfe workflow shared refer), for it only
+             (a path in the run's copy); make-workflow's put is accepted only for that text
   --subject  each presentation the person looks at, frozen now by its
              manifest revision (a later presentation never replaces it):
                p1                      this run's presentation
@@ -52,7 +56,7 @@ The person's Start review: records the request, starts every subject through
 its owning run (an instance already serving is reused) and waits until each
 answered or failed. Repeating it while it starts records nothing more. A
 start is not a view and not an approval.`,
-  approve: `wfe review approve <run> <rv> [--feedback <text>] [--synthetic]
+  approve: `wfe review approve <run> <rv> [--feedback <text>] [--because instruction:<i>|answer:<q>] [--synthetic]
 
 Records the person's approval of exactly the round's frozen revisions, then
 stops what the review used (verified; a failed stop is retried and never
@@ -64,12 +68,18 @@ permission to run, revise, deploy or integrate anything.
                nobody's real review; shown as such everywhere.
 An agent's own assessment is never recorded as the person's: from an
 attempt it is refused unless --because names the person's own words
-(answer:<q> or instruction:<i>).`,
-  'request-changes': `wfe review request-changes <run> <rv> --feedback <text> [--synthetic]
+(answer:<q> or instruction:<i>). Relayed that way (the person accepted the
+presented work in the conversation instead of starting the review), it is
+recorded without a Start review, while the round awaits it.`,
+  'request-changes': `wfe review request-changes <run> <rv> --feedback <text> [--because instruction:<i>|answer:<q>] [--synthetic]
 
 Records the person's feedback and closes the round. The run stays open: its
 responsible agent is continued, takes the changes up, appends work and a new
-review node. What the review started is handed to that agent.`,
+review node. What the review started is handed to that agent.
+From an attempt it relays the person's words and needs --because: an
+instruction that reached the run while the round awaited review (the person
+spoke about the work instead of reviewing it; wfe run help ack), or their
+answer to a question.`,
   cleanup: `wfe review cleanup <run> <rv>
 
 Stops what the round started or reused (through each owning run), unless
@@ -179,7 +189,7 @@ export async function reviewCommand(c: RunCli): Promise<number> {
       const r = await ref()
       if (!args[1]) throw c.usage('prepare <run> <node> --summary <text> --subject <ref>…')
       const rec = await record(r)
-      const res = await wrap(() => host.prepare(ws, r, args[1], { summary: need('summary', 'what was done and what to check'), subjects: c.opts('subject'), ...(c.opt('reviewer') ? { reviewer: c.opt('reviewer')! } : {}), ...(c.opt('previous') ? { previous: c.opt('previous')! } : {}) }, { by: recorder(rec, false), via: 'cli', ...(attempt ? { attempt } : {}), ...(receipt ? { receipt } : {}) }))
+      const res = await wrap(() => host.prepare(ws, r, args[1], { summary: need('summary', 'what was done and what to check'), subjects: c.opts('subject'), ...(c.opt('reviewer') ? { reviewer: c.opt('reviewer')! } : {}), ...(c.opt('previous') ? { previous: c.opt('previous')! } : {}), ...(c.opts('draft').length ? { drafts: c.opts('draft') } : {}), ...(c.opt('trial') ? { trial: c.opt('trial')! } : {}) }, { by: recorder(rec, false), via: 'cli', ...(attempt ? { attempt } : {}), ...(receipt ? { receipt } : {}) }))
       c.out(`${res.duplicate ? 'Already prepared (same receipt): ' : 'Prepared '}${roundLine(res.round)}\n${res.round.subjects.map(x => `  ${x.n}. ${subjectLabel(x)} "${x.title}" (revision ${x.revision.slice(7, 19)})`).join('\n')}\nThe node waits for ${res.round.reviewer ?? 'the person'}'s review; no process waits. End your attempt when your other work is done.${host.pageOf(ws.reg.id, r, res.round.id) ? `\nReview page: ${host.pageOf(ws.reg.id, r, res.round.id)}` : ''}`, { ok: true, round: res.round, duplicate: !!res.duplicate })
       return 0
     }

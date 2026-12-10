@@ -39,7 +39,7 @@ export interface RenamePreview {
   at: string; from: string; to: string; executor: string
   problems: string[]
   workspace: { from: string; to: string; moved: boolean }
-  runs: { total: number; toRename: number; renamed: number; retired: number; open: string[] }
+  runs: { total: number; toRename: number; renamed: number; open: string[] }
   stores: StoreChange[]
   sessions: number
   contexts: boolean
@@ -176,8 +176,7 @@ export async function renamePreview(x: ExecStore, o: RenameOptions): Promise<Ren
   if (executor === 'available' && !o.allowLive) problems.push('the executor reports; stop it, the service, Observer and its watchdog first')
   const root = await liveRoot(p)
   const { ws, refs } = await runsOf(root, p.reg)
-  const runs = { total: refs.length, toRename: 0, renamed: 0, retired: 0, open: [] as string[] }
-  for (const c of await listCopies(ws)) if (c.manifest?.state === 'retired') runs.retired++
+  const runs = { total: refs.length, toRename: 0, renamed: 0, open: [] as string[] }
   for (const ref of refs) {
     const r = (await readRun(ws, ref).catch(e => ({ record: null, problem: { message: (e as Error).message } })))
     if (!r.record) { problems.push(`${runKey(ref)}: ${r.problem?.message}`); continue }

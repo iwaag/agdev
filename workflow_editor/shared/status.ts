@@ -14,7 +14,7 @@ export type StatusState =
   | 'waiting' // the next move is someone else's: a person, a child run, an external result
   | 'queued' | 'due' | 'stalled' // the next move is the executor's: queued, owed (host facts unknown), owed with nothing queued
   | 'paused' | 'interrupted' | 'unknown' // held
-  | 'failed' | 'done' | 'cancelled' | 'not-started' | 'idle'
+  | 'failed' | 'done' | 'cancelled' | 'handed-back' | 'not-started' | 'idle' // handed-back: workflow_oriented p3
   | 'listening' | 'suspended' | 'closed' // p18: a standing conductor at rest (open for input, facilitation ended, room closed)
 
 // One thing the run waits on. `kind` person: a question; delegation: a child
@@ -53,6 +53,35 @@ export interface StatusFacts {
   children?: Record<string, { situation: string | null; hold?: string | null; execution?: string | null; run?: string | null }>
   person?: string | null
   names?: Record<string, string>
+  // fixes/run-status-gaps: a recovery run submitted about this run since its
+  // hold (Observer through `wfe submit --subject`), while it is still open.
+  recovery?: { run: string; state: 'queued' | 'working'; since: string } | null
+  // fixes/run-status-gaps: the run's saved work does not reach its target
+  // branch (a checkpoint that keeps failing or a stuck integration) — read
+  // from the execution host's journal (deliveryOf).
+  delivery?: { problem: string; since: string } | null
+}
+
+// How long a checkpoint may stay pending, or an integration queued, before
+// it reads as stuck.
+const STUCK_MS = 10 * 60_000
+
+// Whether a run's saved work is on its way to its target branch, from the
+// execution host's rows (fixes/run-status-gaps). particlelives/freework/
+// run-024 read "Done · Every step completed" for a day while its last
+// checkpoint failed at every retry and its integration stayed queued.
+export function deliveryOf(rows: { checkpoints: { id: number; state: string; error: string | null; updated: string; created?: string }[]; integrations?: { id: number; state: string; error: string | null; updated: string; created?: string }[] }, now = Date.now()): StatusFacts['delivery'] {
+  const lastPublished = Math.max(0, ...rows.checkpoints.filter(c => c.state === 'published' || c.state === 'nothing').map(c => c.id))
+  const open = rows.checkpoints.filter(c => c.id > lastPublished)
+  const bad = open.find(c => c.state === 'failed' || c.state === 'attention')
+  if (bad) return { problem: `its saved work is not published: checkpoint ${bad.id} ${bad.state}${bad.error ? ` (${short(bad.error, 90)})` : ''}`, since: bad.created ?? bad.updated }
+  const slow = open.find(c => c.state === 'pending' && now - Date.parse(c.created ?? c.updated) > STUCK_MS)
+  if (slow) return { problem: `its saved work is not published: checkpoint ${slow.id} pending since ${slow.created ?? slow.updated}`, since: slow.created ?? slow.updated }
+  const last = rows.integrations?.at(-1)
+  if (!last) return null
+  if (['conflict', 'failed', 'attention', 'target-changed', 'needs-agreement', 'partial'].includes(last.state)) return { problem: `not integrated: ${last.state}${last.error ? ` (${short(last.error, 90)})` : ''}`, since: last.updated }
+  if ((last.state === 'queued' || last.state === 'running') && now - Date.parse(last.created ?? last.updated) > STUCK_MS) return { problem: `not integrated: integration ${last.id} ${last.state} since ${last.created ?? last.updated}`, since: last.created ?? last.updated }
+  return null
 }
 
 const cap = (s: string) => s ? s[0].toUpperCase() + s.slice(1) : s
@@ -68,10 +97,16 @@ export function causeText(cause: HoldCause | null | undefined, reason = '', name
     switch (cause.code) {
       case 'left-running': return `${nodes(cause.nodes, 'left running at exit')}`
       case 'left-ready': return `${nodes(cause.nodes, 'left ready at exit')}, nothing waiting`
+      case 'review-unprepared': return `${nodes(cause.nodes, 'ready, not handed to the person')} (no wfe review prepare)`
       case 'left-examples': return `${cap(named(cause.nodes))} not specialized at exit`
       case 'nothing-recorded': return 'Ended with none of its work recorded'
       case 'missed-event': return `${cause.events.map(e => `${e.type === 'completed' ? 'Result' : cap(e.type)} of ${e.delegation}`).join(', ')} not taken up`
-      case 'process': return cap(short(cause.detail, 70))
+      case 'owed-answer': return `Owes an answer: ${cause.owed.map(o => `${o.delegation} ${o.question}`).join(', ')} taken up, not answered`
+      case 'process':
+        // failure_farming p3: an end WFE or the executor knows the kind of.
+        if (cause.kind === 'auth') return `The agent's login was lost${cause.worker ? ` on ${cause.worker}` : ''}`
+        if (cause.kind === 'timeout') { const n = /(\d+) s\b/.exec(cause.detail)?.[1]; return `Stopped at the time limit${n ? ` (${n} s)` : ''}` }
+        return cap(short(cause.detail, 70))
       case 'lost': return 'Process lost; outcome unconfirmed'
     }
   }
@@ -98,6 +133,7 @@ function childWords(state: string | null | undefined, hold?: string | null): str
     case 'not-started': return 'queued to start'
     case 'completed': return 'done'
     case 'cancelled': return 'cancelled'
+    case 'handed-back': return 'handed back to another workflow'
     case 'stopped': return 'paused by its person'
     case 'interrupted': return 'interrupted'
     case 'unknown': return 'interrupted (process lost)'
@@ -157,10 +193,11 @@ const heldDetail = (s: Partial<Pick<RunState, 'standing'>>): string | null => s.
 const status = (state: StatusState, label: string, reason: string, tone: RunStatus['tone'], waits: StatusWait[], extra: Partial<RunStatus> = {}): RunStatus =>
   ({ state, label, reason, text: `${label} · ${reason}`, tone, waits, detail: null, ...extra })
 
-export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'control' | 'cancelled' | 'decisions' | 'instructions' | 'input'> & Partial<Pick<RunState, 'reviews' | 'corrections' | 'standing' | 'definition'>>, facts: StatusFacts = {}): RunStatus {
+export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'control' | 'cancelled' | 'decisions' | 'instructions' | 'input'> & Partial<Pick<RunState, 'reviews' | 'corrections' | 'standing' | 'definition' | 'handedBack'>>, facts: StatusFacts = {}): RunStatus {
   const waits = waitsOf(s, facts)
   const names = facts.names ?? {}
   const ctl = s.control
+  if (s.handedBack) { const t = s.handedBack.to; return status('handed-back', 'Handed back', `to ${t.project}/${t.workflow}/${t.run}`, 'muted', [], { detail: `${s.handedBack.from} answered ${s.handedBack.question} "there": the request was made again in ${t.project}/${t.workflow}/${t.run}` }) }
   if (s.cancelled) return status('cancelled', 'Cancelled', short(s.cancelled.reason), 'muted', [], { detail: s.cancelled.reason })
   if (ctl.attempt) {
     if (ctl.stop) return status('stopping', 'Stopping', `Stop requested by ${ctl.stop.by}`, 'warn', waits, { detail: ctl.stop.reason })
@@ -171,6 +208,11 @@ export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations
     const h = ctl.hold
     const hold = { kind: h.kind, cause: h.cause ?? null, reason: h.reason, since: h.since, by: h.by }
     if (h.kind === 'stopped') return status('paused', 'Paused', short(h.reason) || `by ${h.by}`, 'held', waits, { hold, detail: `Stopped by ${h.by}: ${h.reason}` })
+    // failure_farming p2: handed to a person — what they must do, and what runs afterwards.
+    if (h.handoff) return status('waiting', 'Needs a person', short(h.handoff.needs, 80), 'waiting', waits, { hold, detail: `${h.handoff.to} must act: ${h.handoff.needs}${h.handoff.then ? `. Afterwards: ${h.handoff.then}` : ''} (handed over by ${h.handoff.by}; ${causeText(h.cause, h.reason, names)})` })
+    // fixes/run-status-gaps: a recovery is on it — not a run nobody looks at.
+    const rc = facts.recovery
+    if (rc) return status(h.kind === 'unknown' ? 'unknown' : 'interrupted', 'Recovering', `${rc.run} ${rc.state === 'working' ? 'is on it' : 'is queued for it'}`, 'queued', waits, { hold, detail: `${causeText(h.cause, h.reason, names)}: ${h.reason}` })
     return status(h.kind === 'unknown' ? 'unknown' : 'interrupted', h.kind === 'unknown' ? 'Unknown' : 'Interrupted', causeText(h.cause, h.reason, names), 'held', waits, { hold, detail: h.reason })
   }
   // p18: a standing conductor whose room is closed is finalized until it reopens.
@@ -180,6 +222,8 @@ export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations
     // improve_wfnode p1: finished work does not make a required expectation met.
     const unmet = s.definition ? expectationStates({ definition: s.definition, nodes: s.nodes }).filter(x => x.strength === 'required' && x.status === 'unmet') : []
     const reason = d === 'accepted' ? 'Result accepted' : d === 'rejected' ? 'Result rejected' : 'Every step completed'
+    // fixes/run-status-gaps: done, but its work has not reached its branch.
+    if (facts.delivery && d !== 'rejected') return status('done', 'Done', `${reason}; ${facts.delivery.problem}`, 'warn', [], { detail: facts.delivery.problem })
     if (unmet.length) return status('done', 'Done', `${reason}; required unmet: ${list(unmet.map(x => `${x.label} on ${names[x.node] ?? x.node}`))}`, 'warn', [])
     return status('done', 'Done', reason, 'done', [])
   }
@@ -214,5 +258,7 @@ export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations
     ? status('listening', 'Idle', 'Ready for the conversation\'s next message', 'muted', [], { detail: heldDetail(s) })
     : status('suspended', 'Suspended', 'Facilitation ended; nothing unsolicited comes to it', 'muted', [], { detail: heldDetail(s) })
   if (s.execution.failed.length) return status('failed', 'Failed', `${list(s.execution.failed.map(id => names[id] ?? id))} failed`, 'warn', [], { detail: s.execution.failed.map(id => s.nodes[id]?.failure?.reason ?? '').filter(Boolean).join('; ') || null })
+  // failure_farming p2 (ch-0006): stopped, nothing failed, nothing held or asked — nobody is named to continue it.
+  if (s.execution.state === 'stopped' && !s.control.hold) return status('stalled', 'Stopped', 'Nobody is named to continue it', 'warn', [], { detail: 'Nothing failed, runs, waits or is ready. Adjust what is left (wfe run adjust, then resume) or cancel the run; Observer tells the owners after 30 minutes.' })
   return status('idle', 'Idle', 'Nothing to do now', 'muted', [])
 }

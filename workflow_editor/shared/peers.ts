@@ -8,6 +8,8 @@
 // link (a fenced `agdev-peer` block in a post of a shared realm) is retired;
 // rows it left in the journal are history (`route` zulip) and are only read.
 import { createHash } from 'node:crypto'
+import type { InstallationSample } from './views/peers.ts'
+export type { InstallationSample } from './views/peers.ts'
 import { canonicalJson } from './canonical.ts'
 import { ID_PATTERN, INSTANCE_ID } from './model.ts'
 
@@ -36,7 +38,14 @@ export type AdminAccess = typeof ADMIN_ACCESS[number]
 // `PeerRoute` is the route a journal row travelled: `zulip` only on rows the
 // retired link left (history), `http` for everything since.
 export type PeerRoute = 'zulip' | 'http'
-export interface PeerEntry { instance: string; label: string; parentage: Parentage; accept: string[]; request: string[]; grant: AdminAccess[]; manage: AdminAccess[]; endpoint: string; credential: string | null; manageCredential: string | null }
+// cluster_building p2: `acceptCreated` (on a child, for its parent) — every
+// workflow that accepts requests of a project this installation made (plan
+// state created) is accepted from that peer; `requestOffered` (on a parent,
+// for a child) — what that peer offers of the projects it made may be asked.
+// `accept`/`request` are the effective lists once the file layer
+// (server/peerlink.ts loadPeerConfig) adds what the defaults cover;
+// `explicit` keeps the lists as written.
+export interface PeerEntry { instance: string; label: string; parentage: Parentage; accept: string[]; request: string[]; grant: AdminAccess[]; manage: AdminAccess[]; endpoint: string; credential: string | null; manageCredential: string | null; acceptCreated: boolean; requestOffered: boolean; explicit: { accept: string[]; request: string[] } }
 // `directory`: the cluster directory this installation consults (Step 4).
 export interface PeerConfig { self: string; viewBase: string | null; peers: PeerEntry[]; directory: string | null }
 
@@ -84,10 +93,12 @@ export function parsePeerConfig(raw: unknown, selfId: string | null): { config: 
       return [...new Set(v as AdminAccess[])].sort()
     }
     const grant = admin('grant'), manage = admin('manage')
+    for (const k of ['acceptCreated', 'requestOffered'] as const) if (p[k] !== undefined && typeof p[k] !== 'boolean') problems.push(`${at}.${k} is true or false`)
     if (grant.includes('update') && parentage !== 'parent') problems.push(`${at}.grant: update is granted only to this installation's operational parent (parentage parent)`)
     if (grant.includes('update') && !grant.includes('observe')) problems.push(`${at}.grant: update needs observe too (the parent must be able to see the outcome)`)
     if (manage.includes('update') && parentage !== 'child') problems.push(`${at}.manage: update is asked only of a child (parentage child)`)
-    peers.push({ instance, label: typeof p.label === 'string' && p.label ? p.label : instance, parentage, accept: list('accept'), request: list('request'), grant, manage, endpoint: typeof endpoint === 'string' ? endpoint : '', credential: credential as string | null, manageCredential: manageCredential as string | null })
+    const accept = list('accept'), request = list('request')
+    peers.push({ instance, label: typeof p.label === 'string' && p.label ? p.label : instance, parentage, accept, request, grant, manage, endpoint: typeof endpoint === 'string' ? endpoint : '', credential: credential as string | null, manageCredential: manageCredential as string | null, acceptCreated: p.acceptCreated === true, requestOffered: p.requestOffered === true, explicit: { accept: [...accept], request: [...request] } })
   }
   const parents = peers.filter(p => p.parentage === 'parent')
   if (parents.length > 1) problems.push(`more than one operational parent (${parents.map(p => p.instance).join(', ')}); an installation has at most one`)
@@ -175,11 +186,6 @@ export interface UpdateStatusBody {
   release: string | null; previous: string | null; health: UpdateHealth | null; notStarted: Record<string, string> | null; reason: string; at: string
 }
 export interface ObserveBody { ops: string[]; capabilities: string[] }
-// The lifecycle-owned status record of an installation, as sampled.
-export interface InstallationSample {
-  instance: string; at: string; release: { active: string | null }; serving: { release: string | null; instance: string | null } | null
-  services: Record<string, 'running' | 'stopped' | 'unknown'>; draining: boolean; update: { id: string; state: string; since: string } | null; tool: string | null
-}
 export interface InstallationBody {
   query: string; at: string; refused: string | null; sample: InstallationSample | null; sampleAge: number | null; problem: string | null
   ops: Record<string, UpdateStatusBody | { op: string; state: 'unknown' | 'admitting' | 'refused'; code?: string | null; reason?: string }>

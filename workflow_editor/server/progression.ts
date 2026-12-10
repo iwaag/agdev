@@ -80,7 +80,9 @@ export async function progression(ds: ConversationService, conv: string, o: { vi
     }
     for (const d of Object.values(record!.delegations ?? {}).filter(x => x.node === node)) {
       const child = d.child ? `${d.child.workspace}/${d.child.workflow}/${d.child.run}` : null
-      out.push({ kind: 'delegation', participant: d.target.project, workflow: d.target.workflow, run: child, url: child ? runOf(child)?.url ?? runUrl(o.viewBase, child) : null, state: delegationState(d), status: child ? runOf(child)?.status ?? null : null, purpose: short(descriptions[node] || names[node], 300) ?? '', request: null, delegation: d.id, corrections: (d.revisions ?? []).length, answeredBy: null })
+      // cluster_building p3: a child on another installation is linked on its own page.
+      const remote = !!d.target.instance || !!d.child?.workspace.startsWith('peer:')
+      out.push({ kind: 'delegation', participant: remote ? `${d.target.project} on ${d.target.instance ?? d.child?.workspace.slice(5)}` : d.target.project, workflow: d.target.workflow, run: child, url: !child ? null : remote ? (d.child as { url?: string | null }).url ?? null : runOf(child)?.url ?? runUrl(o.viewBase, child), state: delegationState(d), status: child ? runOf(child)?.status ?? null : null, purpose: short(descriptions[node] || names[node], 300) ?? '', request: null, delegation: d.id, corrections: (d.revisions ?? []).length, answeredBy: null })
     }
     return out
   }

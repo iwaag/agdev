@@ -15,6 +15,10 @@ record, and the records must always be enough for a new session to continue.
 | `fresh` (or not declared) | every attempt starts a new session from the run's records and files |
 | `run` | later attempts resume the run's current session by its id |
 
+Under a method of scope node ([execution-methods.md](execution-methods.md)) the policy is the method's:
+`attempt.session: continue` resolves as `run`, `fresh` as `fresh` (doer p3); a workflow whose own value
+differs is refused at creation (`method-session`).
+
 The policy is part of the definition (its digest when declared) and is
 frozen with the run's bundle at creation: editing the workflow changes future
 runs only. The editor offers it in Detail → Workflow settings → Execution.
@@ -130,6 +134,11 @@ decides. The continuation then holds:
   got the whole bootstrap.
 - the snapshot's seq, the refresh command, and `wfe run show` for the full
   record.
+
+Under `attempt.session: continue` (doer p3) the continuation is the short steering prompt of
+[execution-methods.md](execution-methods.md) *Session continue* instead: *Now: `<node>`*, the delta, the
+pending input and the briefs that changed; a reconstruction or a new session gets the whole bootstrap with
+the workflow whole.
 
 Nothing else is repeated: identity paths, the node catalog, the
 documentation policy, contract and context. They are unchanged, or the

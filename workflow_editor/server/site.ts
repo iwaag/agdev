@@ -43,6 +43,13 @@ export function browserUrl(value: unknown): { url: string } | { problem: string 
   return { url: u.href }
 }
 
+// A link of the Catalog page: a browser URL as above, or a path below this service's own route
+// (no scheme, no leading slash, no `..`), which works under any address the page is opened by.
+export function catalogLinkUrl(value: unknown): { url: string } | { problem: string } {
+  if (typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._~/-]*(#[A-Za-z0-9._~/%-]*)?$/.test(value) && !value.includes('//') && !value.split(/[/#]/).includes('..')) return { url: value }
+  return browserUrl(value)
+}
+
 function displayName(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const name = value.trim()
@@ -85,12 +92,25 @@ export function siteView(area: string, release: Release | null = codeVersion().r
     else parent = { name: parentName, url: url.url }
   }
 
+  const catalogLinks: SiteView['catalogLinks'] = []
+  if (site && site.catalogLinks !== undefined) {
+    if (!Array.isArray(site.catalogLinks)) problems.push(`No Catalog links: ${SITE_FILE} catalogLinks is not a list.`)
+    else for (const l of site.catalogLinks as unknown[]) {
+      const linkName = isObject(l) ? displayName(l.name) : null
+      const url = isObject(l) ? catalogLinkUrl(l.url) : { problem: 'it is not an object' }
+      if (!linkName) problems.push(`A Catalog link is left out: ${SITE_FILE} catalogLinks needs a name for each.`)
+      else if ('problem' in url) problems.push(`The Catalog link ${linkName} is left out: in ${SITE_FILE}, ${url.problem}.`)
+      else catalogLinks.push({ name: linkName, url: url.url })
+    }
+  }
+
   return {
     schema: SITE_SCHEMA,
     name,
     instance: displayName(readSettings(area, 'instance.json', [])?.id),
     gitea: serviceUrl('Gitea', 'gitea.json', readSettings(area, 'gitea.json', problems)?.url, problems),
     parent,
+    catalogLinks,
     release: releaseView(release),
     problems,
   }

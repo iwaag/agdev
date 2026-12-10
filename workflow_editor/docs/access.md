@@ -81,6 +81,9 @@ URL). A repository fetched in the last 10 seconds is not fetched again
 (`--refresh` / `refresh=1` fetches anyway). Nothing is fetched into, checked
 out in, or written in any workspace. The caches are disposable, and
 their location never appears in a result.
+A repository on a shared remote (shared_remote p1, [summon.md](summon.md#shared-remote-one-repository-for-several-installations-shared_remote-p1))
+is fetched from its own server, into a cache named by its id and host, and its relative
+submodule URLs resolve on that server; `repository.url` in a result names where it lives.
 
 ## Provenance
 
@@ -236,9 +239,9 @@ project's committed default branch, fetched now. It records the file in
 read (absent, inaccessible, or a fetch that failed) refuses the job with the
 reason, exactly as a missing local guide does.
 
-## Runs without a working copy (improve_wfrun p2)
+## Runs without a working copy (improve_wfrun p2, fixes/longtask_board p3)
 
-A live run read (`wfe run show`, the run's files, `wfe projects run`) reads the durable record and never needs a checkout, so a retired
-run reads like any other. A file outside its folder comes from the retained commit, the archive or its verified published output. See
-[storage.md](storage.md) *Retirement*.
+A live run read (`wfe run show`, the run's files, `wfe projects run`) reads the durable record and never needs a checkout. A
+deleted run reads, read-only, from its record in the project's checkout or on the default branch; a file outside its folder is
+not there. See [storage.md](storage.md) *Lifetime*.
 

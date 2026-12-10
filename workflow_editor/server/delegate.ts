@@ -28,11 +28,11 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { canonicalJson, semanticDigest } from '../shared/canonical.ts'
 import {
-  childFacts, delegationFolder, isOpenDelegation, pendingEvents, questionEvent, WAKING,
+  childFacts, delegationFolder, pendingEvents, questionEvent, WAKING,
   type ChildRef, type Delegation, type ManifestFile, type ResultManifest, type TransportRef,
 } from '../shared/delegation.ts'
 import { acceptsRequests, normalizeRepoPath } from '../shared/model.ts'
-import { graphOfState, hostOf, questionState, replay, runKey, runUid, standingHold, type BecauseRef, type DocumentEvidence, type RunRecord, type RunRef } from '../shared/run.ts'
+import { graphOfState, questionState, replay, runKey, runUid, type BecauseRef, type DocumentEvidence, type RunRecord, type RunRef } from '../shared/run.ts'
 import { requestFrom } from '../shared/run.ts'
 import { assessResult, assessmentReminders, type Assessment, type ChildEvidence } from '../shared/assessment.ts'
 import { latestResult, openRevision as openRevisionOf } from '../shared/delegation.ts'
@@ -117,7 +117,7 @@ export class DelegateStore {
   private index(ws: string, rec: RunRecord, d: Delegation) {
     const closed = !!d.closed || (!!d.disposition && !!d.child && this.childSettled(d))
     this.run(`INSERT INTO delegations (uid, parent_ws, parent_workflow, parent_run, delegation, node, target_project, target_workflow, target_ws, child_workflow, child_run, child_uid, relayed, state, updated)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT (uid) DO UPDATE SET child_workflow = excluded.child_workflow, child_run = excluded.child_run, child_uid = excluded.child_uid,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT (uid) DO UPDATE SET relayed = CASE WHEN child_uid IS NOT excluded.child_uid THEN 0 ELSE relayed END, child_workflow = excluded.child_workflow, child_run = excluded.child_run, child_uid = excluded.child_uid,
       state = excluded.state, updated = excluded.updated`,
     d.uid, ws, rec.workflow, rec.run, d.id, d.node, d.target.project, d.target.workflow, d.target.workspace, d.child?.workflow ?? null, d.child?.run ?? null, d.child?.uid ?? null, d.closed ? 'closed' : closed ? 'closed' : 'open', now())
   }
@@ -305,7 +305,7 @@ export class DelegateStore {
     this.index(ws.shared.reg.id, r.record, d)
     const link = new PeerStore({ area: this.ctx.area, registryFile: this.ctx.registryFile, exec: this.ctx.exec })
     try { await link.ensureRequest(ws.shared.reg.id, r.record, d) } finally { link.close() }
-    return { record: r.record, delegation: d, duplicate: !!r.duplicate, notes: [`${project}/${workflow} on ${peer.label} (${instance}): the request goes over the agdev link; ${peer.label} checks the workflow and answers with its own run or a refusal (wfe peer status). Answers, instructions, corrections and cancellation go the same way once ${peer.label} has said it applies them.`] }
+    return { record: r.record, delegation: d, duplicate: !!r.duplicate, notes: [`${project}/${workflow} on ${peer.label} (${instance}): the request goes over the agdev link; ${peer.label} checks the workflow and answers with its own run or a refusal (wfe peer status). Answers, instructions, corrections and cancellation go the same way once ${peer.label} has said it applies them.`, ...(rec.input.cycle ? [`This run is cycle ${rec.input.cycle.n} of ${rec.input.cycle.task}: the cycle context and its manifest are not carried over the agdev link and cannot be verified there, so the child is one-off work whose routine review stays required (situation_aware_workflow p1, docs/cycles.md).`] : [])] }
   }
 
   // The person's words a run's request ultimately comes from: the parent's
@@ -412,6 +412,8 @@ export class DelegateStore {
       if (!ref) {
         if (record.cancelled || d.closed || d.disposition) { this.journal(uid, 'request', 'refused', { note: `delegation ${uid} is ${record.cancelled ? 'of a cancelled run' : d.disposition ? d.disposition.kind : 'closed'}; no child is created for it` }); return [`${uid}: no child created (the delegation is no longer open)`] }
         const env = exec.ctx.gitea ? await exec.ctx.gitea.gitEnv() : {}
+        // big_long_task p3: the parent's manifest goes on to the child, the same version, its bytes checked again.
+        const manifest = record.input.manifest ? await (await import('./manifests.ts')).carried(await (await import('./nodeCatalog.ts')).catalogContextOf(this.ctx.area), record.input.manifest as import('./manifests.ts').ManifestRef, `${record.project}/${record.workflow}/${record.run}`) : undefined
         try {
           ref = (await createRunInCopy(tws, {
             workflow: d.target.workflow, receipt, executor: { host: exec.executor }, by: record.executor.name, via: 'delegation', area: this.ctx.area,
@@ -422,6 +424,11 @@ export class DelegateStore {
               from: 'agent', text: request, requester: record.executor.name, ...(d.onBehalfOf ? { onBehalfOf: d.onBehalfOf } : {}),
               entrustedBy: { kind: 'delegation', delegation: d.uid, parent: { project: record.project, workflow: record.workflow, run: record.run, creation: creationOf(record), node: d.node }, accepts: d.accepts },
               ...(original !== null ? { original } : {}), source: { kind: 'delegation', route: 'direct', delegation: d.uid, item: 'request', at: now() },
+              ...(manifest ? { manifest } : {}),
+              // ultracheap_task p1: the task's assignment goes on to the child unchanged, naming the run that handed it on.
+              ...(record.input.assignment ? { assignment: { ...record.input.assignment, via: `${record.project}/${record.workflow}/${record.run}` } } : {}),
+              // situation_aware_workflow p1 (docs/cycles.md): the cycle context goes on with the manifest it names, frozen as claimed.
+              ...(record.input.cycle && manifest ? { cycle: { ...record.input.cycle, via: `${record.project}/${record.workflow}/${record.run}` } } : {}),
             },
           } as never, env)).ref
         } catch (e) {
@@ -438,7 +445,7 @@ export class DelegateStore {
       if (!created) throw new Error(`the child ${ref.workflow}/${ref.run} cannot be read after its creation`)
       await this.bind(parent, d.id, created, tws.reg.id, { route: 'direct', delivery: receipt, at: now() })
       this.journal(uid, 'request', 'applied', { child: uidOf(created), seq: 1 })
-      if (!created.cancelled && created.control.attempts === 0) exec.enqueue(tws.reg.id, ref, 'start', `request:${receipt}`, `start: delegation ${d.uid} from ${record.project}/${record.workflow}/${record.run} (delivered directly)`)
+      if (!created.cancelled && created.control.attempts === 0) exec.enqueue(tws.reg.id, ref, 'start', `request:${receipt}`, `start: delegation ${d.uid} from ${record.project}/${record.workflow}/${record.run} (delivered directly)`, exec.nodeOf(created))
       notes.push(`${uid}: child ${created.project} ${ref.workflow}/${ref.run} created and bound directly`)
       child = { uid: uidOf(created), workspace: tws.reg.id, project: created.project, workflow: created.workflow, run: created.run, created: created.created }
     }
@@ -476,9 +483,7 @@ export class DelegateStore {
         this.journal(uid, it.item, 'applied', { child: child.uid, seq })
         notes.push(`${uid}: ${it.item} applied to ${cref.workflow}/${cref.run} at seq ${seq} (directly)`)
         // What follows is the execution queue's: a waiting child resumes.
-        if (it.kind === 'answer') await exec.afterAnswer(cws, cref, question!)
-        if (it.kind === 'instruction') { const id = Object.values(r.record.instructions ?? {}).find(x => x.source?.kind === 'delegation' && x.source.item === it.item && x.source.delegation === d.uid)?.id; if (id) await exec.afterInstruction(cws, cref, id) }
-        if (it.kind === 'revision') { const k = Object.values(r.record.corrections ?? {}).find(x => x.source?.kind === 'delegation' && x.source.item === it.item && x.source.delegation === d.uid)?.id; if (k) await exec.afterCorrection(cws, cref, k) }
+        await exec.continue(cws, cref)
       } catch (e) {
         const code = (e as RequestError).detail && typeof (e as RequestError).detail === 'object' ? ((e as RequestError).detail as { code?: string }).code : undefined
         const closed = code === 'question-closed' ? `the child's ${question} was already closed (${(e as Error).message})` : code === 'run-completed' ? 'the child is completed' : code === 'run-cancelled' ? 'the child is cancelled' : (e instanceof RequestError && (e.status === 422 || (it.kind === 'revision' && code === 'result-superseded'))) ? `the child refused it: ${e.message}` : null
@@ -537,6 +542,8 @@ export class DelegateStore {
     const ref = { workflow: row.parent_workflow, run: row.parent_run }
     const space = await runSpace(ws, ref)
     let rec = (await readRun(space, ref)).record
+    // fixes/longtask_board p3: a deleted parent was finished; nothing is relayed to it any more.
+    if (space.copyOf?.deleted && (!rec || rec.cancelled || rec.execution.state === 'completed')) { this.run('UPDATE delegations SET state = \'closed\', problem = NULL, updated = ? WHERE uid = ?', now(), row.uid); return [`delegation ${row.uid}: closed, its parent was deleted`] }
     if (!rec) throw new Error(`the parent ${runKey(ref)} cannot be read`)
     let d = rec.delegations?.[row.delegation]
     if (!d) throw new Error(`the parent ${runKey(ref)} has no delegation ${row.delegation}`)
@@ -547,11 +554,15 @@ export class DelegateStore {
     const cref = { workflow: d.child.workflow, run: d.child.run }
     const cspace = await runSpace(cws, cref)
     const child = (await readRun(cspace, cref)).record
+    if (!child && cspace.copyOf?.deleted) throw new Error(`the child ${d.child.project}/${runKey(cref)} was deleted on ${cspace.copyOf.deleted.at} (${cspace.copyOf.deleted.cancelled ? 'cancelled' : cspace.copyOf.deleted.state ?? 'finished'}) before its end was relayed, and its record is not on its project's default branch`)
     if (!child) throw new Error(`the child ${d.child.project}/${runKey(cref)} cannot be read`)
     if (uidOf(child) !== d.child.uid) throw new Error(`the child ${runKey(cref)} in ${d.child.workspace} is ${uidOf(child)}, not the bound ${d.child.uid}; nothing is relayed from another run`)
     const notes: string[] = []
     let woke = false
-    for (const f of childFacts(d.uid, child, row.relayed)) {
+    // workflow_oriented p3: a child after a hand-back is told under its own receipts, from its start.
+    const tag = d.previous?.length ? `${child.workflow}.${child.run}` : undefined
+    const since = row.child_uid === d.child.uid ? row.relayed : 0
+    for (const f of childFacts(d.uid, child, since, tag)) {
       if (rec!.history.some(h => h.receipt === f.receipt)) continue
       const event = f.event.type === 'completed' ? { ...f.event, manifest: await this.manifest(cspace, child) } : f.event
       const r = await runOp(space, ref, { op: 'delegation.event', delegation: d.id, event, receipt: f.receipt } as never, { by: 'wfe', via: 'delegation' })
@@ -570,22 +581,10 @@ export class DelegateStore {
 
   // The parent's continuation for a relayed fact (docs/delegation.md): one
   // job per fact, by its receipt; nothing while the parent is held,
-  // cancelled or executing (an attempt's end queues it then).
+  // cancelled or executing (an attempt's end queues it then). The fact is one owed input among the others: the one scheduler entry
+  // decides (fixes/chat_stall p1, ExecStore.continue).
   async continuation(ws: Workspace, ref: RunRef): Promise<JobRow | null> {
-    const exec = this.ctx.exec
-    if (!exec) return null
-    const space = await runSpace(ws, ref)
-    const r = (await readRun(space, ref)).record
-    if (!r || hostOf(r.executor) !== exec.executor || r.cancelled || r.control.hold || r.control.stop || r.control.attempt) return null
-    // p18: a standing conductor's closed room continues nothing; a fact it
-    // held at a transition waits for the person's resume.
-    if (standingHold(r)) return null
-    for (const d of Object.values(r.delegations ?? {})) {
-      if (!isOpenDelegation(d)) continue
-      const e = pendingEvents(d).find(x => !r.standing?.held.includes(`${d.id}#${x.n}`))
-      if (e) return exec.enqueue(ws.shared.reg.id, ref, 'resume', `delegation:${ws.shared.reg.id}/${runKey(ref)}/${d.id}/${e.n}`, `resume: delegation ${d.id} relayed ${e.type} #${e.n} from ${d.target.project}/${d.target.workflow}`)
-    }
-    return null
+    return this.ctx.exec ? (await this.ctx.exec.continue(ws, ref)).job : null
   }
 
   // What a completed child hands back (docs/delegation.md): its outcome,
@@ -836,9 +835,6 @@ export class DelegateStore {
     if (!rel || rel === '.') throw new RequestError(400, `"${path}" is not a path inside the child's project`)
     const abs = await inside(c.space.root, rel)
     const st = await lstat(abs).catch(() => null)
-    // A retired child's file: from its retained commit or archive, unchanged.
-    const kept = !st && c.space.copyOf?.treeless ? await (await import('./retention.ts')).retainedFile(c.space, c.space.copyOf.ref, rel) : null
-    if (kept) return this.withKnown(d, rel, kept)
     if (!st || !st.isFile() || st.isSymbolicLink() || !withinRoot(await realpath(c.space.root), await realpath(abs))) throw new RequestError(404, `${rel} is not a regular file of the child's working copy (${d.child!.workflow}/${d.child!.run})`)
     if (st.size > MAX_FILE) throw new RequestError(413, `${rel} is larger than ${MAX_FILE} bytes; use --out <file> to copy it`)
     return this.withKnown(d, rel, await readFile(abs))
@@ -1009,8 +1005,21 @@ export async function delegationsView(store: DelegateStore, ws: Workspace, ref: 
         const self = selfInstance(store.ctx.area)
         if (self) { const s = new PeerStore({ area: store.ctx.area, registryFile: store.ctx.registryFile, exec: store.ctx.exec }); try { link = s.linkOf(d, self) } finally { s.close() } }
       }
+      // general_workflow p3: the shared workflow a remote child was made from, beside this
+      // installation's present revision of it.
+      // Read from the recorded entry: the reducer's manifest shape keeps only the fields it
+      // knew when the history was written (replays must stay equal), so the state lacks it.
+      const childShared = [...rec.history].reverse().map(h => h as unknown as { op: string; delegation?: string; event?: { type?: string; manifest?: { remote?: { shared?: { id: string; revision: number; catalog: string; source?: { kind: 'cluster'; repository: string; branch: string; commit: string } } } } } })
+        .find(h => h.op === 'delegation.event' && h.delegation === d.id && h.event?.type === 'completed')?.event?.manifest?.remote?.shared
+      let sharedHere: { revision: number; catalog: string } | null = null
+      if (childShared) {
+        const { readShared } = await import('./sharedWorkflows.ts')
+        const r = await readShared().catch(() => null)
+        const def = r?.state === 'ok' ? r.workflows.find(x => x.id === childShared.id) : undefined
+        if (def && r?.state === 'ok') sharedHere = { revision: def.revision, catalog: r.source.kind === 'catalog' ? r.source.last : r.source.kind === 'cluster' ? r.source.commit : r.source.kind }
+      }
       delegations.push({
-        ...d, state: delegationState(d), pending: pendingEvents(d).map(e => e.n), assessment, ...(link ? { link } : {}),
+        ...d, state: delegationState(d), pending: pendingEvents(d).map(e => e.n), assessment, ...(link ? { link } : {}), ...(childShared ? { shared: { child: childShared, here: sharedHere } } : {}),
         childNow: c ? { situation: situation(c.record), execution: c.record.execution.state, seq: c.record.seq, waiting: c.record.execution.waiting.map(w => ({ node: w.node, holder: holderOf(c.record, w.node) })), decisions: c.record.decisions.length, hold: c.record.control.hold?.kind ?? null, status: runStatus(c.record) } : null,
       })
     }

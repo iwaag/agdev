@@ -28,6 +28,8 @@ export interface Submitter { name: string; workflows: string[] }
 const NAME = /^[A-Za-z][A-Za-z0-9 ._-]{0,63}$/
 const KEY = /^[A-Za-z0-9:._/#-]{1,120}$/
 const TARGET = /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/
+// fixes/run-status-gaps: the run a submission is about, `<workspace>:<workflow>/<run>`.
+const SUBJECT = /^[a-z0-9][a-z0-9_.-]*:[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/
 
 export function loadSubmitters(area: string): Submitter[] {
   const file = join(area, 'submitters.json')
@@ -43,11 +45,12 @@ export const submissionReceipt = (requester: string, key: string) => `submission
 
 export interface SubmissionView { receipt: string; requester: string; workspace: string; workflow: string; run: string; uid: string | null; job: number; duplicate: boolean }
 
-export async function submit(exec: ExecStore, o: { requester: string; workflow: string; key: string; text: string; about?: string; workspace?: string }): Promise<SubmissionView> {
+export async function submit(exec: ExecStore, o: { requester: string; workflow: string; key: string; text: string; about?: string; subject?: string; workspace?: string }): Promise<SubmissionView> {
   if (!NAME.test(o.requester)) throw new RequestError(400, 'requester is the submitter\'s name (as submitters.json names it)', { code: 'submission-shape' })
   if (!TARGET.test(o.workflow)) throw new RequestError(400, 'workflow is <project>/<workflow>', { code: 'submission-shape' })
   if (!KEY.test(o.key)) throw new RequestError(400, 'key is the submitter\'s own identity of this submission (1–120 of A-Z a-z 0-9 : . _ / # -)', { code: 'submission-shape' })
   if (!o.text.trim()) throw new RequestError(400, 'the submission has no text', { code: 'submission-shape' })
+  if (o.subject !== undefined && !SUBJECT.test(o.subject)) throw new RequestError(400, 'subject is the run the submission is about: <workspace>:<workflow>/<run>', { code: 'submission-shape' })
   const who = loadSubmitters(exec.ctx.area).find(s => s.name === o.requester)
   if (!who) throw new RequestError(403, `${o.requester} may submit nothing here (submitters.json)`, { code: 'submission-not-permitted' })
   if (!who.workflows.includes(o.workflow)) throw new RequestError(403, `${o.requester} may submit to ${who.workflows.join(', ') || 'nothing'} here, not ${o.workflow} (submitters.json)`, { code: 'submission-not-permitted' })
@@ -62,8 +65,9 @@ export async function submit(exec: ExecStore, o: { requester: string; workflow: 
   const at = new Date().toISOString()
   const r = await exec.request({
     workspace: ws.reg.id, workflow, text: o.text, author: o.requester, receipt, by: o.requester, via: 'submission',
-    input: { from: 'agent', text: o.text, requester: o.requester, entrustedBy: { kind: 'note', text: o.about ? `${o.requester}: ${o.about}` : `${o.requester}'s submission ${receipt}` }, source: { kind: 'submission', requester: o.requester, receipt, at, ...(o.about ? { about: o.about.slice(0, 300) } : {}) } } as never,
+    input: { from: 'agent', text: o.text, requester: o.requester, entrustedBy: { kind: 'note', text: o.about ? `${o.requester}: ${o.about}` : `${o.requester}'s submission ${receipt}` }, source: { kind: 'submission', requester: o.requester, receipt, at, ...(o.about ? { about: o.about.slice(0, 300) } : {}), ...(o.subject ? { subject: o.subject } : {}) } } as never,
   })
+  if (o.subject) exec.setJobSubject(r.job.id, o.subject)
   return { ...await viewOf(exec, receipt, r.job), duplicate: r.duplicate }
 }
 

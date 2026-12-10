@@ -1,0 +1,43 @@
+// WFE's browser contract (purify_agdev p1, docs/client-contract.md): the declarations and pure
+// functions a browser client uses — response types of the HTTP API, the workflow model, and the
+// compilation, validation, canonical form and layout the editor runs locally for a preview. The
+// core stays the authority: a client's local result is a preview, and every write is validated
+// here again. Everything this module reaches is browser-safe: no server module, no Node module.
+// scripts/client-surface.ts checks that and exports the closure for a client to vendor.
+
+export * as api from './api.ts'
+export * as approval from './approval.ts'
+export * as assessment from './assessment.ts'
+export * as canonical from './canonical.ts'
+export * as catalog from './catalog.ts'
+export * as compile from './compile.ts'
+export * as context from './context.ts'
+export * as cycle from './cycle.ts'
+export * as drafts from './drafts.ts'
+export * as expectations from './expectations.ts'
+export * as humanReview from './humanReview.ts'
+export * as knowledge from './knowledge.ts'
+export * as layout from './layout.ts'
+export * as model from './model.ts'
+export * as nodeCatalog from './nodeCatalog.ts'
+export * as run from './run.ts'
+export * as services from './services.ts'
+export * as sharedWorkflow from './sharedWorkflow.ts'
+export * as status from './status.ts'
+export * as usage from './usage.ts'
+export * as validate from './validate.ts'
+export * as workflowTalk from './workflowTalk.ts'
+export * as view_catalog from './views/catalog.ts'
+export * as view_catalogDrafts from './views/catalogDrafts.ts'
+export * as view_knowledge from './views/knowledge.ts'
+export * as view_manifests from './views/manifests.ts'
+export * as view_methods from './views/methods.ts'
+export * as view_nodeExamples from './views/nodeExamples.ts'
+export * as view_nodeProposals from './views/nodeProposals.ts'
+export * as view_publicationFacts from './views/publicationFacts.ts'
+export * as view_servesPage from './views/servesPage.ts'
+export * as view_sharedService from './views/sharedService.ts'
+export * as view_sharedUsage from './views/sharedUsage.ts'
+export * as view_summon from './views/summon.ts'
+export * as view_workflowChoices from './views/workflowChoices.ts'
+export * as view_workflowExamples from './views/workflowExamples.ts'

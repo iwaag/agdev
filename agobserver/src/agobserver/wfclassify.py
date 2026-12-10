@@ -26,6 +26,7 @@ SCHEMA = "ag.wfe-observation.v1"
 TIMING = {
     "lost_grace": 180,         # an open attempt whose process is gone: the executor's reconcile ends it within 60 s
     "unowned_grace": 180,      # ready work / a recorded answer without a job: reconcile re-queues answers within 60 s
+    "unowned_stop_grace": 1800,  # failure_farming p2: stopped, nothing failed, nobody named — told to the owners after this
     "quiet_log": 900,          # a live attempt whose log has not moved for this long is not evidently working
     "tool_grace": 60,          # an open tool call is a wait up to its declared timeout plus this
     "judge_after": 300,        # an uncertain attempt is judged by the local model this long after first suspicion
@@ -124,6 +125,8 @@ def cause_text(cause: dict | None) -> str | None:
         return f"{nodes} left running at exit"
     if code == "left-ready":
         return f"{nodes} left ready at exit, nothing waiting"
+    if code == "review-unprepared":
+        return f"human review {nodes} ready, not handed to the person (no wfe review prepare): the run's agent owes it"
     if code == "nothing-recorded":
         return f"ended with nothing of its work recorded ({nodes} never started)"
     if code == "missed-event":
@@ -140,6 +143,9 @@ def cause_signature(cause: dict | None) -> str | None:
     kind and what it names (nodes, or delegations — not event numbers)."""
     if not cause:
         return None
+    if cause.get("code") == "process" and cause.get("kind"):
+        # failure_farming p3: an end of a known kind (auth, timeout) is not "the same cause" as a crash.
+        return f"process:{cause.get('kind')}"
     named = sorted(cause.get("nodes") or []) or sorted({str(e.get("delegation")) for e in cause.get("events") or []})
     return f"{cause.get('code')}:{','.join(named)}"
 
@@ -184,6 +190,9 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
     evidence = _compact(run) if ident.get("uid") else {"source": run.get("source"), "unavailable": run.get("unavailable")}
     src = run.get("source") or {}
     problems = run.get("problems") or []
+    # fixes/longtask_board p3: a deleted run was finished; its folder went after its keep. Nothing to watch.
+    if src.get("state") == "deleted":
+        return Finding(**base, condition="terminal", kind="deleted", fact=str(src.get("problem")), evidence=evidence)
     # Nothing is concluded from a record that cannot be read, or read consistently, or that two registrations claim.
     if src.get("state") != "ok" or not ident.get("uid"):
         return Finding(**base, condition="unobservable", family="observation", episode=f"{src.get('state')}",
@@ -219,6 +228,13 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
         return Finding(**base, condition="terminal", kind="cancelled" if run.get("cancelled") else "completed", evidence=evidence)
     if hold and hold.get("human"):
         return Finding(**base, condition="respected-hold", kind="stopped", fact=f"held by {hold.get('by')}: {hold.get('reason')}", evidence=evidence)
+    if hold and hold.get("handoff") and not opened:
+        # failure_farming p2: whoever concluded that a person must act recorded it (`wfe run handoff`):
+        # the person's move, quiet here; the monitor relays the words once and closes the incident.
+        ho = hold["handoff"]
+        return Finding(**base, condition="awaiting-person", kind="handed-off",
+                       fact=f"handed to {ho.get('to')} by {ho.get('by')}: {ho.get('needs')}" + (f" — then: {ho.get('then')}" if ho.get("then") else ""),
+                       since=ts(ho.get("at")), evidence=evidence)
     if hold and hold.get("kind") in ("interrupted", "unknown") and not opened:
         last = attempts.get("last") or {}
         episode = last.get("id") or f"seq:{run.get('seq')}"
@@ -235,6 +251,7 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
         again = repeated(attempts)
         if again:
             n, sig = again
+            evidence = {**evidence, "repeat_signature": sig}
             # project_migration p8 ex1: the same cause after recoveries is not lifted again.
             return Finding(**base, condition="interrupted", family="attempt", episode=episode, kind="repeated",
                            fact=f"held {hold['kind']} after attempt {episode}: {detail} — the same cause ({sig}) after {n} recoveries in a row; recovering again would repeat it",
@@ -290,6 +307,13 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
         # improve_wfrun p4: what the job waits for is coordination's decision (awaiting), a deferral (its time or
         # event), or its node's next claim (admitted). A deferral past its time without a later decision is
         # a reconsideration that did not happen: told to the owners after its grace (WFE wakes coordination itself).
+        # fixes/run_selflock: a job the run's own state keeps from starting (its context cannot be
+        # prepared). WFE keeps it queued and tries again; one that lasts is told to the owners.
+        blocked = job.get("blocked") or None
+        if blocked and job.get("state") == "queued":
+            return Finding(**base, condition="queue-stalled", family="queue", episode=str(job.get("id")), kind="blocked",
+                           fact=f"{job.get('kind')} job {job.get('id')} cannot start: {blocked.get('reason')} — it stays queued and starts once the cause is gone",
+                           since=ts(blocked.get("since")), grace=timing["queue_stall"], recover=False, evidence=evidence)
         admission = str(job.get("admission") or "")
         until = job.get("deferUntil")
         if admission == "deferred" and until and (ts(until) or now) < now:
@@ -324,6 +348,23 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
     # A recorded failure (execution `stopped`) or anything else nobody is
     # named for: the run's own record is the person's to act on.
     failed = execution.get("failed") or []
+    # failure_farming p2 (ch-0006): stopped with nothing failed, no hold, nothing
+    # asked and nobody named is no one's move — not a quiet wait. Told to the
+    # owners after a grace; warden's `wfe run recover` cannot lift it (no hold).
+    if not failed and not hold and execution.get("state") == "stopped" and responsible in ("", "none"):
+        source = (run.get("input") or {}).get("source") or {}
+        parent = str(source.get("delegation") or "").rsplit("/", 1)[0] if source.get("kind") == "delegation" else ""
+        left = ", ".join(execution.get("blocked") or [])
+        ref = base["ref"]
+        ws = base["workspace"]
+        fact = (f"stopped with nothing failed, nothing running, ready or waiting, and nobody named to continue it"
+                f"{f' (left: {left})' if left else ''}"
+                f"{f'; the delegating parent {parent} waits for it' if parent else ''}. "
+                f"Usually: drop or reorder what is left (`wfe run adjust {ref} --workspace {ws} …`, then `wfe run resume`), "
+                f"or end it (`wfe run cancel {ref} --workspace {ws} --reason …`).")
+        return Finding(**base, condition="unowned-stop", family="continuation", episode=f"seq:{run.get('seq')}", kind="unowned-stop",
+                       fact=fact, since=ts(waiting.get("since")), grace=timing.get("unowned_stop_grace", 1800.0), recover=False,
+                       evidence=evidence, affected=[uid] + ([parent] if parent else []))
     return Finding(**base, condition="awaiting-person", kind="failed" if failed else str(execution.get("state")),
                    fact=f"{', '.join(failed)} failed; a person decides" if failed else str(waiting.get("reason") or execution.get("state")),
                    evidence=evidence)

@@ -35,7 +35,8 @@ import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFil
 import { dirname, join } from 'node:path'
 import { ID_PATTERN, workspaceRelPath } from '../shared/model.ts'
 import { RUN_RESERVED, RUN_SOURCE, RUNS_DIR, runsRootOf, STATE_DIR } from './layout.ts'
-import { RUN_ID, RUNS_ROOT, runFolder, runKey, type RunRef, type RunStorage } from '../shared/run.ts'
+import { nextRunName, RUN_ID, RUNS_ROOT, runFolder, runKey, type RunRef, type RunStorage } from '../shared/run.ts'
+import { installationSlug, slugAreaDir } from './version.ts'
 import { atomicWrite, readTextOrNull } from './files.ts'
 import { guardRecordRoot, linkRecord, recordRootOf } from './runrecord.ts'
 import { git, gitOk, LOCAL_TRANSPORT } from './git.ts'
@@ -72,7 +73,7 @@ export interface CopyManifest {
   workflow: string
   run: string
   branch: string
-  state: 'creating' | CopyStorage // the working copy's storage state, independent of the run's status (improve_wfrun p2)
+  state: 'creating' | CopyStorage // the working copy's state, independent of the run's status
   created: string
   ready: string | null
   receipt: string | null // the request that reserved it: the same request finds it again
@@ -81,11 +82,10 @@ export interface CopyManifest {
   repositories: CopyRepo[]
   local: string[] // the project's declared run files (workspace-relative) copied into the run envelope
   reconstructed?: string // when the manifest was rebuilt from the copy itself
+  copy?: 'none' // controllable_run p2: no working copy by declaration (execution.copy: none); the envelope holds record/ only
   record?: 'durable' // improve_wfrun p2: the run's folder is in record/ beside the tree; absent, still in the tree (wfe runs relocate)
-  generation?: number // raised by every retirement and restoration; a worker's stale report names an older one
-  lifecycle?: import('./retention.ts').Lifecycle
 }
-export type CopyStorage = 'ready' | 'retiring' | 'retired' | 'restoring'
+export type CopyStorage = 'ready'
 
 export interface RunCopy { ref: RunRef; dir: string; tree: string; manifest: CopyManifest | null; problem: string | null }
 
@@ -99,6 +99,9 @@ export function storageOf(m: CopyManifest): RunStorage {
 // ---- reading the index ------------------------------------------------------------
 
 const copiesRoot = (ws: Workspace) => runsRootOf(ws.shared.reg.path)
+export const copiesRootOf = copiesRoot
+export const COPY_MANIFEST = 'copy.json'
+export const COPY_TREE_GIT = (dir: string) => join(dir, RUN_SOURCE, '.git')
 export const copyDir = (ws: Workspace, ref: RunRef) => join(copiesRoot(ws), ref.workflow, ref.run)
 
 function parseManifest(text: string, ref: RunRef): CopyManifest | string {
@@ -106,7 +109,7 @@ function parseManifest(text: string, ref: RunRef): CopyManifest | string {
   try { m = JSON.parse(text) } catch (e) { return `${MANIFEST} is not JSON (${(e as Error).message})` }
   if (!m || typeof m !== 'object' || m.schema !== COPY_SCHEMA) return `${MANIFEST} is not ${COPY_SCHEMA}`
   if (m.workflow !== ref.workflow || m.run !== ref.run) return `${MANIFEST} names ${m.workflow}/${m.run}, not ${runKey(ref)}`
-  if (typeof m.project !== 'string' || typeof m.branch !== 'string' || !Array.isArray(m.repositories) || !['creating', 'ready', 'retiring', 'retired', 'restoring'].includes(m.state)) return `${MANIFEST} is incomplete`
+  if (typeof m.project !== 'string' || typeof m.branch !== 'string' || !Array.isArray(m.repositories) || !['creating', 'ready'].includes(m.state)) return `${MANIFEST} is incomplete`
   return m
 }
 
@@ -122,7 +125,7 @@ export async function readCopy(ws: Workspace, ref: RunRef): Promise<RunCopy | nu
   if (typeof m === 'string') { out.problem = `the run's working copy is damaged: ${m}`; return out }
   out.manifest = m
   if (m.state === 'creating') out.problem = 'the run\'s working copy is still being created (or its creation was interrupted; the same request finishes it)'
-  else if (m.state === 'ready' && !(await isDir(join(tree, '.git')))) out.problem = `the run's working copy is missing (${COPIES_DIR}/${runKey(ref)}/${TREE} has no repository); its saved branch ${m.branch} is in the project's repositories`
+  else if (m.state === 'ready' && m.copy !== 'none' && !(await isDir(join(tree, '.git')))) out.problem = `the run's working copy is missing (${COPIES_DIR}/${runKey(ref)}/${TREE} has no repository); its saved branch ${m.branch} is in the project's repositories`
   return out
 }
 
@@ -139,9 +142,9 @@ export async function listCopies(ws: Workspace, workflow?: string): Promise<RunC
 }
 
 // The workspace a run's files are read and written in, never materializing
-// anything: its copy when the copy is ready; the durable record when it has no
-// usable tree (retired, on its way there or back, or missing, which stays
-// reported as a problem of the tree); else the project workspace (runs recorded
+// anything: its copy when the copy is ready; the durable record when its tree
+// is missing (reported as a problem of the tree); a deleted run's record,
+// read-only (deletedSpace); else the project workspace (runs recorded
 // before p9's migration that stay where they are, and runs created there by an
 // IDE agent). A copy that cannot be used and has no durable record is refused
 // with its problem, never replaced by the project tree's snapshot of the same run.
@@ -151,21 +154,20 @@ export async function runSpace(ws: Workspace, ref: RunRef): Promise<Workspace> {
     ws = ws.copyOf.shared
   }
   const c = await readCopy(ws, ref)
-  if (!c) return ws
-  if (c.manifest?.record === 'durable' && (c.manifest.state !== 'ready' || c.problem)) return recordWorkspace(ws, c)
+  if (!c) return (await deletedSpace(ws, ref)) ?? ws
+  if (c.manifest?.copy === 'none' && !c.problem) return recordWorkspace(ws, c, true)
+  if (c.manifest?.record === 'durable' && c.problem) return recordWorkspace(ws, c)
   if (c.problem || !c.manifest) throw new RequestError(409, `run ${runKey(ref)}: ${c.problem}`, { code: 'run-copy' })
   return copyWorkspace(ws, c)
 }
 
 // The run's working tree, for what needs the project's code: publishing,
-// integrating, executing. A run without a ready tree is refused with its state
-// and what to do; only an explicit restoration brings one back.
+// integrating, executing. A run without a ready tree is refused.
 export async function treeSpace(ws: Workspace, ref: RunRef): Promise<Workspace> {
   const space = await runSpace(ws, ref)
-  if (!space.copyOf?.treeless) return space
+  if (!space.copyOf?.treeless || space.copyOf.copyless) return space
+  if (space.copyOf.deleted) throw deletedError(ref, space.copyOf.deleted)
   const c = await readCopy(ws.shared, ref)
-  const state = c?.manifest?.state
-  if (state === 'retired' || state === 'retiring' || state === 'restoring') throw new RequestError(409, `run ${runKey(ref)}: its working copy is ${state}; its record stays readable${state === 'retired' ? ` and wfe run restore ${runKey(ref)} brings the copy back` : ''}`, { code: 'run-retired' })
   throw new RequestError(409, `run ${runKey(ref)}: ${c?.problem ?? 'it has no working copy'}`, { code: 'run-copy' })
 }
 
@@ -180,10 +182,67 @@ export function copyWorkspace(ws: Workspace, c: RunCopy): Workspace {
 
 // A run without a usable tree, read from its record root: the same relative
 // paths, no repository.
-export function recordWorkspace(ws: Workspace, c: RunCopy): Workspace {
+// `copyless` (controllable_run p2): the run never had a tree, by declaration; it is executed there.
+export function recordWorkspace(ws: Workspace, c: RunCopy, copyless = false): Workspace {
   const shared = ws.shared
   const root = recordRootOf(c.dir)
-  return new Workspace({ ...shared.reg, path: root }, { shared, ref: c.ref, dir: c.dir, recordRoot: root, owner: recordOwner(c.manifest!), treeless: true })
+  return new Workspace({ ...shared.reg, path: root }, { shared, ref: c.ref, dir: c.dir, recordRoot: root, owner: copyless ? '.' : recordOwner(c.manifest!), treeless: true, ...(copyless ? { copyless: true } : {}) })
+}
+
+// A deleted run (fixes/longtask_board p3, discard.ts), read-only: its record from
+// the project's checkout when it is there, else from the default branch as last
+// fetched (extracted once into <workspace>/.agdev/runs/.deleted/<wf>/<run>/), else
+// nothing but its tombstone. Never written: writes are refused as `run-deleted`.
+export async function deletedSpace(ws: Workspace, ref: RunRef): Promise<Workspace | null> {
+  const shared = ws.shared
+  const { tombstoneOf } = await import('./discard.ts')
+  const t = await tombstoneOf(shared, ref) ?? await elsewhere(shared, ref)
+  if (!t) return null
+  const mk = (root: string) => new Workspace({ ...shared.reg, path: root }, { shared, ref, recordRoot: root, treeless: true, deleted: t })
+  if (await isDir(join(shared.root, runFolder(ref)))) return mk(shared.root)
+  const cache = join(copiesRoot(shared), '.deleted', ref.workflow, ref.run)
+  if (!(await isDir(cache))) {
+    await mkdir(cache, { recursive: true })
+    const head = (await git(shared.root, ['rev-parse', '-q', '--verify', 'refs/remotes/origin/HEAD'])).stdout.trim()
+      || (await git(shared.root, ['rev-parse', '-q', '--verify', 'refs/remotes/origin/main'])).stdout.trim()
+    if (head) {
+      const ls = await git(shared.root, ['ls-tree', '-r', '-z', '--name-only', head, '--', runFolder(ref)])
+      for (const path of ls.stdout.split('\0').filter(Boolean)) {
+        const b = await (await import('./git.ts')).gitBytes(shared.root, ['cat-file', 'blob', `${head}:${path}`], { timeoutMs: 60_000, maxBuffer: 256 * 1024 * 1024 })
+        if (b.code !== 0) continue
+        await mkdir(dirname(join(cache, path)), { recursive: true })
+        await writeFile(join(cache, path), b.stdout)
+      }
+    }
+  }
+  return mk(cache)
+}
+// A run another installation made in a repository this one shares (shared_remote p1): its id does not carry this
+// installation's slug, and the project tree holds its committed summary.json but no run.json. Read-only, like a
+// deleted run; its full record is in the WFE of the installation that made it.
+async function elsewhere(shared: Workspace, ref: RunRef): Promise<import('./discard.ts').Tombstone | null> {
+  const slug = installationSlug()
+  if (!slug || ref.run.startsWith(`run-${slug}-`) || !/^run-[a-z0-9]+-\d+$/.test(ref.run)) return null
+  const dir = join(shared.root, runFolder(ref))
+  if (await stat(join(dir, 'run.json')).then(() => true, () => false)) return null
+  let text = await readTextOrNull(join(dir, 'summary.json')).catch(() => null)
+  // A workspace behind its default branch (or not fast-forwarded because it has local work) does not hold the run
+  // yet: read it from the default branch as last fetched, as a deleted run is (shared_remote p2).
+  if (text === null) {
+    const head = (await git(shared.root, ['rev-parse', '-q', '--verify', 'refs/remotes/origin/HEAD'])).stdout.trim()
+      || (await git(shared.root, ['rev-parse', '-q', '--verify', 'refs/remotes/origin/main'])).stdout.trim()
+    const shown = head ? await git(shared.root, ['show', `${head}:${runFolder(ref)}/summary.json`]) : null
+    if (shown && shown.code === 0) text = shown.stdout
+  }
+  let s: import('../shared/runSummary.ts').RunRecordSummary | null = null
+  try { s = text ? JSON.parse(text) : null } catch { s = null }
+  if (!s) return null
+  return { run: ref.run, at: s.ended ?? s.updated, by: `installation ${ref.run.split('-')[1]}`, why: 'elsewhere', state: s.state, cancelled: false, branch: null, summary: s }
+}
+
+export function deletedError(ref: RunRef, t: { at: string; why?: string; by?: string }) {
+  if (t.why === 'elsewhere') return new RequestError(409, `run ${runKey(ref)} was made by another installation (${t.by}) sharing this repository; here it is read-only from its committed documents and summary.json. Its full record is in that installation's WFE.`, { code: 'run-elsewhere' })
+  return new RequestError(409, `run ${runKey(ref)} was deleted on ${t.at} (a finished run's folder is deleted after its keep; docs/storage.md *Lifetime*); its record is read-only. A redo is a new run.`, { code: 'run-deleted' })
 }
 
 // Changes the manifest under its lock; returns what was written.
@@ -219,7 +278,24 @@ export async function usedRuns(ws: Workspace, project: string, workflow: string,
   for (const d of await readdir(join(copiesRoot(ws), workflow), { withFileTypes: true }).catch(() => [])) if (d.isDirectory() && RUN_ID.test(d.name)) used.add(d.name)
   const refs = await git(ws.root, ['for-each-ref', '--format=%(refname)', `refs/heads/wfe/${project}/${workflow}/`, `refs/remotes/origin/wfe/${project}/${workflow}/`])
   for (const line of refs.stdout.split('\n')) { const m = /\/(run-[a-z0-9][a-z0-9_.-]*)$/.exec(line.trim()); if (m) used.add(m[1]) }
+  // fixes/longtask_board p3: a deleted run leaves no folder and no branch; its
+  // number stays taken through the high-water mark and its tombstone.
+  const { readLast, tombstones } = await import('./discard.ts')
+  const last = await readLast(ws, workflow)
+  if (last) used.add(last)
+  for (const run of (await tombstones(ws, workflow)).keys()) used.add(run)
   return used
+}
+
+// Whether a project's root repository is registered on a shared remote (shared_remote p1).
+async function onSharedRemote(project: string, registryFile?: string): Promise<boolean> {
+  const area = slugAreaDir()
+  const file = registryFile ?? process.env.WFE_REGISTRY ?? (area ? join(area, 'registry.json') : null)
+  if (!file) return false
+  const { loadRegistry } = await import('./registry.ts')
+  const reg = await loadRegistry(file).catch(() => null)
+  const root = reg?.projects.find(p => p.id === project)?.root
+  return !!root && !!reg?.repositories.find(r => r.key === root)?.gitea.origin
 }
 
 // Runs `f` holding the workspace's allocation lock (run numbers).
@@ -234,7 +310,7 @@ export async function allocating<T>(ws: Workspace, f: () => Promise<T>): Promise
 // of that name refuses it.
 // published (improve_wfrun p1): the copy is made from that resolved source,
 // read from the access caches, not from the workspace.
-export interface ReserveOptions { project: string; workflow: string; name?: string; receipt?: string; adopt?: boolean; published?: { ctx: AccessContext; source: PublishedSource } }
+export interface ReserveOptions { project: string; workflow: string; name?: string; receipt?: string; adopt?: boolean; published?: { ctx: AccessContext; source: PublishedSource }; copyless?: boolean }
 
 // The copy a request reserved, by its receipt (finished or not).
 export async function copyByReceipt(ws: Workspace, receipt: string): Promise<RunCopy | null> {
@@ -265,19 +341,25 @@ export async function reserve(ws: Workspace, o: ReserveOptions, env: Record<stri
       if (!run) throw new RequestError(400, 'adopting a run needs its name')
       const branch = await git(ws.root, ['for-each-ref', '--format=%(refname)', `refs/heads/${runBranch(o.project, { workflow: o.workflow, run })}`, `refs/remotes/origin/${runBranch(o.project, { workflow: o.workflow, run })}`])
       if (await isDir(copyDir(ws, { workflow: o.workflow, run })) || branch.stdout.trim()) throw new RequestError(409, `run ${o.workflow}/${run} already has a working copy or a run branch; nothing was changed`)
-    } else if (run) { if (used.has(run)) throw new RequestError(409, `run ${o.workflow}/${run} already exists (a record, a working copy or a run branch); nothing was changed. Choose another name or omit it for the next number.`) }
+    } else if (run) {
+      // shared_remote p1: another installation writes run branches into the same repository; a name it could also
+      // choose is refused, so a run branch, its output locator and its cleanup always name their producer.
+      const slug = installationSlug()
+      if (slug && !run.startsWith(`run-${slug}-`) && await onSharedRemote(o.project, o.published?.ctx.registryFile)) throw new RequestError(409, `${o.project} is used in place on a shared remote with other installations: a run name chosen here must begin with run-${slug}- (this installation's slug); nothing was changed`)
+      if (used.has(run)) throw new RequestError(409, `run ${o.workflow}/${run} already exists (a record, a working copy or a run branch); nothing was changed. Choose another name or omit it for the next number.`) }
     else {
-      const nums = [...used].map(r => /^run-(\d+)$/.exec(r)?.[1]).filter((x): x is string => !!x).map(Number)
-      run = `run-${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(3, '0')}`
+      run = nextRunName(used, installationSlug())
     }
     const ref = { workflow: o.workflow, run }
-    const { repositories, from } = o.published ? { repositories: await planPublished(o.published.ctx, o.published.source), from: 'published' as const } : await planRepositories(ws)
+    const { repositories, from } = o.copyless ? { repositories: [] as CopyRepo[], from: o.published ? 'published' as const : 'workspace' as const } : o.published ? { repositories: await planPublished(o.published.ctx, o.published.source), from: 'published' as const } : await planRepositories(ws)
     const src = o.published?.source
-    const manifest: CopyManifest = { schema: COPY_SCHEMA, project: o.project, workspace: ws.reg.id, workflow: o.workflow, run, branch: runBranch(o.project, ref), state: 'creating', created: now(), ready: null, receipt: o.receipt ?? null, baseFrom: from, ...(src ? { source: { project: src.project, repository: src.repository, branch: src.branch, commit: src.commit, selector: src.selector } } : {}), repositories, local: [] }
+    const manifest: CopyManifest = { schema: COPY_SCHEMA, project: o.project, workspace: ws.reg.id, workflow: o.workflow, run, branch: runBranch(o.project, ref), state: 'creating', created: now(), ready: null, receipt: o.receipt ?? null, baseFrom: from, ...(o.copyless ? { copy: 'none' as const } : {}), ...(src ? { source: { project: src.project, repository: src.repository, branch: src.branch, commit: src.commit, selector: src.selector } } : {}), repositories, local: [] }
     const dir = copyDir(ws, ref)
     await mkdir(join(root, o.workflow), { recursive: true })
     await mkdir(dir) // exclusive: the reservation
     await atomicWrite(join(dir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`)
+    // The high-water mark (fixes/longtask_board p3): the next number, whatever is deleted meanwhile.
+    if (nextRunName([...used, run], installationSlug()) === nextRunName([run], installationSlug())) await atomicWrite((await import('./discard.ts')).lastFile(ws, o.workflow), `${run}\n`)
     return { ref, manifest, existing: false }
   })
 }
@@ -315,7 +397,8 @@ async function planPublished(ctx: AccessContext, src: PublishedSource): Promise<
   const { gitmodules } = await import('./agdev.ts')
   const urlOf = (fullName: string) => { const [o, n] = fullName.split('/'); return host(ctx).cloneUrl(o, n) }
   const root = await locate(ctx, src.project, '.', { rev: src.commit })
-  const out: CopyRepo[] = [{ path: '.', kind: 'root', initialized: true, base: src.commit, branch: null, target: src.branch, url: urlOf(root.repository.fullName) }]
+  // shared_remote p1: each repository's URL is the server it was read from.
+  const out: CopyRepo[] = [{ path: '.', kind: 'root', initialized: true, base: src.commit, branch: null, target: src.branch, url: root.repository.url ?? urlOf(root.repository.fullName) }]
   const walk = async (dir: string, prefix: string, commit: string, depth: number) => {
     const mods = await git(dir, ['show', `${commit}:.gitmodules`])
     for (const m of mods.code === 0 && depth < 8 ? gitmodules(mods.stdout) : []) {
@@ -325,7 +408,7 @@ async function planPublished(ctx: AccessContext, src: PublishedSource): Promise<
       if (!link) { out.push({ path, kind: 'submodule', initialized: false, base: null, branch: null, target: null, url: null, problem: 'no gitlink at this revision' }); continue }
       try {
         const l = await locate(ctx, src.project, path, { rev: src.commit })
-        out.push({ path, kind: 'submodule', initialized: true, base: link, branch: null, target: l.repository.defaultBranch, url: urlOf(l.repository.fullName) })
+        out.push({ path, kind: 'submodule', initialized: true, base: link, branch: null, target: l.repository.defaultBranch, url: l.repository.url ?? urlOf(l.repository.fullName) })
         await walk(l.dir, path, link, depth + 1)
       } catch (e) {
         out.push({ path, kind: 'submodule', initialized: false, base: link, branch: null, target: null, url: null, problem: (e as Error).message })
@@ -396,6 +479,14 @@ export async function materialize(ws: Workspace, ref: RunRef, env: Record<string
     if (!c?.manifest) throw new RequestError(409, `run ${runKey(ref)}: ${c?.problem ?? 'no reservation'}`)
     const m = c.manifest
     if (m.state !== 'creating') return c
+    // controllable_run p2: a run without a copy by declaration gets its record folder and run files only.
+    if (m.copy === 'none') {
+      m.local = await runFiles(ws, dir)
+      await guardRecordRoot(recordRootOf(dir))
+      m.record = 'durable'; m.state = 'ready'; m.ready = now()
+      await atomicWrite(join(dir, MANIFEST), `${JSON.stringify(m, null, 2)}\n`)
+      return { ...c, manifest: m, problem: null }
+    }
     const tree = c.tree
     const root = m.repositories.find(r => r.path === '.')!
     // A published copy is cloned from the access caches at its recorded
@@ -520,7 +611,7 @@ export async function prepareCopy(ws: Workspace, o: ReserveOptions, env: Record<
 
 // ---- reconstruction -------------------------------------------------------------------
 
-export interface IndexEntry { ref: string; state: 'ready' | 'creating' | 'damaged' | 'rebuilt' | 'retiring' | 'retired' | 'restoring'; branch?: string; problem?: string }
+export interface IndexEntry { ref: string; state: 'ready' | 'creating' | 'damaged' | 'rebuilt'; branch?: string; problem?: string }
 
 // The index as it is, or rebuilt: a copy whose manifest is missing or
 // damaged gets one reconstructed from the copy itself — the run branch it
@@ -532,7 +623,7 @@ export async function inspectIndex(ws: Workspace, o: { rebuild?: boolean } = {})
   const out: IndexEntry[] = []
   for (const c of await listCopies(ws)) {
     const ref = runKey(c.ref)
-    if (c.manifest && !c.problem) { out.push({ ref, state: c.manifest.state === 'ready' ? 'ready' : c.manifest.state as IndexEntry['state'], branch: c.manifest.branch }); continue }
+    if (c.manifest && !c.problem) { out.push({ ref, state: c.manifest.state, branch: c.manifest.branch }); continue }
     if (c.manifest?.state === 'creating') { out.push({ ref, state: 'creating', branch: c.manifest.branch, problem: c.problem! }); continue }
     if (!o.rebuild || c.manifest) { out.push({ ref, state: 'damaged', problem: c.problem! }); continue }
     const rebuilt = await reconstruct(ws, c).catch(e => (e as Error).message)

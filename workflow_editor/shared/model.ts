@@ -87,6 +87,36 @@ export const DEFAULT_LANE = 'default'
 // '' (not declared) is `fresh`. Records stay authoritative either way.
 export const SESSION_POLICIES = ['fresh', 'run'] as const
 export type SessionPolicy = typeof SESSION_POLICIES[number]
+// fixes/longtask_board p3: how long a finished run's folder is kept (docs/storage.md *Lifetime*):
+// '<n>h' or '<n>d', from 1 h to 30 d; the age in ms, or null when it is not a valid keep.
+export const KEEP_PATTERN = /^([1-9][0-9]*)(h|d)$/
+export const KEEP_DEFAULT_MS = 24 * 3_600_000
+export const KEEP_MAX_MS = 30 * 86_400_000
+export const keepMs = (v: string | undefined | null): number | null => {
+  const m = KEEP_PATTERN.exec((v ?? '').trim())
+  const ms = m ? Number(m[1]) * (m[2] === 'd' ? 86_400_000 : 3_600_000) : null
+  return ms !== null && ms <= KEEP_MAX_MS ? ms : null
+}
+// controllable_run p1: what a workflow's runs leave in the repository (docs/storage.md *What a run
+// commits*): `all` the whole run folder (absent = all), `documents` the prose and a summary.json,
+// `none` nothing. Frozen into the run at creation (definition.record).
+export const RECORD_MODES = ['all', 'documents', 'none'] as const
+export type RecordMode = typeof RECORD_MODES[number]
+export const declaredRecordMode = (x: { record?: { repository?: string } } | undefined | null): RecordMode | null => ((RECORD_MODES as readonly string[]).includes(x?.record?.repository ?? '') ? x!.record!.repository as RecordMode : null)
+export const recordModeOf = (w: { record?: { repository?: string } } | undefined | null): RecordMode => declaredRecordMode(w) ?? 'all'
+// controllable_run p4: a run's mode resolves from its workflow, then its project (project.yaml
+// `record.repository`), then the installation (<area>/record.json); absent everywhere = all.
+export type RecordFrom = 'workflow' | 'project' | 'installation' | 'builtin'
+export function resolveRecordMode(o: { workflow: Workflow; project?: Project | null; installation?: RecordMode | null }): { mode: RecordMode; from: RecordFrom } {
+  const w = declaredRecordMode(o.workflow)
+  if (w) return { mode: w, from: 'workflow' }
+  const p = declaredRecordMode(o.project)
+  if (p) return { mode: p, from: 'project' }
+  if (o.installation) return { mode: o.installation, from: 'installation' }
+  return { mode: 'all', from: 'builtin' }
+}
+// controllable_run p2: whether a workflow's runs get no working copy (execution.copy: none).
+export const copylessOf = (w: { execution?: { copy?: string } } | undefined | null): boolean => w?.execution?.copy === 'none'
 export const sessionPolicyOf = (ex: { session?: string } | undefined): SessionPolicy => (ex?.session === 'run' ? 'run' : 'fresh')
 // How a node looks (p7), independent of what it does: an icon and a color
 // token of the editor's palette. Display only — never part of a digest, the
@@ -134,10 +164,69 @@ export interface WorkflowNode {
   specializes?: Specializes
   // improve_workflow p3 (docs/knowledge.md *On a node*): the knowledge the author points at.
   knowledge?: KnowledgeAttachment[]
+  // workflow_oriented p2 (docs/contract.md *A node's guide*): what an agent must know at this node,
+  // given in full when the node starts (wfe run start answers with it). A file in the notation of
+  // execution.guides (a project-relative path, or <project>:<path>), or a text of its own (any value
+  // that is not one path ending in .md or .txt). Outside digests and the compiled graph.
+  guide?: string
+  // general_workflow p2 (docs/shared-workflows.md *Fragments in a project's workflow*):
+  // the node came from a fragment of the catalog put at position `at` (or, with
+  // `position: true`, it is that position itself, not yet expanded). Provenance:
+  // outside digests and the compiled graph.
+  fragment?: FragmentRef
 }
+export interface FragmentRef {
+  id: string; revision: number; at: string; position?: boolean; entry?: boolean; exit?: boolean
+  // general_workflow p3 (docs/shared-workflows.md *A fragment specialized at its position*):
+  // on a position, what is the workflow's own inside the fragment (as written); on an
+  // expanded node, whether it is the workflow's own (`with`: texts changed, `replace`:
+  // a node of the workflow's own) and what its position specialized (inner node ids).
+  spec?: PositionSpec
+  own?: 'with' | 'replace'
+  specialized?: { with?: string[]; replace?: string[]; omit?: string[] }
+}
+// `with`: per inner node, texts changed as a template node's overrides; `replace`: per
+// inner node, a whole node of the workflow's own at that place (edges kept); `omit`:
+// inner nodes left out, their neighbours joined. The entry and the exit are not omitted.
+export interface PositionSpec { with?: Record<string, Record<string, unknown>>; replace?: Record<string, Record<string, unknown>>; omit?: string[] }
+export const POSITION_KEYS = ['with', 'replace', 'omit'] as const
+export const POSITION_OVERRIDES = ['name', 'description', 'repositories', 'confirms', 'expectations', 'guide'] as const
+// The shape of a position's specialization (the fragment's node ids are checked at expansion).
+export function positionSpecOf(value: Record<string, unknown>, bad: (message: string) => void): PositionSpec | undefined {
+  const spec: PositionSpec = {}
+  const rec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+  for (const k of Object.keys(value)) if (k !== 'fragment' && !(POSITION_KEYS as readonly string[]).includes(k)) bad(`a fragment position has fragment: <id> and optionally ${POSITION_KEYS.join(', ')}; "${k}" is not one of them`)
+  if (value.with !== undefined && value.with !== null) {
+    if (!rec(value.with)) bad('with: expected a mapping {<inner node>: {name?, description?, repositories?, confirms?, expectations?}}')
+    else for (const [n, o] of Object.entries(value.with)) {
+      if (!rec(o)) { bad(`with.${n}: expected a mapping of ${POSITION_OVERRIDES.join(', ')}`); continue }
+      const extra = Object.keys(o).filter(k => !(POSITION_OVERRIDES as readonly string[]).includes(k))
+      if (extra.length) bad(`with.${n}: ${extra.join(', ')} cannot be changed at a position (only ${POSITION_OVERRIDES.join(', ')}; a different node is replace: {${n}: …})`)
+      ;(spec.with ??= {})[n] = o
+    }
+  }
+  if (value.replace !== undefined && value.replace !== null) {
+    if (!rec(value.replace)) bad('replace: expected a mapping {<inner node>: <a whole node>}')
+    else for (const [n, o] of Object.entries(value.replace)) {
+      if (!rec(o)) { bad(`replace.${n}: expected a node (a mapping with type, name, description …)`); continue }
+      if ('fragment' in o) bad(`replace.${n}: a fragment does not replace a node of a fragment`)
+      ;(spec.replace ??= {})[n] = o
+    }
+  }
+  if (value.omit !== undefined && value.omit !== null) {
+    if (!Array.isArray(value.omit) || value.omit.some(x => typeof x !== 'string' || !x)) bad('omit: expected a list of inner node ids')
+    else if (value.omit.length) spec.omit = [...value.omit as string[]]
+  }
+  for (const n of Object.keys(spec.with ?? {})) if (spec.replace?.[n] || spec.omit?.includes(n)) bad(`${n} is changed by with and also ${spec.replace?.[n] ? 'replaced' : 'omitted'}; one of them`)
+  for (const n of Object.keys(spec.replace ?? {})) if (spec.omit?.includes(n)) bad(`${n} is replaced and also omitted; one of them`)
+  return spec.with || spec.replace || spec.omit ? spec : undefined
+}
+export const FRAGMENT_NODE_TYPE = 'fragment' // the type of an unexpanded position
 // What the author expects of a node's result. `strength` is plain text so a
 // wrong value is representable and reported; absent reads as `preferred`.
-export interface NodeExpectation { key: string; strength?: string; note?: string }
+// condition (situation_aware_workflow p1, docs/contract.md *Machine conditions*): on `conditional`, a condition WFE
+// evaluates itself (routine-review); the note keeps explaining it.
+export interface NodeExpectation { key: string; strength?: string; note?: string; condition?: string }
 // Provenance of a replacement: the example nodes and the definition revision
 // they were read from. A record, like the revision's reason.
 export interface Specializes { examples: string[]; revision: string }
@@ -154,11 +243,20 @@ export interface Edge { from: string; to: string }
 export interface ApprovalRecord { digest: string; approver: string; at: string }
 export interface Point { x: number; y: number }
 
+// workflow_oriented p1: `when` — the desires a workflow is for; `not` — what looks like
+// them and belongs elsewhere (naming where); `needs` — what a request brings for a run to start well.
+export interface Serves { when: string; not?: string; needs?: string }
+export const SERVES_WHEN_MAX = 300
+// workflow_oriented p2: a node's guide is a file when it is one path ending in .md or .txt.
+export const isGuideFile = (g: string) => /^[^\s]+\.(md|txt)$/.test(g.trim())
 export interface Workflow {
   schema: string
   id: string
   name: string
   intent: string
+  // workflow_oriented p1 (docs/contract.md *Serves*): which desires this workflow is for,
+  // in the words of a request; read by whoever chooses a workflow. Outside the digests.
+  serves?: Serves
   repositories: Record<string, RepositoryBinding>
   nodes: Record<string, WorkflowNode>
   edges: Edge[]
@@ -167,14 +265,26 @@ export interface Workflow {
   // representable and reported by validation ('' = the file declares none);
   // the three steps (p8/ex2) are booleans when the file has them.
   documentation: Documentation
-  execution: { agent: string; profile: string; guides: string[]; session?: string; node?: string; lane?: string } // session: '' or absent = fresh (SESSION_POLICIES); node (project_migration p7): the execution node its runs are performed on, '' or absent = the project's or the area's default; lane (project_migration p8): the worker lane its attempts are claimed in, '' or absent = the project's or `default`
+  execution: { agent: string; profile: string; guides: string[]; session?: string; node?: string; lane?: string; method?: string; keep?: string; copy?: string } // copy (controllable_run p2, docs/storage.md *Runs without a copy*): 'none' = no working copy (absent = a copy); keep (fixes/longtask_board p3, docs/storage.md *Lifetime*): '<n>h|<n>d' (1 h … 30 d), absent = 24 h; method (doer p1, docs/execution-methods.md): builtin | <project>/<id>, '' or absent = the installation's default; session: '' or absent = fresh (SESSION_POLICIES); node (project_migration p7): the execution node its runs are performed on, '' or absent = the project's or the area's default; lane (project_migration p8): the worker lane its attempts are claimed in, '' or absent = the project's or `default`
   // cluster_teamwork p4: `requests` — whether the workflow takes requests at
   // all (delegations, submissions), whatever their route. Absent: what
   // `zulip` said (requests unless `zulip: ""`); see acceptsRequests.
   intake: { zulip: string; requests?: boolean }
+  // controllable_run p1: what its runs leave in the repository (RECORD_MODES); absent = all.
+  record?: { repository?: string }
   approvals: Partial<Record<ApprovalKind, ApprovalRecord>>
   layout: { nodes: Record<string, Point> }
+  // general_workflow p1 (docs/shared-workflows.md): the shared workflow of the owner's
+  // catalog this definition was materialized from. Provenance only: outside digests and
+  // the compiled graph, never written by the editor.
+  shared?: SharedProvenance
 }
+// general_workflow p3: on a child, `source` names the parent's catalog it was read from.
+export interface SharedProvenance { id: string; revision: number; catalog: string; source?: { kind: 'cluster'; repository: string; branch: string; commit: string } }
+// A project's reference to a shared workflow (project.yaml workflows.shared): the id, and
+// the bindings and execution the project gives its runs of it (absent: resolved as for
+// any basic workflow, server/basics.ts resolveSettings).
+export interface SharedReference { id: string; repositories?: Record<string, RepositoryBinding>; execution?: Partial<Workflow['execution']>; with?: Record<string, string> }
 
 export interface Project {
   schema: string
@@ -199,19 +309,45 @@ export interface Project {
   // performed on unless the workflow or the request names one; p8: the
   // worker lane they are claimed in unless the workflow names one.
   execution?: { node?: string; lane?: string }
+  // controllable_run p4: the project's default record mode for its runs (docs/storage.md
+  // *What a run commits*); a workflow's own declaration overrides it. Read from the file only.
+  record?: { repository?: string }
   // better_git_strategy p1: the project's local layout around its checkout
   // (docs/storage.md). Workspace-relative paths, outside the reserved
   // source/, .agdev/ and published/. Read from the file only.
   workspace?: WorkspaceLayout
+  // Project services (fixes/project-services, docs/services.md): programs
+  // that keep running for the project. An execution node runs each from a
+  // checkout of the project's committed default branch and restarts it when
+  // that branch moves. Read from the file only.
+  services?: ProjectService[]
+  // general_workflow p1: the shared workflows of the owner's catalog this project refers
+  // to (scope on-reference), or gives settings of its own (any scope). Read from the file only.
+  workflows?: { shared: SharedReference[] }
 }
+export interface ProjectService {
+  id: string
+  description: string
+  node: string // '' = the project's execution.node, else the area's default node
+  start: string // a shell command line, run in `cwd` of the checkout
+  cwd: string // project-relative; '.' = the root
+  port: number | null // up = this port accepts a connection on the node
+  health: string // '' or an HTTP path on `port` that must answer below 500
+  watch: string[] // project-relative paths; empty = any change of the branch restarts it
+  // service_needs p1: names of the secrets it needs. The owner sets each value for this project and service
+  // (wfe services secret set); the node gives them to the process as environment variables of these names.
+  secrets: string[]
+}
+export const SERVICE_SECRET_NAME = /^[A-Z][A-Z0-9_]*$/
+export const SERVICE_ID = /^[a-z][a-z0-9-]{0,31}$/
 export interface WorkspaceLayout {
   directories: string[] // created when the workspace is provisioned
   files: { from: string; to: string }[] // from: source-relative template; to: workspace-relative, written only when absent
   runFiles: string[] // workspace-relative files each run receives at the same place in its envelope
 }
 export const WORKSPACE_RESERVED = ['source', '.agdev', 'published']
-// Names a run envelope holds for agdev (runspace.ts, runrecord.ts, retention.ts, integrate.ts).
-export const RUN_ENVELOPE_RESERVED = ['copy.json', 'source', 'source.removing', 'record', 'record.staging', 'record.old', 'inputs', 'integration', 'archive', 'archive.staging', 'branch-cleanup.json', 'worker-archive', 'tree', 'tree.removing']
+// Names a run envelope holds for agdev (runspace.ts, runrecord.ts, integrate.ts).
+export const RUN_ENVELOPE_RESERVED = ['copy.json', 'source', 'record', 'record.staging', 'record.old', 'inputs', 'integration', 'tree', 'tree.removing']
 // A workspace-relative path, or why it cannot be one.
 export function workspaceRelPath(raw: string): string | { problem: string } {
   const p = typeof raw === 'string' ? raw.trim().replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\.\//, '') : ''
@@ -305,6 +441,14 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
   w.id = text(raw, 'id', '$', issues)
   w.name = text(raw, 'name', '$', issues)
   w.intent = text(raw, 'intent', '$', issues)
+  if (raw.serves !== undefined && raw.serves !== null) {
+    const sv = map(raw, 'serves', '$', issues)
+    const sw: Serves = { when: text(sv, 'when', '$.serves', issues) }
+    const not = text(sv, 'not', '$.serves', issues), needs = text(sv, 'needs', '$.serves', issues)
+    if (not) sw.not = not
+    if (needs) sw.needs = needs
+    w.serves = sw
+  }
   for (const [key, value] of Object.entries(map(raw, 'repositories', '$', issues))) {
     const path = `$.repositories.${key}`
     if (!isRecord(value)) { issues.push({ path, message: 'expected a mapping' }); continue }
@@ -314,6 +458,13 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
   for (const [key, value] of Object.entries(map(raw, 'nodes', '$', issues))) {
     const path = `$.nodes.${key}`
     if (!isRecord(value)) { issues.push({ path, message: 'expected a mapping' }); continue }
+    if (typeof value.fragment === 'string') {
+      // A position: `{fragment: <id>}` in a project's workflow, expanded when the file is read.
+      // general_workflow p3: with what is this workflow's own inside it (with, replace, omit).
+      const spec = positionSpecOf(value, message => issues.push({ path, message }))
+      w.nodes[key] = { type: FRAGMENT_NODE_TYPE, name: `Fragment ${value.fragment}`, description: `The fragment ${value.fragment} of the catalog, put here.`, repositories: [], fragment: { id: value.fragment, revision: 0, at: key, position: true, ...(spec ? { spec } : {}) } }
+      continue
+    }
     const node: WorkflowNode = {
       type: text(value, 'type', path, issues),
       name: text(value, 'name', path, issues),
@@ -326,6 +477,7 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
     if (value.accepts !== undefined && value.accepts !== null) node.accepts = text(value, 'accepts', path, issues)
     if (value.confirms !== undefined && value.confirms !== null) node.confirms = text(value, 'confirms', path, issues)
     if (value.activity !== undefined && value.activity !== null) node.activity = text(value, 'activity', path, issues)
+    if (value.guide !== undefined && value.guide !== null) { const g = text(value, 'guide', path, issues); if (g.trim()) node.guide = g }
     if (value.appearance !== undefined && value.appearance !== null) {
       const a = map(value, 'appearance', path, issues)
       node.appearance = { icon: text(a, 'icon', `${path}.appearance`, issues), color: text(a, 'color', `${path}.appearance`, issues) }
@@ -347,6 +499,7 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
         const e: NodeExpectation = { key: text(x, 'key', p, issues) }
         if (x.strength !== undefined && x.strength !== null) e.strength = text(x, 'strength', p, issues)
         if (x.note !== undefined && x.note !== null) e.note = text(x, 'note', p, issues)
+        if (x.condition !== undefined && x.condition !== null) e.condition = text(x, 'condition', p, issues)
         return [e]
       })
     }
@@ -375,6 +528,18 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
         }
         return [a]
       })
+    }
+    if (isRecord(value.fragment)) {
+      const f = value.fragment
+      node.fragment = { id: String(f.id ?? ''), revision: typeof f.revision === 'number' ? f.revision : 0, at: String(f.at ?? '') }
+      if (f.entry === true) node.fragment.entry = true
+      if (f.exit === true) node.fragment.exit = true
+      if (f.own === 'with' || f.own === 'replace') node.fragment.own = f.own
+      if (isRecord(f.specialized)) {
+        const sp: NonNullable<FragmentRef['specialized']> = {}
+        for (const k of POSITION_KEYS) { const v = (f.specialized as Record<string, unknown>)[k]; if (Array.isArray(v) && v.length) sp[k] = v.map(String) }
+        if (Object.keys(sp).length) node.fragment.specialized = sp
+      }
     }
     w.nodes[key] = node
   }
@@ -406,6 +571,14 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
   if (execution.session !== undefined && execution.session !== null) w.execution.session = text(execution, 'session', '$.execution', issues)
   if (execution.node !== undefined && execution.node !== null) w.execution.node = text(execution, 'node', '$.execution', issues)
   if (execution.lane !== undefined && execution.lane !== null) w.execution.lane = text(execution, 'lane', '$.execution', issues)
+  if (execution.method !== undefined && execution.method !== null) w.execution.method = text(execution, 'method', '$.execution', issues)
+  if (execution.keep !== undefined && execution.keep !== null) w.execution.keep = text(execution, 'keep', '$.execution', issues)
+  if (execution.copy !== undefined && execution.copy !== null) w.execution.copy = text(execution, 'copy', '$.execution', issues)
+  if (raw.record !== undefined && raw.record !== null) {
+    const rec = map(raw, 'record', '$', issues)
+    w.record = {}
+    if (rec.repository !== undefined && rec.repository !== null) w.record.repository = text(rec, 'repository', '$.record', issues)
+  }
   const intake = map(raw, 'intake', '$', issues)
   w.intake = { zulip: intake.zulip === undefined || intake.zulip === null ? 'requests' : text(intake, 'zulip', '$.intake', issues) }
   if (intake.requests !== undefined && intake.requests !== null) {
@@ -422,6 +595,13 @@ export function workflowFromData(raw: unknown): { workflow: Workflow; issues: Sh
       approver: text(value, 'approver', path, issues),
       at: text(value, 'at', path, issues),
     }
+  }
+  if (raw.shared !== undefined && raw.shared !== null) {
+    const sh = map(raw, 'shared', '$', issues)
+    const rev = sh.revision
+    if (typeof rev !== 'number' || !Number.isInteger(rev) || rev < 1) issues.push({ path: '$.shared.revision', message: 'expected a positive integer' })
+    w.shared = { id: text(sh, 'id', '$.shared', issues), revision: typeof rev === 'number' ? rev : 0, catalog: text(sh, 'catalog', '$.shared', issues) }
+    if (isRecord(sh.source) && sh.source.kind === 'cluster') w.shared.source = { kind: 'cluster', repository: String(sh.source.repository ?? ''), branch: String(sh.source.branch ?? ''), commit: String(sh.source.commit ?? '') }
   }
   const layout = map(raw, 'layout', '$', issues)
   for (const [key, value] of Object.entries(map(layout, 'nodes', '$.layout', issues))) {
@@ -456,6 +636,11 @@ export function projectFromData(raw: unknown): { project: Project; issues: Shape
     if (ex.node !== undefined && ex.node !== null) p.execution.node = text(ex, 'node', '$.execution', issues)
     if (ex.lane !== undefined && ex.lane !== null) p.execution.lane = text(ex, 'lane', '$.execution', issues)
   }
+  if (raw.record !== undefined && raw.record !== null) {
+    const rec = map(raw, 'record', '$', issues)
+    p.record = {}
+    if (rec.repository !== undefined && rec.repository !== null) p.record.repository = text(rec, 'repository', '$.record', issues)
+  }
   if (raw.workspace !== undefined && raw.workspace !== null) {
     const w = map(raw, 'workspace', '$', issues)
     const files = Array.isArray(w.files) ? w.files : w.files === undefined || w.files === null ? [] : (issues.push({ path: '$.workspace.files', message: 'expected a list of {from, to}' }), [])
@@ -464,6 +649,55 @@ export function projectFromData(raw: unknown): { project: Project; issues: Shape
       files: files.flatMap((f: unknown, i: number) => isRecord(f) && typeof f.from === 'string' && typeof f.to === 'string' ? [{ from: f.from, to: f.to }] : (issues.push({ path: `$.workspace.files[${i}]`, message: 'expected {from: <source path>, to: <workspace path>}' }), [])),
       runFiles: w['run-files'] === undefined || w['run-files'] === null ? [] : stringList(w, 'run-files', '$.workspace', issues),
     }
+  }
+  if (raw.services !== undefined && raw.services !== null) {
+    p.services = Object.entries(map(raw, 'services', '$', issues)).flatMap(([id, v]) => {
+      const path = `$.services.${id}`
+      if (!isRecord(v)) { issues.push({ path, message: 'expected a mapping with start (and description, node, cwd, port, health, watch, secrets)' }); return [] }
+      let port: number | null = null
+      if (v.port !== undefined && v.port !== null) {
+        if (typeof v.port === 'number' && Number.isInteger(v.port)) port = v.port
+        else issues.push({ path: `${path}.port`, message: 'expected a whole number' })
+      }
+      return [{
+        id, description: text(v, 'description', path, issues), node: text(v, 'node', path, issues), start: text(v, 'start', path, issues),
+        cwd: v.cwd === undefined || v.cwd === null ? '.' : text(v, 'cwd', path, issues), port, health: text(v, 'health', path, issues),
+        watch: v.watch === undefined || v.watch === null ? [] : stringList(v, 'watch', path, issues),
+        secrets: v.secrets === undefined || v.secrets === null ? [] : stringList(v, 'secrets', path, issues),
+      }]
+    })
+  }
+  if (raw.workflows !== undefined && raw.workflows !== null) {
+    const wf = map(raw, 'workflows', '$', issues)
+    const items = wf.shared === undefined || wf.shared === null ? [] : Array.isArray(wf.shared) ? wf.shared : (issues.push({ path: '$.workflows.shared', message: 'expected a list of shared workflow ids or {id, repositories, execution}' }), [])
+    p.workflows = { shared: items.flatMap((x: unknown, i: number): SharedReference[] => {
+      const path = `$.workflows.shared[${i}]`
+      if (typeof x === 'string' && x) return [{ id: x }]
+      if (!isRecord(x) || typeof x.id !== 'string' || !x.id) { issues.push({ path, message: 'expected a shared workflow id, or {id, repositories?, execution?}' }); return [] }
+      const ref: SharedReference = { id: x.id }
+      if (x.repositories !== undefined && x.repositories !== null) {
+        ref.repositories = {}
+        for (const [k, v] of Object.entries(map(x, 'repositories', path, issues))) {
+          if (!isRecord(v)) { issues.push({ path: `${path}.repositories.${k}`, message: 'expected {path, access}' }); continue }
+          ref.repositories[k] = { path: text(v, 'path', `${path}.repositories.${k}`, issues), access: text(v, 'access', `${path}.repositories.${k}`, issues) }
+        }
+      }
+      if (x.execution !== undefined && x.execution !== null) {
+        const ex = map(x, 'execution', path, issues)
+        ref.execution = {}
+        for (const k of ['agent', 'profile', 'session', 'node', 'lane'] as const) if (ex[k] !== undefined && ex[k] !== null) ref.execution[k] = text(ex, k, `${path}.execution`, issues)
+        if (ex.guides !== undefined && ex.guides !== null) ref.execution.guides = stringList(ex, 'guides', `${path}.execution`, issues)
+      }
+      // general_workflow p2: the values of the shared workflow's parameters for this project.
+      if (x.with !== undefined && x.with !== null) {
+        ref.with = {}
+        for (const [k, v] of Object.entries(map(x, 'with', path, issues))) {
+          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') ref.with[k] = String(v)
+          else issues.push({ path: `${path}.with.${k}`, message: 'expected text' })
+        }
+      }
+      return [ref]
+    }) }
   }
   p.areas = Object.entries(map(raw, 'areas', '$', issues)).flatMap(([path, v]) => {
     if (v === null || v === undefined) return [{ path, description: '' }]

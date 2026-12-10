@@ -29,7 +29,6 @@ API file paths) work in `source/`, and the repository's history has no
   .agdev/                       agdev's state (stateRoot)
     workspace.json              layout marker (agdev.workspace.v1): provisioning | ready
     runs/<workflow>/<run>/      run envelopes (below)
-    retention/                  retained-commit stores
     character-dialogue/         the dialogue archive (only in the archive workspace)
   <project-chosen entries>      local resources: host notes, settings, caches, outputs
 ```
@@ -69,6 +68,9 @@ API file paths) work in `source/`, and the repository's history has no
   the declared run files at the same relative place, so the same code works in both.
   `$AGDEV_PROJECT_WORKSPACE` names the person's workspace for what a run reads there
   by name (and never changes).
+- A run's agent also gets the cluster's service environment (`<area>/service-env.json`: facts
+  many projects need, e.g. `OURWAY_SAVE_URL`), below the profile's and the run's own
+  variables ([services.md](services.md#for-runs)).
 - **The old layout** (the folder itself was the checkout; agdev state in
   `.local/wfe/`) is not read: such a workspace is reported unavailable with "convert
   it with `wfe workspace migrate`". See *Converting a workspace*.
@@ -84,7 +86,6 @@ API file paths) work in `source/`, and the repository's history has no
   source/        the run's working copy: a clone of the project; disposable; the agent's cwd
     devdocs/runs/<workflow>/<run>            a relative link to the folder in record/
   inputs/<id>/   staged input sets (`../inputs/<id>` from the checkout)
-  archive/       what a retirement saved besides commits (see *Retirement*)
   integration/   integration worktrees
   <run files>    the project's declared run files, copied at creation
   …              run-local outputs, environments and logs the run makes ($AGDEV_WORKSPACE)
@@ -126,8 +127,8 @@ with the state and the action.
 | The run has | `runSpace` | `treeSpace` |
 | --- | --- | --- |
 | a ready copy | the copy (a `Workspace` with the same logical id, rooted at `tree/`) | the same |
-| a retiring, retired or restoring copy | its record root (a `Workspace` rooted at `record/`, `copyOf.treeless`) | refused, `run-retired` |
-| a durable record but a missing tree | its record root; the tree stays reported as missing, not retired | refused, `run-copy` |
+| a durable record but a missing tree | its record root (a `Workspace` rooted at `record/`, `copyOf.treeless`); the tree stays reported as missing | refused, `run-copy` |
+| been deleted (see *Lifetime*) | its record from the checkout or the default branch, read-only (`copyOf.deleted`) | refused, `run-deleted` |
 | no copy | the project workspace: runs recorded before p9 and not migrated (completed, cancelled), and runs an IDE agent created there with `wfe run create` | the same |
 | a copy being created or damaged | nothing: the operation is refused with the problem, naming the run | refused |
 
@@ -147,10 +148,14 @@ usual rule (the copy is inside the registered workspace's folder).
 
 The project id in the branch keeps runs of different projects apart in a
 repository they share (a study, a wedo).
+The run id keeps runs of different installations apart in a project they share
+(shared_remote p1, [summon.md](summon.md#shared-remote-one-repository-for-several-installations-shared_remote-p1)):
+an explicit run name there must begin with `run-<slug>-`.
 
 **Allocation.** A run number is reserved under the workspace's allocation
 lock (`server/lock.ts`) by creating the run's folder and manifest. The next
-number is one past the highest `run-NNN` that is recorded in the project tree
+number (`run-<slug>-NNN`, the installation's slug; docs/runs.md) is one past this installation's highest that
+is recorded in the project tree
 (`devdocs/runs/<workflow>/`), held by a copy, or named by a run branch that
 Git knows (local, or `origin/…` as last fetched). Two requests never get the
 same number. A request's receipt is kept in the manifest: the same request
@@ -285,12 +290,118 @@ repository's step is reported (`moved`, `refused`, `failed`, `unchanged`); after
 a partial update the named repository is fixed by hand and sync runs again,
 continuing from what already moved.
 
+**The service runs it by itself** (update_from_parent p3): the follow timer (every
+5 minutes, on every installation, whether it follows anything or not) runs this
+synchronization for every registered project's workspace after its follow
+checks. A workspace that is clean and only behind arrives at its published branch
+without anyone asking; anything else is left as it is and shown where it always
+is (Developer details, `wfe workspace status`), and said once in the service log
+per reason. `WFE_NO_FOLLOW=1` turns the timer off, this included.
+
+A workspace nothing has changed for is cheap on that pass (idle_cost_watch p1,
+`server/workspaceSweep.ts`). After a full comparison finds it settled (at the
+published revision in the root and every checked-out submodule), later passes
+read only the root repository's published default branch and tip (`git ls-remote
+--symref`, once per root and pass; nothing is fetched into the access cache) and,
+locally, the git directory, symbolic HEAD and commit of the root and of each
+submodule path the published revision pins. When all of them are as they were, the
+workspace is skipped. Anything else runs the full synchronization above: a moved
+tip (an integration, an external push, a renamed default branch), a checkout
+moved, switched or newly initialized by hand (also one moved *behind* while the
+tip stayed), a cheap read that failed, and every workspace the last pass left
+blocked or partly updated, so cleaning or committing it lets the next pass
+continue. What was settled is remembered only by the service process; after a
+restart every workspace is compared in full once. One synchronization per
+workspace runs at a time across processes: the timer skips a workspace another
+one holds and looks again on its next pass; a followed repository that moved
+synchronizes its project's workspaces at once and waits for that lock. The
+5-minute bound for finding an external push or a local change is unchanged;
+manual `wfe workspace status`/`sync` (and `--dry-run`) always compare in full.
+
 ## One live record
 
 The durable `run.json` is the run's only writable record, and the run's lock
 is taken on it. A copy of it that reaches a branch (a publication, an integration, or
 a run recorded there before p9) is a **snapshot**: it is never written and
-never read as the run's state while the run has a copy, retired or not.
+never read as the run's state while the run has a copy.
+
+## What a run commits (controllable_run p1, `server/runrecord.ts`, `shared/runSummary.ts`)
+
+What a run leaves in the repository is its record mode, resolved at creation
+(controllable_run p4) from, in order:
+
+1. the workflow's `record.repository` ([contract.md](contract.md));
+2. the project's `record.repository` in `project.yaml`;
+3. the installation's `<area>/record.json`, `{"repository": "documents"}` (a file
+   that names no mode refuses run creation until it is fixed);
+4. otherwise `all`.
+
+The run freezes it as `definition.record`, with `definition.recordFrom`
+(`workflow`, `project`, `installation`, `builtin`); runs created before p4 carry
+only a non-`all` mode, and absent reads as `all`. A later edit of any of the three
+does not change a run in progress. The run's brief names the mode in force and what
+it commits; so does `wfe run show`. `execution.copy: none` still requires the
+workflow itself to declare `none`. `stageRecord` applies the mode at every
+publication and integration, after the project's ignore rules:
+
+| Declaration | Committed of `devdocs/runs/<wf>/<run>/` |
+| --- | --- |
+| `all` | the whole folder |
+| `documents` | prose (`*.md`, `*.txt`) outside `definition/` and `context/`, including a presentation's `review.md`; each presentation's `manifest.json` (names, sizes, digests); the shared input and output manifests (`inputs/i<n>.json`, `outputs/o<n>.json`); and `summary.json` written from the live record at staging. `definition/` only when no commit holds its bytes (a trial, a workspace source, an adjusted run). No `run.json`, no `context/`, no presentation `content/`, `files/` or other outputs: they live as long as the envelope. A result that must last longer is published to a shared area by the run (`wfe run publish`, [shares.md](shares.md)) and named in its report |
+| `none` | nothing |
+
+What a declaration excludes and a branch already had is removed from that branch
+at the next publication. `summary.json` (`ag.wfe-run-summary.v1`) says what the run
+was and how it ended: project, workflow, run, the declaration, created / started /
+ended / updated / seq, execution state, cancellation, the input's metadata (not its
+words), the executor, the definition by reference (root, source repository and
+commit, sha256 of each bundled file, method, number of revisions), the catalog by
+reference (state, sha256, repository, commit), each node's state, outcome text and
+failure, the decisions, the number of recoveries, whether it was integrated, and
+(p4) the outputs it published to a shared area (id, reference, title, candidate,
+digest, count, bytes).
+
+**After the envelope is deleted** (p4). A `documents` run is read from its committed
+documents and `summary.json`, else from its tombstone: `wfe run show` prints the
+summary, the committed files and the shared outputs; the web run view shows the
+summary card with its *Shared data*; a committed document is opened by its
+run-relative path (`presentations/p1/review.md`). A delegated child that commits no
+`run.json` keeps its envelope until its parent has taken in its end (the discard
+judgement names the delegation), since its end is relayed from the live record only.
+
+Under `none`, a publication with no change of the project's own files makes no
+commit and pushes no run branch (checkpoint `nothing`); integration reads a run
+branch that was never pushed and is still at its base as unchanged (`already`), so
+the run is published and integrated, and discarded on time.
+
+Fixed, whatever the declaration: the live record (`run.json` in the envelope) is
+never lost while the envelope exists; a publication never commits a file the
+declaration excludes; a failed or interrupted run keeps its envelope by the rules of
+*Lifetime*.
+
+## Runs without a copy (controllable_run p2)
+
+A workflow that declares `execution.copy: none` ([contract.md](contract.md)) gets no
+working copy: no clone, no run branch, no submodules. Validation requires
+`record.repository: none` and no `editable` binding, since such a run can neither edit
+nor commit. The run freezes it at creation as `definition.copy: none`.
+
+- **Envelope.** It is reserved and numbered as usual (`copy.json` with `"copy": "none"` and
+  `repositories: []`). It holds `record/` with the run folder and the project's declared run
+  files, and nothing else. `run.json` has no `storage`.
+- **Where it works.** The attempt's working directory is the record root `record/`. So
+  `devdocs/runs/<wf>/<run>/` is the run folder there, as in a copy, and Git fails there
+  instead of finding the workspace above. `$AGDEV_WORKSPACE` is the envelope. Guides are
+  read at the published revision the run was created from (`definition.source.commit`).
+- **Resolver.** `runSpace` gives the record workspace (`treeless` and `copyless`), and
+  `treeSpace` returns it. A run whose copy went *missing* is still refused, as before.
+- **Saving.** Every checkpoint is `nothing`. No integration is queued, and an acceptance
+  or `wfe run integrate` answers that the run has no copy by declaration. The discard pass
+  deletes the envelope after its keep and writes the tombstone (with its summary). There
+  is no branch and no worker copy.
+- **Placement.** Only a local worker of the coordinator performs such a run. Creation on a
+  remote placement is refused (`copyless-remote`), and a job assigned to a remote worker
+  is dropped with the reason.
 
 ## Reconstruction
 
@@ -302,134 +413,63 @@ out, restarted or deleted. A copy whose repository is gone stays reported,
 together with the branch that holds its saved work. Without `--rebuild` the
 index is only read.
 
-## Lifetime
+## Lifetime (fixes/longtask_board p3, `server/discard.ts`, `server/discardPass.ts`)
 
-Copies are kept when a run is held, completed or cancelled, until someone retires one
-explicitly (*Retirement*). No age or schedule retires anything. Run branches are kept until an explicit cleanup (*Run branch cleanup*). A person
-who removes a tree by hand leaves the run reported as missing, with its branch, and
-its durable record readable.
+A run's folder is temporary. When the run is finished — completed or cancelled,
+its work published and its integration done — the whole folder
+`.agdev/runs/<wf>/<run>/` is deleted 24 hours after its record last changed, or
+after the workflow's `execution.keep` (`<n>h` or `<n>d`, 1 h to 30 d, read from
+the workflow's current definition). The tree, the record copy, the run files and
+outputs in the envelope, the copies on workers and the run's branches on their
+remotes go with it. Nothing is archived and nothing restores a run: a redo is a
+new run. What must outlive the run is the run's own duty: commit it (checkpoints
+and integration put it on the default branch; of the run's own folder only what its
+record mode commits, *What a run commits*), or publish it to a shared area (`wfe run
+publish`), before the run ends. Every run's brief says so, naming the mode in force.
 
-## Retirement (improve_wfrun p2, `server/retention.ts`)
+- A finished run whose checkpoint or integration failed or conflicts, or that
+  something still needs (an open attempt, a queued job, an available
+  presentation, an open review, a process working in its folder), is kept. A
+  refusal older than a day is a problem of its workspace: `discard-refused`.
+- A hold on a finished run does not keep it. A run waiting for a person is never
+  deleted by age.
+- An unfinished run held `interrupted` (only recovery could move it) whose record
+  has not changed for 14 days is deleted, and so is a copy whose creation never
+  wrote a record (14 days) or is still `creating` with no job after an hour.
 
-**Retired is a storage state, not a run state.** `copy.json` `state` goes `ready → retiring →
-retired → restoring → ready`, with `lifecycle` (who asked, phase, failure, per-host progress,
-sizes, history) and `generation`. No run event records it; the run's status, sequence, receipts,
-number and links do not change. `wfe run storage <run>`, the run view and `wfe runs storage`
-show it.
+**The pass.** The WFE service deletes due runs once an hour (the first pass 10
+minutes after it starts): one run at a time, 5 s apart, at most 20 a pass,
+skipped while the one-minute load is above 0.75 × CPUs, stopped when a refresh
+of the observation took over 5 s. A due run that was refused is tried again only
+when its manifest or record changes. `<area>/.local/discard-pass.json`
+`"enabled": false` turns it off (it survives a release), and so does
+`WFE_NO_DISCARD_PASS=1`. `wfe runs discard [--dry-run] [--limit <n>]` runs one
+pass by hand; `wfe run discard <run>` deletes one finished run now, whatever its
+keep; `wfe runs storage` shows each folder's keep, due time and refusal.
 
-**A candidate** is completed or cancelled, with no open attempt, queued job, unpublished checkpoint,
-unfinished integration or owed worker synchronization. Held, waiting and idle standing conductor
-runs are not finished. An available presentation, a review in progress and a process working in the
-tree keep the copy, with the reason. Historical delegation links do not. Eligibility is reported as
-facts, not as a request for permission. A legacy or IDE run has no managed copy and is told apart.
+**How.** Under the run's lifecycle and record locks, the run is judged again; its
+tombstone is appended to `.agdev/runs/<wf>/.deleted.jsonl` (when, by whom, why,
+its last state, its branch); the folder is renamed into `.agdev/runs/.deleting/`
+(no listing reads it, so no reader sees half a run) and removed; each remote
+worker that ran it is told to remove its copy; then the run branch of every
+repository the copy owned is deleted on its remote, with the workspace's refs of
+it. A branch that cannot be deleted is logged, not retried.
 
-**What is kept where.** Each repository of the copy, nested ones and those an agent initialized later:
+**Run numbers.** `.agdev/runs/<wf>/.last` holds the highest number given, so a
+deleted run's number is never given again, even when no record, folder or branch
+of it is left. Tombstones count too.
 
-| Item | Place | Check |
-| --- | --- | --- |
-| The run folder | `record/`, already | — |
-| Every commit reachable from local branches, tags, `refs/wfe`, `refs/stash`, `HEAD`, the base, and the index's tree (staged bytes) | the project's retention repository `<workspace>/.local/wfe/retention/<repo>.git`, under refs of this run | every object reachable, `rev-list --objects` |
-| Modified, untracked and ignored files, modes and symbolic links as links | `archive/files.tgz` and the list `archive/contents.json` | extracted in staging and compared file by file; sha256 of both recorded |
-| Index and `info/exclude` of each repository | `archive/<repo>.index`, `.exclude` | copied as they are |
-| A file with the same bytes as a verified published output of the run | the shared area, under its existing identity and retention; restoration copies it back by hash and names any it cannot have | the output is re-verified; if unavailable at retirement, the file is archived |
-| What the responsible agent says is expendable (`--discard <path>=<reason>`) | nowhere; the path and reason are recorded and reported at restoration | — |
-| Anything else (unreadable, a socket or pipe with no discard) | **the copy stays** | listed as unclassified |
-
-Why a retention repository rather than a bundle per run: every copy of a project repeats its history (1.3 GB per
-gimmickimg copy), so per-run bundles would cancel most of the saving. A disposable access cache or a remote branch tip is not a
-recovery guarantee, and the retention store is neither. Commits on the shared store mean a damaged retention repository affects
-every retired run of that repository; restoration reports it as unavailable, never as empty. It collects no garbage by itself.
-
-**Order.** Mark `retiring` under the run's lock (from here `attempt.begin` and `treeSpace` refuse) → ask
-workers → retain and verify commits → write and verify the archive in staging, then rename → recheck
-everything with the publication, integration and record locks held → commit `retired` → release the tree
-(`tree.removing`, then removal). Work that arrives in time wins: the run returns to `ready` and nothing
-was released. Every step can be run again; `wfe run retire` continues, and `wfe run restore` on a `retiring`
-run abandons it. Lock order: lifecycle, publication, integration, record, manifest. The archive's disk
-is checked for twice the bytes first.
-
-**Reading a retired run** needs no checkout: the record root serves the folder; artifacts and a delegated child's
-files outside it come from the retained commit or the archive, unchanged (`retainedFile`). Nothing is restored
-by a read. Git operations on the record root fail by design.
-
-**Restoration** (`wfe run restore`, the run view, or a job that needs a tree) rebuilds in `tree.restoring` from the
-saved revisions, never from main: verifies the archive's checksums and the retained commits first (a missing or corrupt one
-leaves the run `retired` with an actionable error), recreates each repository in Git's standard relative layout with the project's own
-remotes, restores files, deletions, indexes and excludes, compares them, then renames into place and links the latest
-record. It queues nothing, integrates nothing and replays nothing. A correction or resume that needs a tree finds the job waiting
-while the claim starts the restoration in its own process; it then runs with its normal semantics and its frozen definition. Session
-reuse follows the harness contract, and a session that cannot be reused is recorded as replaced. An acceptance of a retired run is refused until
-it is restored, because it binds to the files.
-
-**Workers.** A worker that ever ran the run holds a copy. Its task (`<area>/.local/exec/storage-tasks/<worker>/`,
-announced by the heartbeat's answer) archives its non-committed files, and commits no remote has as bundle files, to
-`worker-archive/<worker>/` on the coordinator, verified by checksum. Until every such worker reports, the run stays
-`retiring` with the coordinator's tree in place: **an unreachable worker is unknown, not done.** After the commit, the
-worker removes its copy (`remove-pending`, then `removed`), so a run can be retired while a worker still holds an old copy; the
-view says so. A report of an older generation changes nothing, and files of a run that is not ready are refused, so a
-delayed message cannot overwrite a newer record or resurrect a tree. A new dispatch to a worker that has no copy brings
-those files back into the new copy; its bundles arrive as files under `.local/wfe-worker-bundles/`, not as refs. Files that come back untracked are what any untracked file in a copy is: the next checkpoint commits them to the run branch, and an integration carries them on (seen in improve_wfrun p3, `wfrun-trial stamp/run-008`). What must not be published is ignored or discarded when it is retired.
-
-**Moving bytes is not freeing them.** The archive and retention repository live on the same disk as the copies here. Local
-clones hard-link Git objects, so a copy's own `du` overstates what removing it frees: measure the
-aggregate allocation before and after, per storage location. `lifecycle.sizes` is the per-copy view.
-
-**Recovery.** A pre-p2 release cannot read relocated records: it finds an empty run folder link it does not
-understand. Going back means moving folders back (the reverse of relocation, by hand, from `record/` into the tree) after
-saving any newer events; retired runs must be restored first. That procedure is unverified. Data recovery on the current release is *Backup and recovery*.
-
-## Backup and recovery (improve_wfrun p3, `server/runBackup.ts`, `wfe backup`)
-
-**What it is.** A generation on another machine, named by `<area>/run-backup.json` (`{"host", "path", "ssh", "keep", "checkouts"}`), holding what a retired run needs to be read and restored. **It is not disaster recovery for the service.** Gitea, project workspaces, credentials and the trees of runs that are not retired are outside it; the manifest names those runs as `identityOnly`, with their numbers, receipts, manifests and records so a recovered area does not reuse them.
-
-| Held for a retired run | Checked against |
-| --- | --- |
-| `copy.json`, `record/`, `branch-cleanup.json` | hashes at capture |
-| `archive/` | the checksums the manifest recorded at retirement |
-| `worker-archive/<worker>/` | the checksum the worker reported |
-| The project's retention repository, whole | hashes under its lock, then every recorded ref with `rev-list --objects` at the destination |
-| Its published outputs on the share, because archives omit those bytes | each file's hash in the output manifest |
-
-Also held: the area's settings (no secrets), `VACUUM INTO` copies of the stores, and the release and checkout revisions. Token files and SSH keys are named, never copied. A generation has no project workspace in it.
-
-**Consistency boundary: one retired run.** Its manifest and record are copied holding its lifecycle and record locks; a retention repository is hashed and copied holding the lock retirement fetches under; archives are immutable until a run's `generation` changes. After every transfer each run's state, generation, archive checksums and retained refs are read again. A change fails the whole generation by name. Stores are consistent one by one, with their own times; they are context, and a retired run's authority is its own record. A later event on a retired run's record is simply newer than the backup.
-
-**Publication.** `staging/<id>.partial` → every listed file's hash read back at the destination → every retained ref checked with Git there → `generations/<id>` → `LATEST`, by rename. A failed or interrupted capture leaves the previous generation in place. A generation that loses a run the previous one covered is kept but does not move `LATEST` (`degraded`). A run that could never be covered is listed as `covered: false` with its reason, and reported by `wfe backup status`. Generations hard-link unchanged files to the previous one: they protect against bad captures and later logical damage, and they share one copy of each byte, so they are **not** independent copies against the backup disk failing.
-
-**Cadence.** Daily, by launchd (`com.agdev.wfe-backup`), and by hand before and after a retirement or cleanup batch. Nothing depends on it running: `wfe backup status` reports the last verified generation, its age, what it does not cover and the last failure. A generation older than a retirement does not cover that run, and cleanup refuses it. Expiry keeps the newest `keep` generations (default 7) and always `LATEST`, and runs only after a new generation verified.
-
-**Recovery of data, on the current release.**
-
-1. Find a usable generation: `wfe backup verify` (`--generation <id>`); a failure names the affected runs.
-2. Isolated: `wfe backup restore --into <empty folder>`, or with `--from <path>` on the backup host and no registry. It verifies every hash and ref, then builds `area/` with paths remapped and logical identities unchanged. No Gitea, Slack, worker or presentation setting is carried, and `recovery.json` makes `wfe exec|request|peer` refuse it. Use `WFE_REGISTRY=<folder>/area/registry.json WFE_AREA=<folder>/area wfe run show|restore …` to read and restore there. `wfe backup rehearse --into <folder> --by <name>` runs every check.
-3. Live, after losing pieces: `wfe backup reinstate --by <name> --dry-run`, then without `--dry-run`, with the executor stopped. What is missing comes back; a damaged retention repository or archive is moved aside and replaced. **What exists and is intact is never overwritten**, so an older backup cannot erase newer events; a record kept newer and refs only in the damaged copy are reported. A run whose `generation` moved past the backup's keeps what it has.
-
-Losing the coordinator whole also loses Gitea and the workspaces. This backup then recovers retired runs' records and work, not the service; re-creating a remote from a retained commit is a separate act.
-
-**Rollback to pre-p2 code is not part of this.** It would need the reverse of relocation and is **unverified**; do not present it as a fallback.
-
-## Run branch cleanup (improve_wfrun p3, `server/branchCleanup.ts`, `wfe branches`)
-
-**Branch absence is not run absence.** A retired run's identity, receipt, number, latest record, frozen definition and evidence links do not depend on its branch. Nothing here is automatic, and age, a name prefix or reachability from main decide nothing: a cancelled, unintegrated run keeps its work in retention like any other.
-
-**One answer for the CLI and the service** (`assess`: `wfe branches preview`, `GET …/runs/<wf>/<run>/branches`). A run's branch can go when:
-
-- it has a managed copy, `retired` and `released`, with no failure on its last storage operation;
-- every worker that held a copy reports `removed` or `absent`;
-- it has no open attempt, queued continuation, pending checkpoint or integration, hold, standing run, available presentation or review in progress;
-- the latest verified backup covers it at its current `generation`;
-- each branch's exact tip on the remote is fully in the retention repository, reached by this run's own retained refs, and reached by what the backup holds of them;
-- in a nested repository, a commit the parent's default branch pins stays reachable through some other remote ref, because a later collection there would otherwise break cloning the project.
-
-Only `refs/heads/wfe/<project>/<workflow>/<run>` of the owning run, in the repositories its manifest or archive names, on the configured Gitea. Retention refs, tags, main and other branches are outside any selection. A remote on another host is `outside`; a run branch with no copy here is `unknown` in the inventory and never selected.
-
-**Deleting** consumes an explicit selection of repository, ref and object. Each run is rechecked under its lifecycle lock; the entry is written to `branch-cleanup.json` (`ag.wfe-branch-cleanup.v1`, beside `copy.json`, in the backup) before the push; the push carries `--force-with-lease=<ref>:<object>`, so a branch that moved is left as it is and reported (`changed`). A failed push stays journaled, and running the same selection again continues: a ref found gone is recorded as deleted, a ref already absent with no entry is reported as such. Each run's mapping is durable before the next backup holds it; run `wfe backup create` after a batch.
-
-**Recreating** (`wfe branches recreate`) pushes the recorded object from the retention repository with a lease that the ref must not exist. One that is there at the same object is recorded; at another, it is a conflict and nothing changes. A correction of a restored run does not need this: its publication pushes the branch again.
-
-**Bytes are a separate question.** Deleting a ref removes no object. The remote collects by its own maintenance, later; other refs, reflogs and hard links may keep objects; retention and backup hold their own copy. Measure allocated bytes per location, and run ordinary maintenance only on a selected, backed-up repository. Zero is a valid result, and a batch's result is not an estimate for the rest.
-
-**Caches.** Access caches may keep a deleted ref until they refresh. Nothing reads a retired run's work through them: its record is on disk, its files come from retention, and its number stays taken because its copy folder stays.
+**Reading a deleted run.** By name, a deleted run reads from its record in the
+project's checkout, else from the default branch as last fetched (extracted once
+into `.agdev/runs/.deleted/<wf>/<run>/`), read-only: every write is refused as
+`run-deleted`. Without a record anywhere, the run view says it was deleted, with
+its tombstone. A run whose declaration was `documents` or `none` has no `run.json`
+there: its tombstone carries `summary` (the same shape as `summary.json`), and the run
+view, the run list and a request's duplicate check read the committed `summary.json`,
+else the tombstone's summary, saying which. The prose files of a `documents` run are
+listed and read as before. The observation names it `source.state: deleted` (with its last
+situation) and leaves it out of its full listing. agobserver closes its incidents
+as `deleted`; signaller counts it as ended.
 
 ## Relocation (`wfe runs relocate`, `server/relocate.ts`)
 
@@ -445,6 +485,8 @@ Relocation is explicit, once, and separate from any deletion.
 - Per run: copy the folder to `record.staging`, compare every file, rename to `record/`, swap the tree's folder for the link, mark the
   index, stamp the manifest, remove the old folder. Unpublished documents move with it. Running again continues
   each run from where it stopped, and changes nothing that is done.
+- Going back: a pre-p2 release cannot read relocated records (it finds a run folder link it does not understand).
+  Moving folders back from `record/` into the tree by hand, after saving any newer events, is unverified.
 
 ## Migration (`wfe runs migrate`)
 
@@ -508,30 +550,21 @@ changes nothing; a journal in `<area>/.local/migrations/` makes a repeat continu
   stores, `submitters.json` workflows and `workspaces.json` projects. Receipts, sent content, message
   text and hashed snapshots stay. (The retired Zulip notifier's and intake's stores are not rewritten.)
 - **The registry's `formerly`** resolves what existing records stored: a child's workspace in a
-  parent's record, a parent's project in a child's, a committed snapshot, a run in an older backup
-  generation. Routing, publication and new requests do not consult it, so the old name offers
-  nothing new. A new run allocates a number above the existing copies.
-- **Backups.** Existing generations are unchanged and describe the old names; the next generation
-  describes the new ones. An isolated restore uses the generation's own registry. A live
-  `wfe backup reinstate` from an older generation resolves its workspace through `formerly` and
-  brings back a record from before the rename; `rename-project` run again converges it (delete
-  the journal's `records` step first).
-- A retired run's retention repository keeps its key, which its contents record. A new retirement
-  uses a key from the new URL, so one workspace can hold both.
+  parent's record, a parent's project in a child's, a committed snapshot. Routing, publication
+  and new requests do not consult it, so the old name offers nothing new. A new run allocates a number above the existing copies.
 
 ## Converting a workspace
 
 `wfe workspace migrate <id>...|--all [--apply]` (`server/layoutMigrate.ts`) converts
 old-layout workspaces in place. Without `--apply` it previews: run checkouts,
-retention and dialogue stores, top-level `.local/` files that move to the workspace
+the dialogue store, top-level `.local/` files that move to the workspace
 root, project folders that stay in `source/.local/`, uncommitted entries, linked
 worktrees, session folders, presentation configs, and refusals (open attempts or
 queued jobs). With `--apply`, journaled per workspace in
 `<area>/.local/migrations/layout/<id>.json` and continued by running it again:
 
 1. snapshot of refs, status and submodules; the folder is renamed into `<ws>/source/`;
-2. `.local/wfe/runs` → `.agdev/runs`, `.local/wfe/retention` → `.agdev/retention`,
-   `.local/character-dialogue` → `.agdev/character-dialogue`;
+2. `.local/wfe/runs` → `.agdev/runs`, `.local/character-dialogue` → `.agdev/character-dialogue`;
 3. each run's `tree/` → `source/`;
 4. top-level files of `.local/` → the workspace root (declare in `run-files` what runs need,
    and update their readers);

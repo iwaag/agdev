@@ -19,6 +19,8 @@ MISSING=$(for p in $PACKAGES; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null |
 if [ -n "$MISSING" ]; then
   # A host may carry an unrelated package dpkg cannot configure (seen: a kernel whose DKMS module fails to
   # build); apt then exits non-zero after installing ours. What counts is that ours are installed.
+  # The package index may be older than the archive (a VM snapshot taken weeks ago: its versions are gone, 404).
+  apt-get update -q || echo "prepare-host: apt-get update reported an error; installing from the index there is" >&2
   apt-get install -y --no-upgrade $MISSING || echo "prepare-host: apt-get reported an error; checking the packages it was asked for" >&2
   for p in $MISSING; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || { echo "prepare-host: $p is not installed" >&2; exit 1; }

@@ -40,6 +40,12 @@ A **collection** is a study or wedo knowledge area, as a project declares it:
 `<project>:<mount>` (`ponderer:wedo/wedo-argue`) names the same shared collection.
 A machine's checkout path is never an identity.
 
+**A shared collection's home** (update_from_parent p1). A shared repository used by several installations of
+the owner exists once in truth: on its home's Gitea. The others hold followed copies ([summon.md](summon.md),
+*Follow*): `collections` says `follows <url>` beside one. They move to the home's head by themselves, and what a
+run on any installation integrates into the collection reaches the home first. `repo:developer/wedo-argue` names
+the same collection on every installation of the owner; what is pinned stays each consumer's.
+
 `knowledge.yaml` at the collection's root says who maintains it (archsage
 `index/README.md`, *Maintenance*). A collection without it can still hold
 findings, and `check` warns. The file's `kind` (`study` or `wedo`) is what a

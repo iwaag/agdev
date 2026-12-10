@@ -7,8 +7,9 @@
 //
 // <area>/workers.json:
 //   { "default": "<id>",
-//     "coordination": { "worker": "<id>", "lane": "coordination", "workspace": "warden", "workflow": "coordinate" },
-//     "workers": { "<id>": { "local": true, "label": "…", "lanes": ["conversation", "coordination"] }, "<id>": { "tokenFile": "…" } } }
+//     "coordination": { "worker": "<id>", "lane": "coordination", "workspace": "warden", "workflow": "coordinate",
+//                       "admit": { "workflows": ["warden/recover"], "idle": true } },
+//     "workers": { "<id>": { "local": true, "label": "…", "address": "<host name, optional>", "lanes": ["conversation", "coordination"] }, "<id>": { "tokenFile": "…" } } }
 // No file: one local worker, `local`, which is also the default, and no
 // coordination (every ordinary job is admitted as it is queued).
 //
@@ -38,23 +39,30 @@ import { RequestError, type Workspace } from './workspace.ts'
 export const WORKERS_FILE = 'workers.json'
 
 // `lanes`: the extra lane names the worker's executor serves beside `default`.
-export interface WorkerSetting { id: string; local: boolean; label: string; tokenFile: string | null; lanes: string[] }
+// `address` (bette_gui p1): the host name people's browsers reach the node by, when the one it reports is not it.
+// `trialPorts` (service_needs p2): the range of ports the node keeps for trials of services (default 18700–18799).
+export interface WorkerSetting { id: string; local: boolean; label: string; address: string | null; tokenFile: string | null; lanes: string[]; trialPorts?: [number, number] }
 // Where coordination runs (improve_wfrun p4): the worker and lane that carry
 // them, and the project workspace and workflow WFE creates them from.
-export interface CoordinationSetting { worker: string; lane: string; workspace: string; workflow: string }
+// `admit` (controllable_run p3): the declared rule that admits a queued job
+// without a turn — a job of a listed `<workspace>/<workflow>`, and (`idle`) a
+// job whose worker holds no ordinary attempt and nothing else admitted, and
+// raises no placement question. Each such admission is a decision `by: rule`.
+export interface AdmitRule { workflows: string[]; idle: boolean }
+export interface CoordinationSetting { worker: string; lane: string; workspace: string; workflow: string; admit: AdmitRule | null }
 export interface WorkersConfig { file: string | null; default: string; local: string; workers: Record<string, WorkerSetting>; coordination: CoordinationSetting | null }
 
 const cache = new Map<string, { mtime: number; config: WorkersConfig }>()
 
 export function loadWorkers(area: string): WorkersConfig {
   const file = join(area, WORKERS_FILE)
-  if (!existsSync(file)) return { file: null, default: 'local', local: 'local', workers: { local: { id: 'local', local: true, label: 'this host', tokenFile: null, lanes: [] } }, coordination: null }
+  if (!existsSync(file)) return { file: null, default: 'local', local: 'local', workers: { local: { id: 'local', local: true, label: 'this host', address: null, tokenFile: null, lanes: [] } }, coordination: null }
   const { mtimeMs } = statSync(file)
   const hit = cache.get(file)
   if (hit && hit.mtime === mtimeMs) return hit.config
   let raw: unknown
   try { raw = JSON.parse(readFileSync(file, 'utf8')) } catch (e) { throw new RequestError(500, `${file} cannot be read: ${(e as Error).message}`) }
-  const o = (raw ?? {}) as { default?: unknown; coordination?: unknown; workers?: Record<string, { local?: unknown; label?: unknown; tokenFile?: unknown; lanes?: unknown }> }
+  const o = (raw ?? {}) as { default?: unknown; coordination?: unknown; workers?: Record<string, { local?: unknown; label?: unknown; address?: unknown; tokenFile?: unknown; lanes?: unknown }> }
   const workers: Record<string, WorkerSetting> = {}
   for (const [id, w] of Object.entries(o.workers ?? {})) {
     if (!NODE_PATTERN.test(id)) throw new RequestError(500, `${file}: worker id "${id}" must match ${NODE_PATTERN.source}`)
@@ -70,7 +78,9 @@ export function loadWorkers(area: string): WorkersConfig {
         if (!lanes.includes(lane)) lanes.push(lane)
       }
     }
-    workers[id] = { id, local: w?.local === true, label: typeof w?.label === 'string' ? w.label : id, tokenFile, lanes }
+    const tp = (w as { trialPorts?: unknown } | undefined)?.trialPorts
+    if (tp !== undefined && !(Array.isArray(tp) && tp.length === 2 && tp.every(n => Number.isInteger(n) && n >= 1024 && n <= 65535) && tp[0] <= tp[1])) throw new RequestError(500, `${file}: worker "${id}": "trialPorts" is [first, last], two ports from 1024 to 65535`)
+    workers[id] = { id, local: w?.local === true, label: typeof w?.label === 'string' ? w.label : id, address: typeof w?.address === 'string' && w.address ? w.address : null, tokenFile, lanes, ...(tp ? { trialPorts: tp as [number, number] } : {}) }
   }
   const locals = Object.values(workers).filter(w => w.local)
   if (locals.length !== 1) throw new RequestError(500, `${file}: exactly one worker must be "local" (the one sharing the coordinator's files); found ${locals.length}`)
@@ -86,7 +96,16 @@ export function loadWorkers(area: string): WorkersConfig {
     if (!LANE_PATTERN.test(lane) || lane === DEFAULT_LANE) throw new RequestError(500, `${file}: coordination lane "${lane}" must be an extra lane name`)
     if (!workers[worker].lanes.includes(lane)) throw new RequestError(500, `${file}: worker "${worker}" does not declare the coordination lane "${lane}"`)
     if (typeof c.workspace !== 'string' || !c.workspace || typeof c.workflow !== 'string' || !c.workflow) throw new RequestError(500, `${file}: coordination needs "workspace" (the registered workspace of the coordinating project) and "workflow" (its coordination workflow)`)
-    coordination = { worker, lane, workspace: c.workspace, workflow: c.workflow }
+    let admit: AdmitRule | null = null
+    if (c.admit !== undefined && c.admit !== null) {
+      const a = c.admit as Record<string, unknown>
+      if (typeof a !== 'object' || Array.isArray(a)) throw new RequestError(500, `${file}: coordination "admit" is { "workflows": ["<workspace>/<workflow>", …], "idle": true|false }`)
+      const wfs = a.workflows ?? []
+      if (!Array.isArray(wfs) || wfs.some(x => typeof x !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(x))) throw new RequestError(500, `${file}: coordination "admit.workflows" lists "<workspace>/<workflow>" names`)
+      if (a.idle !== undefined && typeof a.idle !== 'boolean') throw new RequestError(500, `${file}: coordination "admit.idle" is true or false`)
+      admit = { workflows: wfs as string[], idle: a.idle === true }
+    }
+    coordination = { worker, lane, workspace: c.workspace, workflow: c.workflow, admit }
   }
   const config = { file, default: def, local: locals[0].id, workers, coordination }
   cache.set(file, { mtime: mtimeMs, config })
@@ -102,8 +121,19 @@ export function chooseNode(cfg: WorkersConfig, o: { request?: string | null; wor
     : o.workflow?.execution.node ? { node: o.workflow.execution.node, from: 'workflow' as const }
       : o.project?.execution?.node ? { node: o.project.execution.node, from: 'project' as const }
         : { node: cfg.default, from: 'default' as const }
-  if (!cfg.workers[pick.node]) throw new RequestError(400, `execution node "${pick.node}" (from the ${pick.from}) is not a worker of this area (${Object.keys(cfg.workers).sort().join(', ')})`, { code: 'node-unknown' })
+  if (!cfg.workers[pick.node]) {
+    const where = pick.from === 'request' ? 'the request (--node)' : pick.from === 'workflow' ? `workflow ${o.project?.id ?? '?'}/${o.workflow?.id ?? '?'} (execution.node)` : pick.from === 'project' ? `${o.project?.id ?? '?'}'s project.yaml (execution.node)` : "this area's workers.json (default)"
+    throw new RequestError(400, unknownNode(pick.node, where, cfg), { code: 'node-unknown' })
+  }
   return pick
+}
+
+// A node name this installation does not have (double_layer_network p6): who asked for it, which nodes there are,
+// and that a project leaves the name out unless it needs one particular node — the installation's default then
+// serves it, on whatever installation the project runs.
+export function unknownNode(node: string, where: string, cfg: Pick<WorkersConfig, 'workers' | 'default'>): string {
+  return `${where} names execution node "${node}", which this installation does not have (its nodes: ${Object.keys(cfg.workers).sort().join(', ')}; default ${cfg.default}). `
+    + `A project names a node only when it needs that one; without the name the installation's default runs it`
 }
 
 // The lane a new run's attempts are claimed in (project_migration p8): the

@@ -4,13 +4,13 @@
 // service, so no command needs it running. `wfe help` is the index.
 import { spawn, spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Diagnostic, RepositoryStatus, WorkflowSummary } from '../shared/api.ts'
 import { autoArrange } from '../shared/layout.ts'
 import { APPROVAL_KINDS, DOC_STEPS, type ApprovalKind, type Documentation, type Issue } from '../shared/model.ts'
-import { addNewRepository, createProject } from '../server/create.ts'
+import { addNewRepository, createProject, subrepoSpec } from '../server/create.ts'
 import { workspaceDir } from '../server/placement.ts'
 import { addSharedRepository, createSharedRepository, dashboard, obtainWorkspace, registerGiteaProject, registerSharedRepository, type AgdevContext } from '../server/agdev.ts'
 import { Gitea, GiteaError, loadGiteaSetting } from '../server/gitea.ts'
@@ -30,12 +30,13 @@ import { CATALOG_HELP, catalogCommand } from './catalog.ts'
 import { SUMMON_HELP, summonCommand } from './summon.ts'
 import { CONTEXT_HELP, contextCommand } from './context.ts'
 import { CHALLENGE_HELP, challengeCommand } from './challenge.ts'
-import { CONVERSATION_HELP, conversationCommand } from './conversation.ts'
+import { CONVERSATION_HELP, MANIFEST_HELP, conversationCommand } from './conversation.ts'
 import { DIALOGUE_HELP, dialogueCommand } from './dialogue.ts'
 import { COORDINATE_HELP, coordinateCommand } from './coordinate.ts'
-import { codeVersion, instanceMismatch, areaInstance } from '../server/version.ts'
+import { codeVersion, instanceMismatch, areaInstance, useSlugArea } from '../server/version.ts'
 import { assertNotRetired, assertWorkspaceAllowed, loadBoundary, retiredByUrl } from '../server/boundary.ts'
 import { discussionTurn, quietly } from './evidence.ts'
+import { validAssignment } from '../shared/run.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 // The editor package (agdev/workflow_editor, or an installed release of it).
@@ -50,7 +51,7 @@ class Refused extends Error { detail?: unknown; constructor(m: string, detail?: 
 // ---- arguments ---------------------------------------------------------------
 
 interface Parsed { positional: string[]; opts: Map<string, string[]>; flags: Set<string> }
-const FLAGS = new Set(['yaml', 'no-expect', 'example', 'no-example', 'preview', 'json', 'help', 'resume', 'h', 'new', 'history', 'no-gitea', 'reuse', 'lost', 'uncertain', 'found', 'complete', 'not-posted', 'refreeze', 'ok', 'about-plan', 'all', 'dry-run', 'commit', 'push', 'status', 'rebuild', 'allow-live-executor', 'terminal', 'missing', 'retire', 'upstream', 'published', 'regex', 'ignore-case', 'refresh', 'quick', 'verify-all', 'rendered', 'delivered', 'undelivered', 'partial', 'person', 'integration', 'conclude', 'close', 'no-title', 'if-untitled', 'queue', 'yes', 'no-default', 'none', 'no-change', 'synthetic', 'apply', 'replace', 'current', 'reopen', 'check-bytes', 'editing', 'no-failure-cases', 'another', 'remove', 'force', 'replace-link', 'interrupt-after-push', 'register']) // p7: present stop --all, run adjust --dry-run
+const FLAGS = new Set(['here', 'as-guided', 'unconfirmed', 'yaml', 'no-expect', 'example', 'no-example', 'preview', 'json', 'help', 'resume', 'h', 'new', 'history', 'no-gitea', 'reuse', 'lost', 'uncertain', 'found', 'complete', 'not-posted', 'refreeze', 'ok', 'about-plan', 'all', 'dry-run', 'commit', 'push', 'status', 'rebuild', 'allow-live-executor', 'terminal', 'missing', 'retire', 'upstream', 'published', 'regex', 'ignore-case', 'refresh', 'quick', 'verify-all', 'rendered', 'delivered', 'undelivered', 'partial', 'person', 'integration', 'conclude', 'close', 'no-title', 'if-untitled', 'queue', 'yes', 'no-default', 'none', 'no-change', 'synthetic', 'apply', 'replace', 'current', 'reopen', 'check-bytes', 'editing', 'another', 'remove', 'force', 'replace-link', 'interrupt-after-push', 'register', 'no-switch', 'skip', 'entry-only', 'reuse-archived', 'no-knowledge', 'take', 'runs', 'refer', 'checkout', 'detail', 'fresh', 'no-text', 'no-tags', 'no-signatures', 'whole', 'below', 'local', 'now', 'off', 'merge', 'ff-only', 'give', 'ignore-load', 'open', 'shared']) // p7: present stop --all, run adjust --dry-run
 function parse(argv: string[]): Parsed {
   const p: Parsed = { positional: [], opts: new Map(), flags: new Set() }
   for (let i = 0; i < argv.length; i++) {
@@ -58,7 +59,8 @@ function parse(argv: string[]): Parsed {
     if (a === '--') { p.positional.push(...argv.slice(i + 1)); break }
     if (a.startsWith('--') || a === '-h' || a === '-w') {
       const [k, inline] = a === '-h' ? ['help'] : a === '-w' ? ['workspace'] : a.slice(2).split(/=(.*)/s, 2)
-      if (FLAGS.has(k)) { p.flags.add(k); continue }
+      // general_workflow p3: --<flag>=<value> is a value (run adjust --replace=<yaml> beside conversation's --replace flag).
+      if (FLAGS.has(k) && inline === undefined) { p.flags.add(k); continue }
       const v = inline ?? argv[++i]
       if (v === undefined) throw new UsageError(`--${k} needs a value`)
       p.opts.set(k, [...(p.opts.get(k) ?? []), v])
@@ -81,6 +83,7 @@ const devdocsMode = (p: Parsed) => {
 const registryFile = (p: Parsed) => {
   const file = opt(p, 'registry') ?? process.env.WFE_REGISTRY
   if (!file) throw new UsageError('no registry chosen: pass --registry <file> or set WFE_REGISTRY (an area\'s wfe launcher sets it)')
+  useSlugArea(resolve(opt(p, 'area') ?? process.env.WFE_AREA ?? dirname(resolve(file))))
   return resolve(file)
 }
 const areaDir = (p: Parsed) => resolve(opt(p, 'area') ?? process.env.WFE_AREA ?? dirname(registryFile(p)))
@@ -90,7 +93,10 @@ const giteaFile = (p: Parsed) => resolve(opt(p, 'gitea') ?? process.env.WFE_GITE
 async function giteaOf(p: Parsed): Promise<Gitea | undefined> {
   const file = giteaFile(p)
   if (!existsSync(file)) return undefined
-  try { return new Gitea(await loadGiteaSetting(file)) } catch (e) { throw new Refused((e as Error).message) }
+  let g: Gitea
+  try { g = new Gitea(await loadGiteaSetting(file)) } catch (e) { throw new Refused((e as Error).message) }
+  g.remoteTokens = (await import('../server/remotes.ts')).remoteTokens(areaDir(p), registryFile(p)) // shared_remote p1
+  return g
 }
 async function agdevCtx(p: Parsed): Promise<AgdevContext> {
   const gitea = await giteaOf(p)
@@ -170,6 +176,36 @@ function workflowLine(w: WorkflowSummary) {
 // ---- help --------------------------------------------------------------------
 
 const HELP: Record<string, string> = {
+  workflows: `wfe workflows [<project>] [--json] [--refresh]
+wfe workflows show <project>/<workflow> [--json] [--refresh]
+wfe workflows [show] <project>[/<workflow>] --instance <id>|parent   (workflow_oriented p3) the same, of
+  another installation, read at the page its directory entry advertises (else its peers.json endpoint)
+wfe workflows choices [--since <date>] [--project <id>] [--workflow <id>] [--json]
+  (workflow_oriented p3) a reading of choices from the run records: per workflow its requests,
+  hand-backs, requests redirected at once, freework runs that named another workflow and stayed,
+  requests with no workflow, graphs adjusted beyond recognition, work done before its node; then the
+  serves texts to correct and the requests that keep landing in freework. It changes nothing.
+
+Which workflow serves what (workflow_oriented p1; docs/delegation.md
+*Choosing a workflow*). Work for a project is asked of one of its workflows;
+this says which is for what, from the projects' published heads and the
+owner's shared workflows.
+
+With a project: every workflow a request can reach, the project's own first,
+then the shared ones it has, each with what it serves (serves.when, not,
+needs) and whether a request to it would be delivered (ready); then the
+fragments with what they serve (what can stand at freework's placeholder);
+then what to do when nothing fits (freework) and when the same kind of request
+keeps coming without a workflow (make-workflow). Without a project: the shared
+workflows once, then per project only its own.
+
+show: the details of one workflow as a run of it in that project would have
+them: serves, intent, the nodes in graph order with their templates,
+descriptions and expectations, fragment positions and what is specialized
+there, parameters with this project's values, the guides its runs are given
+(named), and the two ways to start it.
+
+HTTP: GET api/workflows, api/workflows/<project>, api/workflows/<project>/<workflow>.`,
   boast: `wfe boast [status] <project> [--source worktree] [--workspace <id>] [--refresh]
 wfe boast reference
 
@@ -186,6 +222,7 @@ reference  the optional technical reference (docs/boast.md): paths,
   context: CONTEXT_HELP,
   challenge: CHALLENGE_HELP,
   conversation: CONVERSATION_HELP,
+  manifest: MANIFEST_HELP,
   discussion: CONVERSATION_HELP,
   dialogue: DIALOGUE_HELP,
   coordinate: COORDINATE_HELP,
@@ -193,6 +230,18 @@ reference  the optional technical reference (docs/boast.md): paths,
   knowledge: KNOWLEDGE_HELP,
   catalog: CATALOG_HELP,
   summon: SUMMON_HELP,
+  methods: `wfe methods [list] [--fresh]
+wfe methods show <method>
+wfe methods check <file> [--id <id>]
+wfe methods default [<method>]
+
+Execution methods (doer p1, docs/execution-methods.md): how attempts carry a run
+through its nodes. builtin is the core's; others are declared by the project
+that fills the role execution-methods (methods/<id>/method.yaml on its default
+branch) and are written <project>/<id>. list shows the fixed part, every method
+in words, which workflows use it and the installation's default; check validates
+a declaration file (ag.execution-method.v1); default shows or sets
+<area>/execution.json (a method that cannot be read is refused).`,
   create: `wfe create <dir> --name <name> [--id <id>] [--intent <text>] [--goal <text>]... [--devdocs directory|submodule] [--devdocs-source <path|url>] [--resume]
 
 Creates a new project and registers it as a workspace. With a Gitea setting
@@ -233,7 +282,43 @@ is refused with the way to convert it (wfe workspace migrate).
 Result: registered / already-registered / refused, plus diagnostics for what
 the project structure lacks (project.yaml, devdocs submodule …),
 each with its fix. Exit 0 registered or already registered; 1 refused.`,
-  observe: `wfe observe [--json] [--workspace <id>] [--run [<workspace>:]<workflow>/<run>]... [--terminal]
+  services: `wfe services [--project <id>] [--refresh] [--json]
+wfe services secret set <project>/<service>[@trial] <NAME> (--file <path> | -)
+wfe services secret unset <project>/<service>[@trial] <NAME>
+wfe services secret list [--project <id>] [--json]
+
+Project services (docs/services.md): programs a project declares in its
+committed project.yaml (services) and an execution node runs from a checkout
+of the project's default branch, restarting them when that branch moves.
+Lists each declared service, its node and what the node reports: running,
+behind (the node has not moved to main's commit yet), starting, unhealthy,
+failed, stopped, not-reported, node-silent; and declarations that cannot be
+used. --refresh reads every project's project.yaml now instead of waiting
+for the executor's pass. Reads only: nothing is started from here.
+A run does not start such a program itself: it changes the declaration or
+the code, and the node follows once that reaches the default branch. To see
+a changed service running before that, a run asks for a trial (wfe run help
+service): its node runs the run's commit beside the live one; each trial is
+listed under its service here, with the run, its address and when it ends.
+
+secret: a service declares the names of the secrets it needs
+(services.<id>.secrets); the owner sets each value for that project and
+service here, on the coordinator's host. The value comes from --file or
+standard input (-), never from the command line, and is never printed: list
+shows names, set or missing, since when and a short digest. The node gives
+the service its declared secrets as environment variables and restarts it
+when one changes; a declared secret without a value keeps the service from
+starting ("failed: secret … is not set"). Refused inside a run's attempt.
+<project>/<service>@trial is the value a trial of that service gets: a trial
+runs a run's unreviewed commit and never gets the live value.`,
+  observe: `wfe observe [--json] [--workspace <id>] [--run [<workspace>:]<workflow>/<run>]... [--terminal] [--view work] [--max-age <s>] [--local]
+
+Read through the running WFE service (fixes/longtask_board p1): the default
+question is its shared snapshot, no older than --max-age seconds (default 30;
+the answer's snapshot.ageSeconds says how old); --view work keeps the runs in
+progress (a queue job, an open attempt, executing, stopping, due, not-started,
+interrupted, unknown). --run and --terminal are computed fresh. --local, or no
+service answering, computes in this process (with the settled index, read only).
 
 A read-only snapshot of every run this host knows (observer p3,
 docs/observation.md, schema ag.wfe-observation.v1): each run's identity
@@ -253,10 +338,18 @@ executor (heartbeat age, the slot, queued jobs).
                 (by default they are left out; absence never means finished)
 Exit 0 with the document; 1 when the registry cannot be read.`,
   runs: `wfe runs index [--rebuild] [--workspace <id>]
+wfe runs finished --since <date> [--level none|looked-over|reviewed] [--project <id>] [--plumbing]
 wfe runs migrate [--dry-run] [--workspace <id>] --by <name> [--allow-live-executor]
 wfe runs relocate [--dry-run] [--workspace <id>] --by <name> [--allow-live-executor]
 wfe runs storage [--workspace <id>]
-wfe runs retire --selection <file.json> --by <name> [--dry-run]
+wfe runs discard [--dry-run] [--limit <n>] [--workspace <id>] [--pause <ms>] [--ignore-load]
+
+finished (expo p2): every completed run that ended since <date>, across the
+registered projects (or one), with its level: reviewed (a review round a person
+approved), looked-over (the person looked it over together with others,
+wfe run look-over) or none (a synthetic check counts as none and is said so).
+Coordination's own runs are left out unless --plumbing. HTTP: GET
+api/runs/finished?since=&level=&project=.
 
 migrate (p9): moves runs recorded in a project workspace before p9 into
 working copies of their own, without changing what they mean. --dry-run
@@ -277,9 +370,12 @@ durable storage beside them, and links the documented path there. --dry-run
 changes nothing. Stop the executor and the service first; recovery copies come
 first, and running it again continues (journal <area>/.local/migrations/p2-records.json).
 
-storage: which runs of this workspace could have their working copy retired, and
-why the others keep theirs. retire: retires an inspected selection, checking each
-run again (wfe run retire is one run). docs/storage.md *Retirement*.
+storage: each run folder of this workspace, the keep that applies, when it is due
+for deletion and why it is kept. discard: one pass of the deletion the service runs
+hourly (finished runs past their workflow's keep, 24h by default; stale and shell
+copies after 14 days), paced, stopped when the observation's refresh gets slow;
+--dry-run deletes nothing; --limit defaults to 20. wfe run discard is one run.
+docs/storage.md *Lifetime*.
 
 index:
 
@@ -380,6 +476,7 @@ import   makes one of them a draft, with its real base; the checkout is unchange
   workflow: `wfe workflow new <id> [--name <name>] [--policy default|manual|custom [--steps plan,reports,final]] [--template <id>] [--workspace <id>]
 wfe workflow show <workflow> [--workspace <id>]
 wfe workflow save <workflow> --file <yaml|-> --base <rev> [--workspace <id>]
+wfe workflow apply --file <draft.yaml> [--workspace <project>] [--by <who>]
 
 These operate on this workspace's checkout, for whoever deliberately works
 there. Runs do not read it: the effect reaches them only when the file reaches
@@ -395,20 +492,62 @@ key order are kept where the model did not change. Validation issues are
 reported, never a reason to refuse (wfe validate); approvals are records
 (wfe approve).
 
-wfe workflow basics [--dry-run] [--commit [--push]] [--workspace <id> | --all]
+wfe workflow basics [--workspace <id> | --all]
 
-Adds the basic workflows (today: freework — talk then workflow__talk; the run adds the work
-agreed in the conversation) to a project that lacks them. Its bindings and
-execution are resolved from the project's valid workflows (the most
-permissive access one of them already grants each path; the agent, profile
-and guides all of them agree on); a project without any gets its root
-editable and the rest readonly. A workflow with the id, or a file with the
-name, is never replaced: present, conflict (exit 1), unplaceable. --all
-goes through every registered workspace, once per project (and per shared
-devdocs repository): the others are reported as covered. --dry-run lists
-what would be added with the resolved settings. --commit commits only the
-added file (and the root's gitlink in submodule mode); --push pushes it when
-the branch has an upstream.
+Says where each project's freework comes from: the shared freework of the
+owner's catalog (shared), or the project's own file of that id (present; it
+wins over the shared one). Nothing is written (general_workflow p1).
+
+wfe workflow shared [list]
+wfe workflow shared show <id> [--kind fragment]
+wfe workflow shared materialize <id> --workspace <w>
+wfe workflow shared put --file <yaml|-> --by <who> [--message <m>]
+wfe workflow shared check --file <draft.yaml|->
+wfe workflow shared retire <id> [--kind fragment] --by <who> [--why <text>] [--dry-run]
+wfe workflow shared usage [--since <date>] [--project <id>]
+wfe workflow shared adopt [--dry-run] [--commit [--push]] [--only <ids>] [--workspace <id> | --all]
+wfe workflow shared adopt --refer --only <ids> [--with <json>] [--dry-run] [--commit [--push]] [--workspace <id> | --all]
+wfe workflow shared promote <project>/<id> [--scope on-reference|every-project] [--checkout] [--out <file>]
+wfe workflow shared compare <id> [--file <draft>] [--refs <json>] [--checkout] [--workspace <w>]
+wfe workflow shared compare - --file <fragment draft> --own <json> [--workspace <w>]
+wfe workflow shared copy <id> --workspace <w> --as <new id> [--name <name>]
+wfe workflow shared refer <id> --workspace <project> [--with <name>=<value>]… [--by <who>] [--dry-run]
+wfe workflow shared unrefer <id> --workspace <project> [--by <who>] [--dry-run]
+
+Shared workflows (workflows/<id>.yaml of the owner's catalog) and fragments
+(workflows/fragments/<id>.yaml), docs/shared-workflows.md. A project lists the
+every-project ones and the on-reference ones its project.yaml names
+(workflows.shared), as shared:<id>, read-only; a run of one is given the
+definition materialize prints (templates and fragments expanded, the
+project's repositories and execution). put writes a new revision (one more
+than the stored one) as one catalog commit. adopt removes a project's own
+file that has a shared workflow's id, moving an execution it set on purpose
+to project.yaml workflows.shared; --commit commits only those paths.
+With --refer (general_workflow p2) it also adds the project.yaml reference to
+an on-reference workflow of --only (with: values from --with, a JSON file
+{project: {id: {param: value}}}; execution and repositories the project would
+not get otherwise) and removes the file in the same commit, on the published
+head (the checkout fast-forwarded first; unpublished edits of the file refuse).
+promote prints a project's published workflow as a shared file (the project's
+settings taken out, node templates and fragments proposed); edit it, then put.
+compare diffs every project's own workflow of an id against the shared one
+(or --file, a draft) materialized for it (--refs: {project: {with, execution,
+repositories}} to try references); with a fragment draft and --own
+({project: <path of the workflow file it would have>}) it diffs each
+project's workflow as it is against that file expanded with the draft
+(general_workflow p3). copy writes a project's own copy of a
+shared workflow under another id.
+
+Origin (workflow_oriented p3 ex2): a shared workflow records what it stands on, origin: a list of
+{kind: wish, by, said: <conversation>#<message> | <project>/<workflow>/<run> | their words, quote?},
+{kind: braindump, braindump, passage, note?}, {kind: runs, sequence?, runs?, projects?},
+{kind: agent, by, run?} and {kind: external, …}. A person's own words are a full origin. Only one with
+no wish, braindump or external is marked (from runs / an agent's proposal, not yet taken by a person).
+put refuses a braindump passage that is not in its braindump and a quote not in what it names; the
+approval of a make-workflow run a person asked for adds their wish. refer/unrefer write a project's
+reference on its published head; from a run, only make-workflow's after the approved review that
+presented that workflow (--draft) and named that project (--trial). wfe workflow apply writes a
+project's own workflow file the same way (from a run: the approved draft, byte for byte).
 
 Creates devdocs/workflows/<id>.yaml from a template (--template, default
 "empty": schema, id, name, empty intent, no nodes; documentation policy
@@ -421,6 +560,8 @@ policy a run plans, reports each node and reports the whole (docs/contract.md,
 Refuses an id already used by another workflow file. Writing the file by hand
 is equally valid; see docs/contract.md.`,
   request: `wfe request <workflow> --request <file|-> --author <person> [--predecessor <run>] [--node <worker>] [--receipt <id>] [--editing] [--workspace <id>]
+wfe request --request <file|-> --author <person> [--workspace <project>]   (workflow_oriented p3: no workflow named —
+  a freework run marked workflowChosen: false whose consultation chooses first; a person's request only)
 wfe request <workflow> --request <file|-> [--requester <agent>] [--entrusted-by <ref>] [--on-behalf-of <person>] [--original <file>] [--predecessor <run>] [--node <worker>] [--receipt <id>] [--workspace <id>]
 Both take [--challenge <id>[@<commit>]]…: a challenge the work is about (wfe challenge help), given to
 the run as it is at that revision (its file in the run folder, input.attachments in run.json).
@@ -430,6 +571,19 @@ attachments/braindump-<path>@<commit>.md with its text, its review then and the 
 on it. A cited braindump is the ground of the request, not an instruction to carry out in full and
 not a preference; citing is never required. The braindump records the run under "cited by"
 (wfe catalog braindump show <path>).
+Both take [--manifest <id>@v<N>] (big_long_task p3, p4; docs/manifests.md): an accepted manifest
+(<id> alone: its latest accepted version; wfe manifest list), given to the run as manifest.md
+in its run folder with its version, hash and catalog commit (input.manifest). Every delegation of the run, and of its
+children, carries the same version on.
+Both take [--task <id> [--profile <p>] [--profile-for <project>=<p>]…] (ultracheap_task p1; docs/assignments.md):
+the task this run serves and the execution profiles it assigns: --profile for the task's runs in general,
+--profile-for for the runs in one project. Frozen in run.json (input.assignment) and carried by every
+delegation; the run's attempts use the task's profile before the workflow's (a person's resume --profile
+still comes first). Project, workflow and installation defaults are not changed.
+Both take [--cycle '<json {task, n, claim, policy?}>' | --cycle @<file>] with --manifest (situation_aware_workflow p1;
+docs/cycles.md): the cycle of a long task this run serves, as signaller claimed it. WFE takes the review policy of the
+pinned manifest version (refusing a claim that froze another); the run's routine reviews follow it, and every local
+delegation and hand-back carries the context on. Without it a run is one-off work.
 
 The text becomes the run's request.md. With --author it is a person's request
 (their words); otherwise an agent's: what the agent wrote, not a person's
@@ -497,8 +651,8 @@ relocate moves workspaces to another folder, by default the project root
          their workspace and move with it; run records are not rewritten.
 migrate  converts old-layout workspaces (the folder itself was the Git
          checkout, agdev state in .local/wfe/) into envelopes: the checkout
-         moves to source/, runs to .agdev/runs/<wf>/<run>/source/, retention
-         and the dialogue archive to .agdev/, top-level files of .local/ to
+         moves to source/, runs to .agdev/runs/<wf>/<run>/source/, the
+         dialogue archive to .agdev/, top-level files of .local/ to
          the workspace root; project-owned folders stay in source/.local/.
          Everything is renamed in place: nothing is copied or deleted, and
          uncommitted work, refs and submodules stay. Linked worktrees,
@@ -518,58 +672,6 @@ does this from [projects] root. A configured root without its marker (an
 unmounted volume) refuses creation instead of using another folder. Changing
 the root does not move existing workspaces: wfe workspace relocate does.
 show exits 1 when the root is not available.`,
-  branches: `wfe branches inventory [--workspace <id>]
-wfe branches preview [--workspace <id>] [--run <wf>/<run>]... [--selection-out <file>]
-wfe branches delete --selection <file.json> --by <name> [--dry-run]
-wfe branches recreate <wf>/<run> --workspace <id> --by <name> [--dry-run]
-
-Run branches on the configured Gitea (improve_wfrun p3, docs/storage.md *Run
-branch cleanup*). Explicit only: no age, name prefix or reachability from main
-decides anything, and nothing runs by itself.
-  inventory exact repository/ref/object tuples and which run owns each, nested and
-            shared repositories included; run branches nobody owns here are unknown.
-  preview   read-only: what could go, with reasons for what stays, the expected ref
-            change, and what is known about storage. A branch may go only when its
-            run is finished, retired and settled on every worker, and its exact tip is
-            in retained storage and in a verified backup of the run's current generation.
-  delete    consumes a selection (--selection-out writes one), rechecks all of it under
-            the run's lifecycle lock and deletes only the object it saw: a branch
-            that moved is left and reported. Retention refs, tags, main and other
-            branches are never in a selection. Run again to continue a partial one.
-  recreate  puts a deleted branch back at its recorded object from retained storage;
-            one that exists elsewhere is reported, never overwritten.
-Branch absence is not run absence: records, receipts and run numbers do not change,
-and a correction of a restored run publishes its branch again.
-Exit 1 when anything was refused, left or failed.`,
-  backup: `wfe backup create --by <name>
-wfe backup status [--json]
-wfe backup list [--json]
-wfe backup verify [--generation <id>]
-wfe backup restore --into <empty folder> [--generation <id>] [--from <path>]
-wfe backup rehearse --into <restored folder> --by <name> [--run <ws>:<wf>/<run>]... [--no-failure-cases]
-wfe backup reinstate --by <name> [--generation <id>] [--workspace <id>] [--dry-run]
-
-Backup of retired runs on another machine (improve_wfrun p3, docs/storage.md
-*Backup and recovery*). The destination is <area>/run-backup.json. It covers
-retired runs in full (record, manifest, archives, worker archives, retention
-repositories, published outputs), and records of every other run for its identity
-only. It is not disaster recovery for the service: Gitea and workspaces are outside.
-  create    captures, verifies every file and retained ref at the destination, then
-            publishes. A failed, interrupted or inconsistent one leaves the last
-            generation in place. Exit 1 when nothing was published.
-  status    the last verified generation, its age, coverage and failures; retired
-            runs it does not hold now.
-  verify    reads every file's hash and every retained ref at the destination;
-            names the runs a failure affects. Exit 1 on any failure.
-  restore   brings a generation here, verifies it, and makes an isolated recovery
-            area: paths remapped, no Gitea, Slack, worker or presentation
-            settings. --from <path> reads a backup folder on this host, with no registry.
-  rehearse  on that area: reads records, reports and evidence, compares output
-            bytes, replays receipts, checks run numbers, shows failures are reported
-            by run, restores every selected run, verifies worker archives. Writes
-            <folder>/rehearsal.json. Exit 1 when a check fails.
-  reinstate puts missing or damaged pieces back into this live area. What exists and
-            is intact is never overwritten; newer events and refs are reported.`,
   share: `wfe share <subcommand> …   (shared areas on this host; docs/shares.md)
 
 A share is where people put materials for agents and pick results up. They
@@ -684,13 +786,15 @@ session <attempt> --missing [--detail <text>]
                                   nothing was launched in it: records the
                                   replacement and prints the new session id
 finished <attempt> --exit-code <n> [--signal <name>] [--lost]
-         [--interrupted <reason>] [--attached <id>]
+         [--interrupted <reason>] [--attached <id>] [--kind timeout]
                                   how it ended; records attempt.end, publishes
                                   the checkpoint, queues a resume if an answer
                                   already waits. --interrupted: the host ended
                                   it (a failed launch, a session mismatch),
                                   which holds the run; --attached: a session id
-                                  the harness reported and not yet recorded
+                                  the harness reported and not yet recorded;
+                                  --kind timeout: stopped at its time limit.
+                                  A lost login (kind auth) is read from the log
 stops                             this worker's attempts to terminate (stop or cancel requested)
 heartbeat --pid <pid> [--detail …] [--facts-json <{load: {…}}>]
                                   this worker reports; --facts-json carries what
@@ -705,17 +809,26 @@ publish <checkpoint id>           retry a publication; finished steps are kept
 status [<run>]                    the executor and the workers, or one run's
                                   attempts, jobs and checkpoints
 workers                           every worker: last contact, slot, queue, offer
+gate <worker> --close|--open [--reason <text>] [--by <name>]
+                                  a remote worker accepts new runs or not
+                                  (worker_gate p1, docs/workers.md "Accepting
+                                  new runs"): closed, it starts no run it has
+                                  not worked on yet; its waiting jobs stay
+                                  queued. The coordinator's host has no gate
 adopt                             this worker's running attempts whose process
                                   still lives (a restarted executor takes them back)
 State is <area>/.local/exec/exec.sqlite (this host only).`,
-  submit: `wfe submit --requester <name> --workflow <project>/<workflow> --key <key> --text-file <file|-> [--about <text>] [--workspace <id>]
+  submit: `wfe submit --requester <name> --workflow <project>/<workflow> --key <key> --text-file <file|-> [--about <text>] [--subject <workspace>:<workflow>/<run>] [--workspace <id>]
 wfe submit --show <receipt>
 
 A machine requester's submission (Observer's recovery request), through this
 installation's running WFE service (--api <base>, default http://127.0.0.1:<WFE_PORT>).
 The receipt submission:<requester>:<key> is the identity: submitting it again is
 the same run. Who may submit what: <area>/submitters.json (nothing without it;
-docs/submissions.md). --show prints the run a receipt is bound to (cluster_teamwork p4).`,
+docs/submissions.md). --show prints the run a receipt is bound to (cluster_teamwork p4).
+--subject names the run the submission is about (Observer: the run it asks to
+recover); while that submission's run is open, the subject's status reads
+"Recovering · <run> is on it" (fixes/run-status-gaps).`,
   manage: `wfe manage <subcommand> …   (a child installation over the agdev link; docs/management.md)
 
 status [<peer>]                   enrollment, the latest observation with its freshness,
@@ -729,18 +842,29 @@ show <operation id>               receipt, lifecycle id, phases, selected and se
   cluster: `wfe cluster <subcommand> …   (the cluster directory; docs/cluster.md)
 
 advertisement [--rebuild]         what this installation advertises (cluster.json offers,
-                                  enriched from published definitions; cached)
+                                  enriched from published definitions; the projects of its
+                                  plan and registry; cached, rebuilt when the plan changes)
 directory [--refresh]             the directory: collected here (cluster.json
                                   directory.collect) or the cached copy of peers.json
                                   directory, with freshness (fresh / stale / unavailable)
+                                  and each installation's projects (kept when stale)
 offers [<words>] [--refresh]      offers listed, filtered by words
+show <instance>                   one installation: its pages, offers and projects
 show <instance>/<project>/<workflow>
-resolve <project>/<workflow> [--instance <id>] [--refresh]
+resolve <project>/<workflow> [--instance <id>] [--refresh] [--wait <seconds>]
                                   where to ask: the directory's entry, then the
                                   installation itself (confirmed), whether this side may
                                   request it and has its credential, and whether that
                                   installation runs it for this one (permitted). Exit 0
-                                  only when ready. Discovery grants nothing
+                                  only when ready. Discovery grants nothing. --wait: until
+                                  ready or the time is up, collect (or refresh) the
+                                  directory now and resolve again every 15 s — for a
+                                  project just made on another installation, which
+                                  advertises it within a minute
+about [--set <text> | --file <f> | --clear]
+                                  what this installation is for, in the owner's words
+                                  (cluster.json about, at most 800 characters; advertised,
+                                  shown in the Cluster view, where it is also edited)
 use <directory URL> | none        the directory this installation consults (peers.json)`,
   teamwork: `wfe teamwork <subcommand> …   (the teamwork archive; docs/teamwork-archive.md)
 
@@ -770,9 +894,15 @@ hello                             tell every peer again what this installation a
 set <instance> [--label L] [--parentage parent|child|none] [--accept …] [--request …]
     [--grant observe,update] [--manage observe,update] [--replace-parent <i>]
     [--endpoint <WFE API URL>] [--credential <file>|default] [--manage-credential <file>|default]
+    [--accept-created yes|no] [--request-offered yes|no]
                                   change one peer in peers.json (atomic, others kept;
                                   created for this installation when absent;
-                                  docs/management.md; HTTP fields: docs/peers.md)
+                                  docs/management.md; HTTP fields: docs/peers.md).
+                                  --accept-created: that peer may ask every workflow
+                                  that takes requests of a project made here (plan state
+                                  created); --request-offered: this installation may ask
+                                  what that peer offers of the projects it made. Neither
+                                  covers a summoned or adopted project
 credential issue <holder> --out <file> [--scope work|manage] | install <issuer> --from <file|-> |
            revoke <holder|id> | list
                                   bearer credentials of HTTP delivery (tokens are written
@@ -854,10 +984,13 @@ built from. The service reports the same at GET api/version. Reads only; no
 registry is needed.`,
   serve: `wfe serve [--port <port>]
 
-Starts the editor service for this registry in the foreground: it builds the
-UI, then serves the UI and API on http://127.0.0.1:<port>/ (default 8095, or
-WFE_PORT). Stop it with Ctrl-C. Browser-created projects go beneath the
-authoring area. Open views follow file changes without a reload.`,
+Starts the workflow editor service for this registry in the foreground: its HTTP
+API on http://127.0.0.1:<port>/api/ (default 8095, or WFE_PORT). Stop it with
+Ctrl-C. The service has no page of its own (purify_agdev p2): an installation's
+web origin serves the editor page at /wfe/ from the project filling the
+editor-page role (agdevgui), and that project's dev server (npm run dev in its
+editor/, WFE_ORIGIN=http://127.0.0.1:<port>) shows it against this service.
+Everything the page does, the CLI does too.`,
   setup: `wfe setup <area> [--port <port>]
 
 Creates or refreshes an authoring area: <area>/AGENTS.md (from the tracked
@@ -880,6 +1013,13 @@ function index(p: Parsed): string {
 
 Usage: wfe <command> [options]        wfe help <command>   (or <command> --help)
 
+Choosing a workflow (workflow_oriented p1)
+  workflows [<project>]     which workflow serves what: a project's own and shared workflows with
+                            what each serves and whether it is ready, the fragments, and what to
+                            do when nothing fits (freework) or a kind keeps coming (make-workflow)
+  workflows show <p>/<wf>   one workflow as a run of it in that project would have it: nodes,
+                            fragment positions, parameters, guides, how to start it
+
 Projects and workspaces
   create <dir> --name …     create a project (on Gitea when configured) and register it
   register [<dir>]          register an existing workspace (<dir>/source is the checkout)
@@ -893,6 +1033,7 @@ Projects and workspaces
   projects <subcommand>     read any managed project: list, show, tree, read, search, runs, run
   knowledge <subcommand>    findings projects keep from practice: collections, list, show, check, cite, ref, decisions
   catalog <subcommand>      the user's catalog: braindumps and their reviews, summonplans, why a project exists
+                            and which braindumps the owner bound to it (bind, unbind)
   summon apply|status|acquire  a summonplan's projects arrive here: acquired, registered, obtained, wired to roles
                             (committed by default, at a revision, with provenance; docs/access.md)
   request <workflow> …      a person's request to the executor (autolab): a run of the published
@@ -909,6 +1050,7 @@ Projects and workspaces
                             reconsider, wake, decisions (improve_wfrun p4; docs/coordination.md)
   runs index [--rebuild]    runs' own working copies on this host (p9)
   observe                   a read-only snapshot of every run for monitors (observer p3)
+  services                  project services: what each node runs from the projects' main (docs/services.md)
   rename-project <a> <b>    rename a managed project on this host, with a preview and a journal (rename/warden)
   present <subcommand>      presentations of a run's result: register, start, status, stop, reconcile
   share <subcommand>        shared areas on this host: list, resolve, ls, find, verify (docs/shares.md)
@@ -927,6 +1069,10 @@ Projects and workspaces
 
 Workflows (by file name or id)
   workflow new <id>         create devdocs/workflows/<id>.yaml in this checkout, from the template
+  workflow shared …         shared workflows and fragments of the owner's catalog: list, show, put,
+                            check, compare, usage, retire, promote, copy, refer|unrefer (a project's reference,
+                            written on its head); making one: make-workflow, where the wish arrived
+  workflow apply --file <f> a project's own workflow written on its published head (draft and apply)
   nodes <subcommand>        the person's node catalog: list, show, create, update, delete,
                             example, instantiate (a template into a workflow or a run draft)
   validate [<workflow>]     validation issues
@@ -940,7 +1086,7 @@ Runs (docs/runs.md; wfe run help)
   delegate request | …      entrust a delegate node's work to another workflow (docs/delegation.md; wfe delegate help)
 
 Editor
-  serve                     start the editor (UI and API) for this registry
+  serve                     start the editor service (API) for this registry
   setup <area>              create or refresh an authoring area and its AGENTS.md
   version                   the code this command runs (an installed release names its agdev commit)
 
@@ -1033,6 +1179,12 @@ async function cmdValidate(p: Parsed): Promise<number> {
   const results = []
   for (const f of files) {
     const r = await ws.workflowResponse(f)
+    // workflow_oriented p2: the guides a start is given, against the budget (a warning, never a refusal).
+    if (r.workflow) try {
+      const g = await giteaOf(p)
+      const wn = await (await import('../server/contextWeigh.ts')).guidesWarning({ registryFile: registryFile(p), area: areaDir(p), ...(g ? { gitea: g } : {}) }, ws, r.workflow)
+      if (wn) r.issues.push({ severity: 'warning', code: 'guides-over-budget', message: wn })
+    } catch { /* the weight is advice; an unreadable guide is reported by the context, not here */ }
     results.push({ file: f, id: r.workflow?.id, problem: r.problem, issues: r.issues })
   }
   const bad = results.filter(r => r.problem || r.issues.some(i => i.severity === 'error')).length
@@ -1151,32 +1303,298 @@ async function cmdAddRepo(p: Parsed): Promise<number> {
   }
 }
 
+// Every registered workspace that is available here, for --all (the others reported).
+async function allWorkspaces(p: Parsed, what: string): Promise<Workspace[]> {
+  const reg = await loadRegistry(registryFile(p))
+  const boundary = await loadBoundary(registryFile(p), areaDir(p))
+  const list: Workspace[] = []
+  for (const w of reg.workspaces) {
+    const why = await assertWorkspaceAllowed(boundary, w, what).then(() => observe(w)).then(x => (x.available ? null : `not available: ${x.reason}`), (e: Error) => e.message)
+    if (why) console.error(`${w.id}: skipped (${why})`)
+    else list.push(new Workspace(w))
+  }
+  return list
+}
+
+// workflow_oriented p1: a write to the shared store from an executing attempt is accepted only
+// from a run of make-workflow whose human review is approved (server/sharedGuard.ts).
+async function runGrant(p: Parsed, what: string, text?: string): Promise<import('../server/sharedGuard.ts').RunGrant | null> {
+  const attempt = process.env.WFE_ATTEMPT
+  if (!attempt) return null
+  const { runWriteGrant } = await import('../server/sharedGuard.ts')
+  try { return await runWriteGrant(await openExec(p), attempt, what, text) } catch (e) { if (e instanceof RequestError) throw new Refused(e.message, e.detail); throw e }
+}
+
+// general_workflow p1 (docs/shared-workflows.md): the shared workflows and fragments
+// of the owner's catalog.
+async function cmdShared(p: Parsed): Promise<number> {
+  const [, action, id] = p.positional
+  const sw = await import('../server/sharedWorkflows.ts')
+  const swm = await import('../shared/sharedWorkflow.ts')
+  // workflow_oriented p3 ex2: the kinds it stands on, or that it is marked (from below, not yet taken).
+  const originTag = (d: import('../shared/sharedWorkflow.ts').SharedDef) => { if (d.path === '(built-in freework)') return ''; const m = swm.markOf(d); return m ? `  [MARKED: ${swm.MARK_WORDS[m]}]` : `  [${[...new Set(d.origin.map(o => o.kind))].join(', ')}]` }
+  if (!action || action === 'list') {
+    const r = await sw.readShared({ maxAgeMs: 0 })
+    if (r.state !== 'ok') throw new Refused(r.problem)
+    const lines = [`Shared workflows of ${sw.sourceLine(r.source)}:`,
+      ...r.workflows.map(d => `  ${d.id.padEnd(16)} r${String(d.revision).padEnd(4)} ${d.scope.padEnd(14)} ${d.name}${originTag(d)}`),
+      `Fragments:`, ...(r.fragments.length ? r.fragments.map(d => `  ${d.id.padEnd(16)} r${String(d.revision).padEnd(4)} ${d.entry} … ${d.exit} (${Object.keys(d.nodes).join(' → ')})${originTag(d)}`) : ['  none']),
+      ...(r.problems.length ? ['Problems:', ...r.problems.map(x => `  ${x}`)] : [])]
+    out(lines.join('\n'), { source: r.source, workflows: r.workflows, fragments: r.fragments, problems: r.problems })
+    return r.problems.length ? 1 : 0
+  }
+  if (action === 'show') {
+    if (!id) throw new UsageError('wfe workflow shared show <id> [--kind fragment]')
+    const r = await sw.readShared({ maxAgeMs: 0 })
+    if (r.state !== 'ok') throw new Refused(r.problem)
+    const d = (opt(p, 'kind') === 'fragment' ? r.fragments : r.workflows).find(x => x.id === id) ?? r.fragments.find(x => x.id === id)
+    if (!d) throw new Refused(`no shared workflow or fragment "${id}" in ${sw.sourceLine(r.source)}`)
+    const { stringify } = await import('yaml')
+    // general_workflow p5: the file as stored (comments and style kept), so a proposed revision starts from it.
+    const mk = swm.markOf(d)
+    const originHead = d.path === '(built-in freework)' ? '' : `# Origin: ${d.origin.length ? d.origin.map(swm.originLine).join('; ') : 'not recorded'}${mk ? ` — MARKED: ${swm.MARK_WORDS[mk]}` : ''}\n`
+    out(d.text ? `# ${d.kind} ${d.path} r${d.revision} (${sw.sourceLine(r.source)}), as stored:\n${originHead}${d.text}` : `# ${d.kind} ${d.path} r${d.revision} (${sw.sourceLine(r.source)})\n${originHead}${stringify({ ...d, path: undefined, kind: undefined, text: undefined }, { lineWidth: 0 })}`, d)
+    return 0
+  }
+  if (action === 'materialize') {
+    if (!id) throw new UsageError('wfe workflow shared materialize <id> --workspace <w>')
+    const ws = await workspace(p)
+    const m = await sw.materializeFor(ws, id, { maxAgeMs: 0 })
+    if (!m) throw new Refused(`project of workspace ${ws.reg.id} has no shared workflow "${id}" (every-project ones, and the on-reference ones project.yaml names)`)
+    if (json) out('', { text: m.text, problems: m.problems, notes: m.notes, source: m.source })
+    else { process.stdout.write(m.text); for (const n of [...m.notes, ...m.problems.map(x => `PROBLEM: ${x}`)]) console.error(`# ${n}`) }
+    return m.problems.length ? 1 : 0
+  }
+  if (action === 'put') {
+    const file = opt(p, 'file')
+    const by = opt(p, 'by')
+    if (!file || !by) throw new UsageError('wfe workflow shared put --file <yaml|-> --by <who> [--message <m>]')
+    const { readFileSync } = await import('node:fs')
+    const text = file === '-' ? readFileSync(0, 'utf8') : readFileSync(file, 'utf8')
+    // A fragment names its entry and exit; a shared workflow does not.
+    // workflow_oriented p1: from a run, only make-workflow after the person approved the draft.
+    const grant = await runGrant(p, 'Writing a shared workflow or fragment', text)
+    const kind = /^entry:/m.test(text) ? 'fragment' : 'workflow'
+    const id0 = /^id:\s*(\S+)/m.exec(text)?.[1] ?? '?'
+    // workflow_oriented p3 ex2: the approval of a person's request takes it as theirs (a wish in its origin).
+    try {
+      const r = await sw.putShared({ kind, text, by, message: `${opt(p, 'message')?.trim() || `${kind === 'fragment' ? 'Fragment' : 'Shared workflow'} ${id0}`}${grant ? ` (${grant.note})` : ''}`, ...(grant?.take ? { take: grant.take } : {}) })
+      out(r.message, { ...r, ...(grant ? { grant } : {}) })
+      return 0
+    } catch (e) { if (e instanceof RequestError) throw new Refused(e.message, e.detail); throw e }
+  }
+  // workflow_oriented p1: a draft checked from a file, written nowhere: the store's checks with it,
+  // and who would be affected (every project that has it, a position that holds it).
+  if (action === 'check') {
+    const file = opt(p, 'file')
+    if (!file) throw new UsageError('wfe workflow shared check --file <draft.yaml>')
+    const { readFileSync } = await import('node:fs')
+    const text = readFileSync(file === '-' ? 0 : file, 'utf8')
+    const kind = /^entry:/m.test(text) ? 'fragment' : 'workflow'
+    const id0 = /^id:\s*(\S+)/m.exec(text)?.[1]
+    if (!id0) throw new Refused('the draft names no id')
+    const sv = await import('../server/sharedService.ts')
+    const g = await giteaOf(p)
+    try {
+      const r = await sv.sharedCompare({ registryFile: registryFile(p), area: areaDir(p), ...(g ? { gitea: g } : {}) }, kind, id0, text) as unknown as Record<string, unknown>
+      // workflow_oriented p3 ex2: its origin as a put checks it.
+      const draft = swm.sharedFromData((await import('yaml')).parse(text), kind, `${kind === 'fragment' ? swm.FRAGMENTS_DIR : swm.SHARED_DIR}/${id0}.yaml`).def
+      const oc = await (await import('../server/sharedOrigin.ts')).checkOrigin(areaDir(p), draft)
+      const mk = swm.markOf(draft)
+      r.origin = { entries: draft.origin, problems: oc.problems, notes: oc.notes, ...(mk ? { marked: mk } : {}) }
+      const problems = [...((r.check as string[] | undefined) ?? []), ...oc.problems]
+      const affected = (r.projects as { project: string; state: string; ownCopy?: string; problems?: string[] }[] | undefined) ?? []
+      const positions = (r.positions as { use: { project?: string; workflow?: string; at?: string }; state: string }[] | undefined) ?? []
+      out([
+        `${kind} ${id0} r${r.revision} (draft ${file}): ${problems.length ? `${problems.length} problem(s)` : 'checks'} against the store; ${r.stored ? `the store has r${r.stored}` : 'new to the store'}.`,
+        ...problems.map(x => `  PROBLEM: ${x}`),
+        `Origin: ${draft.origin.length ? draft.origin.map(swm.originLine).join('; ') : 'not recorded'}${mk ? ` — MARKED: ${swm.MARK_WORDS[mk]}` : ''}`, ...oc.notes.map(x => `  note: ${x}`),
+        ...(affected.length ? [`Who is affected (${affected.length} project(s) that would have it):`, ...affected.map(a => `  ${a.project.padEnd(16)} ${a.state}${a.ownCopy ? ` — its own ${a.ownCopy} has this id and wins over the shared one` : ''}${a.problems?.length ? `: ${a.problems.join('; ')}` : ''}`)] : kind === 'workflow' ? ['No project would have it yet (on-reference: a project refers to it in project.yaml workflows.shared; a new one is tried under its own id that way).'] : []),
+        ...(kind === 'fragment' ? (positions.length ? ['Positions that hold it:', ...positions.map(x => `  ${JSON.stringify(x.use)} ${x.state}`)] : ['No position holds it yet.']) : []),
+      ].join('\n'), r)
+      return problems.length ? 1 : 0
+    } catch (e) { if (e instanceof RequestError) throw new Refused(e.message, e.detail); throw e }
+  }
+  // workflow_oriented p3 ex2: a project's reference to a shared workflow, written by the service on that
+  // project's published head (the path-limited commit the project view's Shared workflows card makes). From a
+  // run: only a make-workflow run whose approved review round presented that workflow and named that project as
+  // where it is tried (wfe review prepare --draft … --trial <project>); the commit names the run and the review.
+  if (action === 'refer' || action === 'unrefer') {
+    const target = opt(p, 'workspace')
+    if (!id || !target) throw new UsageError(`wfe workflow shared ${action} <id> --workspace <project>${action === 'refer' ? ' [--with <name>=<value>]…' : ''} [--by <who>] [--dry-run]`)
+    const reg = await loadRegistry(registryFile(p))
+    const w = reg.workspaces.find(x => x.project === target) ?? reg.workspaces.find(x => x.id === target)
+    if (!w) throw new Refused(`no workspace of project ${target} is registered here`)
+    const project = w.project || w.id
+    const what = `${action === 'refer' ? 'Writing' : 'Removing'} ${project}'s reference to the shared ${id}`
+    const grant = p.flags.has('dry-run') ? null : await runGrant(p, what)
+    if (grant) {
+      const presented = grant.review.drafts.filter(d => d.id === id && d.kind !== 'fragment')
+      if (!presented.length) throw new Refused(`${what} from ${grant.run}: the approved review ${grant.review.round} did not present the shared workflow ${id} (${grant.review.drafts.map(d => d.id ? `${d.path} (${d.id})` : d.path).join(', ') || 'no --draft'}). The reference follows the review that presented it.`, { code: 'shared-refer-refused' })
+      if (grant.review.trial !== project) throw new Refused(`${what} from ${grant.run}: the approved review ${grant.review.round} names ${grant.review.trial ? `${grant.review.trial}` : 'no project'} as where ${id} is tried${grant.review.trial ? '' : ' (wfe review prepare … --trial <project>)'}, not ${project}. A reference in another project is written only where the person agreed it is tried.`, { code: 'shared-refer-refused' })
+    }
+    const by = opt(p, 'by') ?? grant?.agent
+    if (!by) throw new UsageError('--by <who> is required outside a run')
+    const pairs = (p.opts.get('with') ?? []).map(x => { const i = x.indexOf('='); if (i < 1) throw new UsageError(`--with ${x}: expected <name>=<value>`); return [x.slice(0, i), x.slice(i + 1)] as const })
+    const sv = await import('../server/sharedService.ts')
+    const g = await giteaOf(p)
+    try {
+      const r = await sv.putReference({ registryFile: registryFile(p), area: areaDir(p), ...(g ? { gitea: g } : {}) }, new Workspace(w), id, {
+        ...(action === 'unrefer' ? { remove: true } : { reference: pairs.length ? { with: Object.fromEntries(pairs) } : {} }),
+        by, dryRun: p.flags.has('dry-run'), ...(grant ? { note: `workflow_oriented p3 ex2, by ${by} ${grant.note}` } : { note: `workflow_oriented p3 ex2, by ${by} at the CLI` }),
+      })
+      out(`${project}: ${r.message}`, { project, ...r, ...(grant ? { grant } : {}) })
+      return (r as { ok?: boolean }).ok === false ? 1 : 0
+    } catch (e) { if (e instanceof RequestError) throw new Refused(e.message, e.detail); throw e }
+  }
+  // general_workflow p5: what finished runs did with the common flows.
+  if (action === 'usage') {
+    const u = await import('../server/sharedUsage.ts')
+    const g = await giteaOf(p)
+    const v = await u.sharedUsage({ registryFile: registryFile(p), area: areaDir(p), ...(g ? { gitea: g } : {}) }, { since: opt(p, 'since'), project: opt(p, 'project'), fresh: true })
+    const by = (m: Record<string, number>) => Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(', ')
+    out([
+      `Completed runs read: ${v.runs} in ${v.projectsRead} projects${v.since ? ` since ${v.since.slice(0, 10)}` : ''}${v.project ? ` (project ${v.project})` : ''}.`,
+      '', 'Shared workflows (runs, by project):', ...v.workflows.map(w => `  ${w.id.padEnd(16)} r${w.revision} ${String(w.runs.length).padStart(4)}  ${by(w.byProject)}`),
+      '', 'Fragments (runs, by project; how they were specialized):', ...v.fragments.map(f => `  ${f.id.padEnd(16)} r${f.revision} ${String(f.runs.length).padStart(4)}  ${by(f.byProject)}${Object.keys(f.specs).length ? `  [${by(f.specs)}]` : ''}`),
+      '', 'freework: what took the placeholder\'s position:', ...(v.placeholder.length ? v.placeholder.map(x => `  ${String(x.runs.length).padStart(3)}  ${x.label}  (${x.runs.slice(0, 3).map(u => `${u.project}/${u.workflow}/${u.run}`).join(', ')}${x.runs.length > 3 ? ', …' : ''})`) : ['  no completed freework run from the shared freework']),
+      '', 'Built by hand several times (≥3 runs, ≥2 projects, no fragment):', ...(v.candidates.length ? v.candidates.map(c => `  ${String(c.runs).padStart(3)} runs, ${c.projects.length} projects: ${c.sequence.join(' → ')}${c.like ? `  (${c.like})` : ''}  [${c.projects.join(', ')}]`) : ['  none']),
+      '', 'Specialized the same way most of the time:', ...(v.sameSpec.length ? v.sameSpec.map(x => `  ${x.fragment}: ${x.spec} in ${x.uses} of ${x.of} uses`) : ['  none']),
+      '', 'Never used (fragments and on-reference workflows without a completed run):', `  ${v.unused.map(x => `${x.kind} ${x.id}`).join(', ') || 'none'}`,
+      '', `Order check refusals (attempt logs since ${v.refusalsRead.since.slice(0, 10)}, ${v.refusalsRead.logs} read):`, ...(v.refusals.length ? v.refusals.map(r => `  ${r.project}/${r.workflow}: ${r.count} (${r.runs.join(', ')})`) : ['  none']),
+      ...(v.problems.length ? ['', 'Problems:', ...v.problems.map(x => `  ${x}`)] : []),
+    ].join('\n'), v)
+    return 0
+  }
+  // general_workflow p5: retiring one (the file removed, the id recorded and never reused).
+  if (action === 'retire') {
+    const by = opt(p, 'by')
+    if (!id || !by) throw new UsageError('wfe workflow shared retire <id> [--kind fragment] --by <who> [--why <text>] [--dry-run]')
+    const sv = await import('../server/sharedService.ts')
+    const g = await giteaOf(p)
+    const grant = p.flags.has('dry-run') ? null : await runGrant(p, 'Retiring a shared workflow or fragment')
+    const r = await sv.retireShared({ registryFile: registryFile(p), area: areaDir(p), ...(g ? { gitea: g } : {}) }, opt(p, 'kind') === 'fragment' ? 'fragment' : 'workflow', id, { by, why: `${opt(p, 'why') ?? ''}${grant ? ` (${grant.note})` : ''}`.trim() || undefined, dryRun: p.flags.has('dry-run') })
+    out(r.message, r)
+    return 0
+  }
+  // general_workflow p2: promotion, comparison and a project's own copy.
+  const published = async (project: string) => {
+    const reg = await loadRegistry(registryFile(p))
+    const w = reg.workspaces.find(x => x.project === project) ?? reg.workspaces.find(x => x.id === project)
+    if (!w) throw new Refused(`no workspace of project ${project} is registered here`)
+    if (p.flags.has('checkout')) return new Workspace(w)
+    const g = await giteaOf(p)
+    if (!g) throw new Refused(`the published side is read from Gitea, which is not configured here (${giteaFile(p)}); --checkout reads the checkout instead`)
+    const { publishedWorkspace } = await import('../server/published.ts')
+    return publishedWorkspace({ registryFile: registryFile(p), area: areaDir(p), gitea: g, refresh: true } as never, w, { fresh: true })
+  }
+  if (action === 'promote') {
+    const [project, wid] = (id ?? '').split('/')
+    if (!project || !wid) throw new UsageError('wfe workflow shared promote <project>/<id> [--scope on-reference|every-project] [--checkout] [--out <file>]')
+    const { promote } = await import('../server/sharedPromote.ts')
+    try {
+      const r = await promote(await published(project), wid, { scope: opt(p, 'scope') })
+      if (opt(p, 'out')) { const { writeFileSync } = await import('node:fs'); writeFileSync(opt(p, 'out')!, r.text); out(`Wrote ${opt(p, 'out')} (nothing put): ${r.taken.length} taken out, ${r.proposed.length} proposed.`, r) }
+      else if (json) out('', r)
+      else process.stdout.write(r.text)
+      return 0
+    } catch (e) { if (e instanceof RequestError) throw new Refused(e.message); throw e }
+  }
+  if (action === 'compare') {
+    if (!id) throw new UsageError('wfe workflow shared compare <id> [--file <draft>] [--refs <json>] [--checkout] [--workspace <w> | all registered]')
+    const { compare } = await import('../server/sharedPromote.ts')
+    const { readFileSync } = await import('node:fs')
+    const reg = await loadRegistry(registryFile(p))
+    const projects = [...new Set(reg.workspaces.filter(w => !opt(p, 'workspace') || w.id === opt(p, 'workspace')).map(w => w.project).filter((x): x is string => !!x))].sort()
+    const wss = []
+    for (const pr of projects) { try { wss.push(await published(pr)) } catch (e) { console.error(`${pr}: ${(e as Error).message}`) } }
+    try {
+      // general_workflow p3: a fragment draft (the file has entry:) against the copies, with
+      // --own {project: <its new workflow file>}: what each project's workflow would become.
+      const draftText = opt(p, 'file') ? readFileSync(opt(p, 'file')!, 'utf8') : undefined
+      const r = draftText && /^entry:/m.test(draftText)
+        ? await (await import('../server/sharedPromote.ts')).compareFragment(wss, draftText, Object.fromEntries(Object.entries(JSON.parse(readFileSync(opt(p, 'own') ?? (() => { throw new UsageError('a fragment draft is compared with --own <json>: {<project>: <path of its new workflow file>}') })(), 'utf8')) as Record<string, string>).map(([k, f]) => [k, readFileSync(f, 'utf8')])))
+        : await compare(wss, id, { ...(draftText !== undefined ? { draft: draftText } : {}), ...(opt(p, 'refs') ? { refs: JSON.parse(readFileSync(opt(p, 'refs')!, 'utf8')) } : {}) })
+      const lines = r.flatMap(c => [`== ${c.project}${c.file ? ` (${c.file})` : ''}: ${c.problem ? `cannot compare: ${c.problem}` : c.same ? 'the same' : 'differs'}`,
+        ...(c.problems ?? []).map(x => `   PROBLEM: ${x}`), ...(c.diff ? c.diff.split('\n').map(l => `   ${l}`) : [])])
+      out([...lines, ...r.flatMap(c => (c.notes ?? []).length && draftText && /^entry:/m.test(draftText) ? [`   ${c.project}: ${c.notes!.join('; ')}`] : [])].join('\n') || `no project has a workflow ${id}`, r)
+      return r.some(c => c.problem || c.problems?.length) ? 1 : 0
+    } catch (e) { if (e instanceof RequestError) throw new Refused(e.message); throw e }
+  }
+  if (action === 'copy') {
+    const as = opt(p, 'as')
+    if (!id || !as) throw new UsageError('wfe workflow shared copy <id> --workspace <w> --as <new id> [--name <name>]')
+    const { copyShared } = await import('../server/sharedPromote.ts')
+    try {
+      const r = await copyShared(await workspace(p), id, as, { name: opt(p, 'name') })
+      out(`Wrote ${r.file}: the project's own copy of the shared ${id} (not committed).`, r)
+      return 0
+    } catch (e) { if (e instanceof RequestError) throw new Refused(e.message); throw e }
+  }
+  if (action === 'adopt') {
+    const { adoptShared, placeBasicsEverywhere } = await import('../server/basics.ts')
+    const o: import('../server/basics.ts').AdoptOptions & { dryRun: boolean; commit: boolean; push: boolean } = { dryRun: p.flags.has('dry-run'), commit: p.flags.has('commit'), push: p.flags.has('push'), refer: p.flags.has('refer') }
+    if (opt(p, 'only')) o.only = opt(p, 'only')!.split(',').map(x => x.trim()).filter(Boolean)
+    if (o.push && !o.commit) throw new UsageError('--push goes with --commit')
+    if (o.refer && !o.only) throw new UsageError('--refer goes with --only <ids>: the on-reference workflows to refer to')
+    if (opt(p, 'with')) { const { readFileSync } = await import('node:fs'); o.values = JSON.parse(readFileSync(opt(p, 'with')!, 'utf8')) }
+    { const { readFileSync } = await import('node:fs'); try { o.defaultNode = (JSON.parse(readFileSync(join(areaDir(p), 'workers.json'), 'utf8')) as { default?: string }).default } catch { /* no workers: no default */ } }
+    if (o.push || o.refer) { const g = await giteaOf(p); if (g) o.gitEnv = await g.gitEnv() }
+    const results = p.flags.has('all') ? await placeBasicsEverywhere(await allWorkspaces(p, 'Adopting shared workflows in'), o, adoptShared) : await adoptShared(await workspace(p), o)
+    const lines = results.map(r => `${r.workspace.padEnd(14)} ${r.workflow.padEnd(10)} ${r.status.padEnd(12)} ${r.file ?? ''}${r.file ? ' — ' : ''}${r.reason}${r.commit ? `; committed ${r.commit}${r.pushed ? ', pushed' : ''}` : ''}${r.publishError ? `; NOT PUBLISHED: ${r.publishError}` : ''}${(r.notes ?? []).map(n => `\n${' '.repeat(16)}${n}`).join('')}`)
+    out([o.dryRun ? 'Dry run: nothing written.' : '', ...lines].filter(Boolean).join('\n'), results)
+    return results.some(r => r.publishError) ? 1 : 0
+  }
+  throw new UsageError('wfe workflow shared [list | show <id> [--kind fragment] | materialize <id> --workspace <w> | put --file <f> --by <who> | check --file <f> | refer|unrefer <id> --workspace <project> [--with k=v]… | promote <project>/<id> | compare <id> [--file <draft>] [--refs <json>] | copy <id> --workspace <w> --as <new id> | adopt [--refer --only <ids> [--with <json>]] [--dry-run] [--commit [--push]] [--only <ids>] [--workspace <id> | --all]]')
+}
+
 async function cmdWorkflow(p: Parsed): Promise<number> {
   const [sub, id] = p.positional
   if (sub === 'basics') {
-    // The basic workflows (p8/ex2, server/basics.ts): added where they are
-    // missing, never over a file or an id that is there.
+    // general_workflow p1: freework is a shared workflow of the owner's catalog;
+    // this only says where each project's freework comes from.
     const { placeBasics, placeBasicsEverywhere } = await import('../server/basics.ts')
-    const o: { dryRun: boolean; commit: boolean; push: boolean; gitEnv?: Record<string, string> } = { dryRun: p.flags.has('dry-run'), commit: p.flags.has('commit'), push: p.flags.has('push') }
-    if (o.push && !o.commit) throw new UsageError('--push goes with --commit')
-    // Pushed with the host's Gitea credentials, as run publication is.
-    if (o.push) { const g = await giteaOf(p); if (g) o.gitEnv = await g.gitEnv() }
-    let results
-    if (p.flags.has('all')) {
-      const reg = await loadRegistry(registryFile(p))
-      const boundary = await loadBoundary(registryFile(p), areaDir(p))
-      const list: Workspace[] = []
-      const skipped: Awaited<ReturnType<typeof placeBasics>> = []
-      for (const w of reg.workspaces) {
-        const why = await assertWorkspaceAllowed(boundary, w, 'Adding basic workflows to').then(() => observe(w)).then(x => (x.available ? null : `not available: ${x.reason}`), (e: Error) => e.message)
-        if (why) skipped.push({ workspace: w.id, project: w.project ?? w.id, workflow: 'freework', status: 'unplaceable', reason: why })
-        else list.push(new Workspace(w))
-      }
-      results = [...await placeBasicsEverywhere(list, o), ...skipped]
-    } else results = await placeBasics(await workspace(p), o)
-    const lines = results.map(r => `${r.workspace.padEnd(14)} ${r.workflow.padEnd(10)} ${r.status.padEnd(11)} ${r.file ?? ''}${r.file ? ' — ' : ''}${r.reason}${r.commit ? `; committed ${r.commit}${r.pushed ? ', pushed' : ''}` : ''}${r.publishError ? `; NOT PUBLISHED: ${r.publishError}` : ''}${(r.notes ?? []).map(n => `\n${' '.repeat(16)}${n}`).join('')}`)
-    out([o.dryRun ? 'Dry run: nothing written.' : '', ...lines].filter(Boolean).join('\n'), results)
-    return results.some(r => r.status === 'conflict' || r.publishError) ? 1 : 0
+    const results = p.flags.has('all') ? await placeBasicsEverywhere(await allWorkspaces(p, 'Reading the basic workflows of')) : await placeBasics(await workspace(p))
+    out(results.map(r => `${r.workspace.padEnd(14)} ${r.workflow.padEnd(10)} ${r.status.padEnd(11)} ${r.file ?? ''}${r.file ? ' — ' : ''}${r.reason}`).join('\n'), results)
+    return results.some(r => r.status === 'unavailable') ? 1 : 0
+  }
+  if (sub === 'shared') return cmdShared(p)
+  // workflow_oriented p3 ex2: a project's own workflow file written on its published head through the
+  // editor's draft-and-apply path (as the serves page's edit does), the file byte for byte the draft. From a
+  // run: only a make-workflow run whose approved review presented exactly this text, in the run's own project.
+  if (sub === 'apply') {
+    const file = opt(p, 'file')
+    if (!file) throw new UsageError('wfe workflow apply --file <draft.yaml> [--workspace <project>] [--by <who>]')
+    const text = readFileSync(file === '-' ? 0 : resolve(file), 'utf8')
+    const grant = await runGrant(p, 'Writing a project\'s own workflow', text)
+    const reg = await loadRegistry(registryFile(p))
+    const target = grant?.project ?? opt(p, 'workspace')
+    if (!target) throw new UsageError('--workspace <project> is required outside a run')
+    if (grant && opt(p, 'workspace') && opt(p, 'workspace') !== grant.project) throw new Refused(`a make-workflow run writes a project's own workflow in its own project (${grant.project}), not in ${opt(p, 'workspace')}: a workflow of another project is made by that project's make-workflow`, { code: 'workflow-apply-refused' })
+    const w = reg.workspaces.find(x => x.project === target) ?? reg.workspaces.find(x => x.id === target)
+    if (!w) throw new Refused(`no workspace of project ${target} is registered here`)
+    const by = opt(p, 'by') ?? grant?.agent
+    if (!by) throw new UsageError('--by <who> is required outside a run')
+    const parsed = (await import('../server/yamlDoc.ts')).parseWorkflow(text)
+    if (!parsed.ok) throw new Refused(`the draft does not read as a workflow: ${parsed.problem.message}`)
+    const wid = parsed.model.id
+    const g = await giteaOf(p)
+    if (!g) throw new Refused(`a project's workflow is published through Gitea, which is not configured here (${giteaFile(p)})`)
+    const ctx = { registryFile: registryFile(p), area: areaDir(p), gitea: g }
+    const d = await import('../server/drafts.ts')
+    const store = new d.DraftStore(areaDir(p))
+    const fileName = `${wid}.yaml`
+    let draft: import('../shared/drafts.ts').DraftRecord
+    try { draft = await d.startDraft(ctx, store, w, { file: fileName, by, another: true }) } catch (e) {
+      if (!(e instanceof RequestError) || (e.detail as { code?: string } | undefined)?.code !== 'not-published') throw new Refused((e as Error).message)
+      draft = await d.newWorkflowDraft(ctx, store, w, { id: wid, name: parsed.model.name || wid, by })
+    }
+    const saved = await d.saveDraft(store, draft.id, { revision: draft.revision, by, text })
+    const note = grant ? `workflow_oriented p3 ex2, ${grant.note}` : `workflow_oriented p3 ex2, by ${by} at the CLI`
+    const r = await d.applyDraft(ctx, store, w, draft.id, { revision: saved.revision, by, note })
+    const src = r.apply.result
+    out(r.ok ? `Applied ${draft.file} to ${w.project || w.id}${src?.definition ? `: ${src.definition.repository}@${src.definition.revision.slice(0, 10)}` : ''}${r.apply.root ? `, pin ${r.apply.root.repository}@${r.apply.root.commit.slice(0, 10)}` : ''} (draft ${draft.id}). New runs use it; a run's copy takes it by its next fetch.` : `Not applied (${r.apply.outcome}): ${r.apply.error}${r.issues?.length ? `\n${r.issues.map(i => `  ${i.message}`).join('\n')}` : ''}\nThe draft ${draft.id} is kept.`, { ...r, ...(grant ? { grant } : {}) })
+    return r.ok ? 0 : 1
   }
   if (sub === 'show' || sub === 'save') return definitionCommand(p, 'workflow', sub, id)
   if (sub === 'templates') {
@@ -1184,7 +1602,7 @@ async function cmdWorkflow(p: Parsed): Promise<number> {
     out(WORKFLOW_TEMPLATES.map(t => `${t.id.padEnd(12)} ${t.name} — ${t.description}`).join('\n'), WORKFLOW_TEMPLATES)
     return 0
   }
-  if (sub !== 'new' || !id) throw new UsageError('usage: wfe workflow new <id> [--name <name>] [--policy default|manual|custom [--steps plan,reports,final]] [--template <id>] | wfe workflow templates | wfe workflow basics [--dry-run] [--commit [--push]] [--workspace <id> | --all]')
+  if (sub !== 'new' || !id) throw new UsageError('usage: wfe workflow new <id> [--name <name>] [--policy default|manual|custom [--steps plan,reports,final]] [--template <id>] | wfe workflow templates | wfe workflow basics | wfe workflow shared …')
   const ws = await workspace(p)
   const policy = opt(p, 'policy'), stepsOpt = opt(p, 'steps')
   if (stepsOpt !== undefined && policy !== 'custom') throw new UsageError('--steps goes with --policy custom')
@@ -1223,10 +1641,7 @@ async function cmdSetup(p: Parsed): Promise<number> {
 }
 
 async function cmdServe(p: Parsed): Promise<number> {
-  const build = spawn(process.execPath, [join(PACKAGE, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--logLevel', 'warn'], { cwd: PACKAGE, stdio: 'inherit' })
-  const built = await new Promise<number>(r => build.on('exit', c => r(c ?? 1)))
-  if (built !== 0) { console.error('wfe serve: building the UI failed; run npm ci in the editor package first'); return 1 }
-  const child = spawn(process.execPath, [join(PACKAGE, 'server', 'main.ts'), '--serve-dist', '--port', String(port(p)), '--registry', registryFile(p), '--area', areaDir(p)], { stdio: 'inherit' })
+  const child = spawn(process.execPath, [join(PACKAGE, 'server', 'main.ts'), '--port', String(port(p)), '--registry', registryFile(p), '--area', areaDir(p)], { stdio: 'inherit' })
   for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => child.kill(s))
   return new Promise<number>(r => child.on('exit', c => r(c ?? 0)))
 }
@@ -1245,6 +1660,7 @@ async function cmdRun(p: Parsed): Promise<number> {
     serviceUrl: async () => { const s = await serviceState(p); return s.running && s.sameRegistry ? s.url : null },
     exec: () => execStore!,
     area: () => areaDir(p),
+    access: async () => { const g = await giteaOf(p); return { registryFile: registryFile(p), area: areaDir(p), gitea: g, giteaProblem: g ? undefined : `no Gitea setting at ${giteaFile(p)}` } },
   }).finally(() => { execStore?.close(); execStore = undefined })
 }
 
@@ -1442,7 +1858,7 @@ async function cmdExec(p: Parsed): Promise<number> {
       case 'finished': {
         if (!arg) throw new UsageError('finished <attempt> --exit-code <n> [--signal <name>]')
         const code = opt(p, 'exit-code') !== undefined ? num('exit-code') : null
-        const r = await x.finished(arg, { code, signal: opt(p, 'signal') ?? null, lost: p.flags.has('lost'), interrupted: opt(p, 'interrupted'), attached: opt(p, 'attached') }, worker())
+        const r = await x.finished(arg, { code, signal: opt(p, 'signal') ?? null, lost: p.flags.has('lost'), interrupted: opt(p, 'interrupted'), attached: opt(p, 'attached'), kind: opt(p, 'kind') }, worker())
         out('', { ok: true, ...r }); return 0
       }
       case 'session': {
@@ -1510,10 +1926,43 @@ async function cmdExec(p: Parsed): Promise<number> {
             notes.push(...await ch.mirror().catch(e => [`challenge mirrors: ${(e as Error).message}`]))
           }
         } finally { ch.close() }
+        // Project services (fixes/project-services): what each node should run,
+        // from every project's committed project.yaml.
+        try { notes.push(...(await (await import('../server/services.ts')).refreshDesired(x.accessContext(), x.workers())).notes) } catch (e) { notes.push(`project services: ${(e as Error).message}`) }
+        // Trials of services (service_needs p2): ended with their run, or after their time.
+        try {
+          const { readRun } = await import('../server/runs.ts')
+          notes.push(...await (await import('../server/trials.ts')).passTrials(areaDir(p), async t => {
+            let ws
+            try { ws = await x.workspace(t.workspace) } catch (e) { return (e as { status?: number }).status === 404 ? null : undefined }
+            const r = await readRun(ws, { workflow: t.workflow, run: t.run })
+            return r.record ? r.record.execution.state : r.text === null ? null : undefined
+          }))
+        } catch (e) { notes.push(`service trials: ${(e as Error).message}`) }
         out('', { ok: true, notes }); return 0
+      }
+      // Project services (fixes/project-services, docs/services.md): this
+      // host's pass, as the coordinator's local node. A remote worker runs its
+      // own through its wfe (cli/remote.ts).
+      case 'services': {
+        if (x.isRemote(worker())) throw new UsageError(`${worker()} is a remote worker: it runs its own services pass through its wfe`)
+        const { desiredFor, serviceEnv, secretsFor, trialsFor } = await import('../server/services.ts')
+        const { reconcileServices } = await import('../server/serviceHost.ts')
+        const g = await giteaOf(p)
+        const lines: string[] = []
+        // With the trials this node holds (service_needs p2): each marked, run beside the live ones.
+        const wanted = [...await desiredFor(areaDir(p), worker()), ...await trialsFor(areaDir(p), worker())]
+        const services = await reconcileServices(wanted, { root: join(areaDir(p), '.local', 'services', 'host'), gitEnv: async () => g ? g.gitEnv() : {}, env: await serviceEnv(areaDir(p)), secrets: await secretsFor(areaDir(p), wanted), log: m => lines.push(m) })
+        x.reportServices(worker(), services)
+        out('', { ok: true, services, log: lines }); return 0
       }
       // Execution nodes (p7): every worker's state, what it holds and what waits for it.
       case 'workers': out('', { workers: x.workersState() }); return 0
+      case 'gate': {
+        if (!arg || p.flags.has('close') === p.flags.has('open')) throw new UsageError('gate <worker> --close|--open [--reason <text>] [--by <name>]')
+        const { thePerson } = await import('../server/person.ts')
+        out('', { worker: x.setGate(arg, p.flags.has('open'), opt(p, 'by') ?? thePerson() ?? 'person', opt(p, 'reason') ?? null) }); return 0
+      }
       // A restarted executor takes back the processes it left running (p7).
       case 'adopt': {
         const live = (pid: number | null) => { if (!pid) return false; try { process.kill(pid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' } }
@@ -1606,13 +2055,14 @@ async function cmdPeer(p: Parsed): Promise<number> {
       case 'hello': { const notes = s.hello(); out(notes.join('\n') || 'No peers configured.', { ok: true, notes }); return 0 }
       // p3 (docs/management.md): the relationship, edited locally and checked.
       case 'set': {
-        if (!arg) throw new UsageError('set <instance> [--label L] [--parentage parent|child|none] [--accept a,b] [--request a,b] [--grant observe,update] [--manage observe,update] [--replace-parent <instance>] [--endpoint <WFE API URL>] [--credential <file>|default] [--manage-credential <file>|default]')
+        if (!arg) throw new UsageError('set <instance> [--label L] [--parentage parent|child|none] [--accept a,b] [--request a,b] [--grant observe,update] [--manage observe,update] [--replace-parent <instance>] [--endpoint <WFE API URL>] [--credential <file>|default] [--manage-credential <file>|default] [--accept-created yes|no] [--request-offered yes|no]')
         const { setPeer } = await import('../server/peersetup.ts')
         const list = (k: string) => { const v = opt(p, k); return v === undefined ? undefined : v.split(',').map(x => x.trim()).filter(Boolean) }
         const endpoint = opt(p, 'endpoint'), credential = opt(p, 'credential'), mcred = opt(p, 'manage-credential')
+        const yesNo = (k: string) => { const v = opt(p, k); if (v === undefined) return undefined; if (v !== 'yes' && v !== 'no') throw new UsageError(`--${k} is yes or no`); return v === 'yes' }
         const r = setPeer(areaDir(p), { instance: arg, label: opt(p, 'label'), parentage: opt(p, 'parentage') as never, accept: list('accept'), request: list('request'), grant: list('grant') as never, manage: list('manage') as never, replaceParent: opt(p, 'replace-parent'),
           endpoint: endpoint === undefined ? undefined : endpoint.replace(/\/+$/, ''), credential: credential === undefined ? undefined : credential === 'default' ? null : credential,
-          manageCredential: mcred === undefined ? undefined : mcred === 'default' ? null : mcred })
+          manageCredential: mcred === undefined ? undefined : mcred === 'default' ? null : mcred, acceptCreated: yesNo('accept-created'), requestOffered: yesNo('request-offered') })
         if (r.changed) s.hello()
         out([...(r.notes.length ? r.notes : ['nothing to change']), r.changed ? 'peers.json written; the relation is told to every peer on the next pass' : 'peers.json unchanged'].join('\n'), { ok: true, ...r })
         return 0
@@ -1696,7 +2146,7 @@ async function cmdPeer(p: Parsed): Promise<number> {
         const counts = (o: Record<string, number>) => Object.entries(o).map(([k, v]) => `${v} ${k}`).join(', ')
         out([
           `Configuration: ${c ? `this installation ${c.self}` : 'disabled' in cfg ? `off — ${cfg.disabled}` : 'problems' in cfg ? `INVALID — ${cfg.problems.join('; ')}` : ''}`,
-          ...(c ? ['Peers:', ...c.peers.map(x => { const sp = st.peers.find(y => y.instance === x.instance); return `  ${x.instance} ${x.label}: parentage ${x.parentage === 'parent' ? 'it is this installation\'s parent' : x.parentage === 'child' ? 'it is this installation\'s child' : 'none'}; over HTTP (${x.endpoint}; credential ${readCredential(areaDir(p), x) ? 'installed' : 'MISSING'})${mgmt(x)}; runs for it: ${x.accept.join(', ') || 'nothing'}; may ask it: ${x.request.join(', ') || 'nothing'}; speaks: ${sp ? `${sp.capabilities.join(', ') || 'peer/1 only'} (heard ${sp.seen})` : 'not heard yet (peer/1, or no message since)'}${x.grant.length || x.manage.length || x.parentage !== 'none' ? `; administration: grants ${x.grant.join(', ') || 'nothing'}, manages ${x.manage.join(', ') || 'nothing'}, enrollment ${s.manage.enrollment(c, x).state} (wfe manage status)` : ''}` })] : []),
+          ...(c ? ['Peers:', ...c.peers.map(x => { const sp = st.peers.find(y => y.instance === x.instance); return `  ${x.instance} ${x.label}: parentage ${x.parentage === 'parent' ? 'it is this installation\'s parent' : x.parentage === 'child' ? 'it is this installation\'s child' : 'none'}; over HTTP (${x.endpoint}; credential ${readCredential(areaDir(p), x) ? 'installed' : 'MISSING'})${mgmt(x)}; runs for it: ${x.explicit.accept.join(', ') || 'nothing listed'}${x.acceptCreated ? ` + every project made here (acceptCreated: ${x.accept.filter(t => !x.explicit.accept.includes(t)).join(', ') || 'none advertised yet'})` : ''}; may ask it: ${x.explicit.request.join(', ') || 'nothing listed'}${x.requestOffered ? ` + what it offers of the projects it made (requestOffered: ${x.request.filter(t => !x.explicit.request.includes(t)).join(', ') || 'none in the directory yet'})` : ''}; speaks: ${sp ? `${sp.capabilities.join(', ') || 'peer/1 only'} (heard ${sp.seen})` : 'not heard yet (peer/1, or no message since)'}${x.grant.length || x.manage.length || x.parentage !== 'none' ? `; administration: grants ${x.grant.join(', ') || 'nothing'}, manages ${x.manage.join(', ') || 'nothing'}, enrollment ${s.manage.enrollment(c, x).state} (wfe manage status)` : ''}` })] : []),
           `HTTP: received ${counts(st.http.received) || 'none'}; sent ${counts(st.http.sent) || 'none'}${st.http.lease ? `; settle pass held by ${st.http.lease.holder} until ${st.http.lease.until}` : ''}`,
           ...st.http.peers.map(r => `  → ${r.peer}: ${r.ok ? 'ok' : 'FAILED'} at ${r.at}${r.error ? ` — ${r.error}` : ''}; ${r.sent} delivered`),
           ...(st.http.refused.length ? ['  refused by the receiver (not retried):', ...st.http.refused.map(r => `    ${r.id} → ${r.peer}: ${r.error}`)] : []),
@@ -1726,19 +2176,20 @@ async function cmdCluster(p: Parsed): Promise<number> {
   const x = await openExec(p)
   const cl = new Cluster({ area: areaDir(p), registryFile: registryFile(p), exec: x })
   const age = (t: string | null) => t ? `${Math.max(0, Math.round((Date.now() - Date.parse(t)) / 60_000))} min ago` : 'never'
-  const offerLine = (o: ReturnType<typeof Cluster.offersOf>[number]) => `  ${o.instance}/${o.offer.project}/${o.offer.workflow}${o.offer.name ? ` "${o.offer.name}"` : ''} — ${o.state}${o.via ? ` (via ${o.via})` : ''}, fetched ${age(o.fetched)}${o.offer.problem ? ` — PROBLEM: ${o.offer.problem}` : ''}\n      ${o.offer.purpose || '(no purpose given)'}${o.offer.input ? `\n      input: ${o.offer.input}` : ''}${o.offer.delivery ? `\n      delivery: ${o.offer.delivery}` : ''}${o.offer.consult ? `\n      consult: ${o.offer.consult}` : ''}${o.offer.source ? `\n      source: ${o.offer.source.repository}@${o.offer.source.commit.slice(0, 12)}` : ''}`
+  const offerLine = (o: ReturnType<typeof Cluster.offersOf>[number]) => `  ${o.instance}/${o.offer.project}/${o.offer.workflow}${o.offer.name ? ` "${o.offer.name}"` : ''} — ${o.state}${o.via ? ` (via ${o.via})` : ''}, fetched ${age(o.fetched)}${o.offer.problem ? ` — PROBLEM: ${o.offer.problem}` : ''}\n      ${o.offer.purpose || '(no purpose given)'}${o.offer.input ? `\n      input: ${o.offer.input}` : ''}${o.offer.delivery ? `\n      delivery: ${o.offer.delivery}` : ''}${o.offer.consult ? `\n      consult: ${o.offer.consult}` : ''}${o.offer.source ? `\n      source: ${o.offer.source.repository}@${o.offer.source.commit.slice(0, 12)}` : ''}${o.offer.shared ? `\n      shared: ${o.offer.shared.id} r${o.offer.shared.revision}, catalog ${o.offer.shared.catalog.slice(0, 12)}` : ''}`
+  const projectLine = (x: import('../server/cluster.ts').AdProject) => `    ${x.id.padEnd(16)} ${x.state.padEnd(8)} ${x.name ? `"${x.name}" ` : ''}${x.head ? `main ${x.head.slice(0, 10)}` : ''}${x.because.length ? `; because ${x.because.join(', ')}` : ''}${x.workflows.length ? `; takes requests: ${x.workflows.map(w => `${w.id}${w.shared ? ` (shared r${w.shared.revision})` : ''}`).join(', ')}` : ''}${x.problem ? ` — PROBLEM: ${x.problem}` : ''}`
   try {
     switch (sub) {
       case 'advertisement': {
         const ad = await cl.advertisement({ force: p.flags.has('rebuild') })
-        out([`${ad.instance}${ad.name ? ` (${ad.name})` : ''} at ${ad.endpoint ?? 'no endpoint (set cluster.json endpoint or peers.json viewBase)'}; built ${ad.built}, revision ${ad.revision.slice(0, 19)}…`, `speaks ${ad.capabilities.peer.join(', ')}; transports ${ad.capabilities.transports.join(', ')}${ad.capabilities.directory ? '; collects a directory' : ''}`, `activity: ${ad.activity ? `${ad.activity.queued} queued, ${ad.activity.running} running` : 'unknown'}`, `offers (${ad.offers.length}):`, ...ad.offers.map(o => offerLine({ instance: ad.instance, state: 'fresh', via: null, endpoint: ad.endpoint, fetched: ad.built, offer: o }))].join('\n'), ad)
+        out([`${ad.instance}${ad.name ? ` (${ad.name})` : ''} at ${ad.endpoint ?? 'no endpoint (set cluster.json endpoint or peers.json viewBase)'}; built ${ad.built}, revision ${ad.revision.slice(0, 19)}…`, `speaks ${ad.capabilities.peer.join(', ')}; transports ${ad.capabilities.transports.join(', ')}${ad.capabilities.directory ? '; collects a directory' : ''}`, `activity: ${ad.activity ? `${ad.activity.queued} queued, ${ad.activity.running} running` : 'unknown'}`, `offers (${ad.offers.length}):`, ...ad.offers.map(o => offerLine({ instance: ad.instance, state: 'fresh', via: null, endpoint: ad.endpoint, fetched: ad.built, offer: o })), `projects (${ad.projects?.length ?? 0}):`, ...(ad.projects ?? []).map(projectLine)].join('\n'), ad)
         return 0
       }
       case 'directory': {
         if (p.flags.has('refresh')) { const r = await cl.collect({ force: true }); for (const n of r.notes) console.error(n) }
         const d = await cl.consult({ refresh: p.flags.has('refresh') })
         out([`Directory: ${d.source ?? 'none configured (peers.json directory, or cluster.json directory.collect)'}${d.fetched ? `, fetched ${d.fetched}` : ''}${d.stale ? ` — STALE: ${d.stale}` : ''}`,
-          ...(d.directory?.entries ?? []).map(e => `  ${e.instance}${e.advertisement?.name ? ` (${e.advertisement.name})` : ''}: ${e.state}${e.via ? ` via ${e.via}` : ''}; advertised ${e.advertised ? `${e.advertised.built} (${e.advertised.revision.slice(0, 19)}…)` : '—'}; fetched by the directory ${age(e.fetched)}${e.error ? `; last refresh failed: ${e.error}` : ''}; ${e.advertisement ? `${e.advertisement.offers.length} offer(s)${e.advertisement.activity ? `, ${e.advertisement.activity.queued} queued / ${e.advertisement.activity.running} running` : ''}` : 'nothing known'}`)].join('\n'), d)
+          ...(d.directory?.entries ?? []).map(e => `  ${e.instance}${e.advertisement?.name ? ` (${e.advertisement.name})` : ''}: ${e.state}${e.via ? ` via ${e.via}` : ''}; advertised ${e.advertised ? `${e.advertised.built} (${e.advertised.revision.slice(0, 19)}…)` : '—'}; fetched by the directory ${age(e.fetched)}${e.error ? `; last refresh failed: ${e.error}` : ''}; ${e.advertisement ? `${e.advertisement.offers.length} offer(s)${e.advertisement.activity ? `, ${e.advertisement.activity.queued} queued / ${e.advertisement.activity.running} running` : ''}; ${e.advertisement.projects ? `${e.advertisement.projects.length} project(s)${e.state !== 'fresh' ? ` (as of ${e.fetched ?? 'never'})` : ''}` : 'projects not advertised (an older release)'}` : 'nothing known'}${e.advertisement?.about ? `\n    about: ${e.advertisement.about.replace(/\n/g, '\n           ')}` : ''}${e.advertisement?.projects?.length ? `\n${e.advertisement.projects.map(projectLine).join('\n')}` : ''}`)].join('\n'), d)
         return 0
       }
       case 'offers': {
@@ -1749,16 +2200,48 @@ async function cmdCluster(p: Parsed): Promise<number> {
       }
       case 'show': {
         const [inst, project, workflow] = (arg ?? '').split('/')
-        if (!inst || !project || !workflow) throw new UsageError('show <instance>/<project>/<workflow>')
+        if (!inst || (project && !workflow)) throw new UsageError('show <instance> | <instance>/<project>/<workflow>')
         const d = await cl.consult({ refresh: p.flags.has('refresh') })
+        if (!project) {
+          const e = d.directory?.entries.find(x => x.instance === inst || x.advertisement?.name === inst)
+          if (!e) throw new Refused(`the directory lists no installation ${inst}${d.stale ? ` (${d.stale})` : ''}`)
+          const ad = e.advertisement
+          out([`${e.instance}${ad?.name ? ` (${ad.name})` : ''}: ${e.state}${e.via ? ` via ${e.via}` : ''}; fetched ${age(e.fetched)}${e.error ? `; last refresh failed: ${e.error}` : ''}`, `  pages: ${ad?.view ?? 'unknown'}${ad?.view ? ` (conversations: ${new URL('../hangout/', ad.view).href})` : ''}`,
+            `  about: ${ad?.about ? ad.about.replace(/\n/g, '\n         ') : ad && !('about' in ad) ? '(not advertised: an older release)' : '(none stated)'}`,
+            `  offers (${ad?.offers.length ?? 0}):`, ...(ad?.offers ?? []).map(o => offerLine({ instance: e.instance, state: e.state, via: e.via, endpoint: e.endpoint, fetched: e.fetched, offer: o })),
+            `  projects (${ad?.projects?.length ?? 0})${ad && !ad.projects ? ': not advertised (an older release)' : ''}:`, ...(ad?.projects ?? []).map(projectLine)].join('\n'), e)
+          return 0
+        }
         const o = Cluster.offersOf(d.directory).find(x => x.instance === inst && x.offer.project === project && x.offer.workflow === workflow)
         if (!o) throw new Refused(`the directory lists no ${arg}${d.stale ? ` (${d.stale})` : ''}`)
         out([offerLine(o), ...(d.stale ? [`STALE: ${d.stale}`] : [])].join('\n'), o)
         return 0
       }
+      case 'about': {
+        const { setAbout, loadClusterSetting } = await import('../server/cluster.ts')
+        const file = opt(p, 'file'), set = opt(p, 'set')
+        if (file !== undefined || set !== undefined || p.flags.has('clear')) {
+          const r = setAbout(areaDir(p), p.flags.has('clear') ? null : file !== undefined ? readFileSync(file, 'utf8') : set!)
+          out(`${r.changed ? 'cluster.json about written' : 'unchanged'}: ${r.about ?? '(none)'}`, { ok: true, ...r })
+          return 0
+        }
+        const s = loadClusterSetting(areaDir(p))
+        if ('problems' in s) throw new Refused(s.problems.join('; '))
+        out(s.setting.about ?? '(no about: wfe cluster about --set <text>)', { about: s.setting.about })
+        return 0
+      }
       case 'resolve': {
-        if (!arg) throw new UsageError('resolve <project>/<workflow> [--instance <id>] [--refresh]')
-        const r = await cl.resolve(arg, { instance: opt(p, 'instance'), refresh: p.flags.has('refresh') })
+        if (!arg) throw new UsageError('resolve <project>/<workflow> [--instance <id>] [--refresh] [--wait <seconds>]')
+        const wait = opt(p, 'wait') !== undefined ? Number(opt(p, 'wait')) : 0
+        if (!Number.isFinite(wait) || wait < 0 || wait > 1800) throw new UsageError('--wait <seconds> (0–1800)')
+        const until = Date.now() + wait * 1000
+        let r = await cl.resolve(arg, { instance: opt(p, 'instance'), refresh: p.flags.has('refresh') || wait > 0 })
+        while (wait > 0 && r.state !== 'ready' && Date.now() + 15_000 < until) {
+          console.error(`${new Date().toISOString()} ${arg}: ${r.state}${r.detail ? ` — ${r.detail}` : ''}; trying again in 15 s`)
+          await new Promise(res => setTimeout(res, 15_000))
+          await cl.collect({ force: true }).catch(() => null)
+          r = await cl.resolve(arg, { instance: opt(p, 'instance'), refresh: true })
+        }
         const yes = (b: boolean | undefined) => b ? 'yes' : 'NO'
         out([
           `${arg}: ${r.state.toUpperCase()}${r.instance ? ` — ${r.instance}${r.endpoint ? ` at ${r.endpoint}` : ''}` : ''}${r.detail ? ` — ${r.detail}` : ''}`,
@@ -1784,7 +2267,7 @@ async function cmdCluster(p: Parsed): Promise<number> {
     if (e instanceof UsageError || e instanceof Refused) throw e
     throw new Refused((e as Error).message)
   } finally { x.close(); execStore = undefined }
-  throw new UsageError('wfe cluster advertisement|directory|offers|show|resolve|use')
+  throw new UsageError('wfe cluster advertisement|directory|offers|show|resolve|about|use')
 }
 
 // Managing a child installation (improve_multinodes p3, docs/management.md).
@@ -1804,9 +2287,9 @@ async function cmdSubmit(p: Parsed): Promise<number> {
   }
   const show = opt(p, 'show')
   const v = show ? await call('GET', `submissions/${encodeURIComponent(show)}`) : await (async () => {
-    const need = (k: string) => { const x = opt(p, k); if (!x) throw new UsageError(`wfe submit --requester <name> --workflow <project>/<workflow> --key <key> --text-file <file|-> [--about <text>] [--workspace <id>] | --show <receipt>  (--${k} is missing)`); return x }
+    const need = (k: string) => { const x = opt(p, k); if (!x) throw new UsageError(`wfe submit --requester <name> --workflow <project>/<workflow> --key <key> --text-file <file|-> [--about <text>] [--subject <workspace>:<workflow>/<run>] [--workspace <id>] | --show <receipt>  (--${k} is missing)`); return x }
     const file = need('text-file')
-    return call('POST', 'submissions', { requester: need('requester'), workflow: need('workflow'), key: need('key'), text: readFileSync(file === '-' ? 0 : resolve(file), 'utf8'), about: opt(p, 'about'), workspace: opt(p, 'workspace') })
+    return call('POST', 'submissions', { requester: need('requester'), workflow: need('workflow'), key: need('key'), text: readFileSync(file === '-' ? 0 : resolve(file), 'utf8'), about: opt(p, 'about'), subject: opt(p, 'subject'), workspace: opt(p, 'workspace') })
   })()
   out(`${v.duplicate ? 'Known' : 'Submitted'}: ${String(v.receipt)} → ${String(v.workspace)} ${String(v.workflow)}/${String(v.run)} (${String(v.uid ?? 'uid unknown')}; job ${String(v.job)})`, { ok: true, ...v })
   return 0
@@ -1901,8 +2384,19 @@ function entrustRef(text: string): import('../shared/run.ts').EntrustRef {
 // A request: the text becomes the run's request.md and the executor is
 // queued. From a person (--author) or from an agent (p8; user_catalog p3).
 async function cmdRequest(p: Parsed): Promise<number> {
-  const [workflow] = p.positional
-  if (!workflow) throw new UsageError('request needs a workflow')
+  let [workflow] = p.positional
+  // workflow_oriented p3: a person may leave the choice to the run (a freework run marked
+  // workflowChosen: false); an agent names one, since it can read the correspondence.
+  let notChosen = false
+  if (!workflow) {
+    if (opt(p, 'author') && !opt(p, 'requester') && !process.env.WFE_ATTEMPT) { workflow = 'freework'; notChosen = true }
+    else {
+      const ws = await workspace(p).catch(() => null)
+      const g = await giteaOf(p)
+      const text = g && ws?.reg.project ? await (async () => { const m = await import('../server/workflowChoice.ts'); return m.correspondenceText(await m.correspondence({ registryFile: registryFile(p), area: areaDir(p), gitea: g }, ws.reg.project!)) })().catch(() => '') : ''
+      throw new UsageError(`request needs a workflow: an agent names the one that serves the request.${text ? `\n\n${text}` : ' (wfe workflows <project> says which serves what)'}`)
+    }
+  }
   if (opt(p, 'braindump') !== undefined) throw new UsageError('--braindump is no longer an option: a run has a request. Use --request <file|-> --author <person> for a person\'s words')
   const source = opt(p, 'request')
   if (!source) throw new UsageError('--request <file|-> is required: the request text')
@@ -1950,12 +2444,26 @@ async function cmdRequest(p: Parsed): Promise<number> {
       try { attachments = await cs.pinnedFor(attachRequests(wanted), citeRequests(cites)) } finally { cs.close() }
     }
     const trial = p.flags.has('editing') ? { file: workflow } : undefined
-    try { r = await x.request({ workspace: ws.reg.id, workflow, text, author: author ?? input?.requester ?? '', receipt, by: opt(p, 'by') ?? own?.agent, via: 'cli', predecessor, node: opt(p, 'node'), ...(input ? { input } : {}), ...(attachments.length ? { attachments } : {}), ...(trial ? { trial } : {}) }) } catch (e) { if (journal !== null) ev?.wfs.abort(journal); ev?.close(); throw e }
+    const assignment = assignmentOpts(p, opt(p, 'by') ?? own?.agent ?? author ?? input?.requester ?? 'cli')
+    const mspec = opt(p, 'manifest')
+    const manifest = mspec ? await (await import('../server/manifests.ts')).resolveManifest(await (await import('../server/nodeCatalog.ts')).catalogContextOf(areaDir(p)), mspec) : undefined
+    // situation_aware_workflow p1 (docs/cycles.md): --cycle '<json {task, n, claim, policy?}>' of a claimed cycle (signaller), with --manifest.
+    const cspec = opt(p, 'cycle')
+    const cycle = cspec ? await (async () => {
+      if (!manifest) throw new UsageError('--cycle is given with the cycle\'s pinned manifest: --manifest <id>@v<N>')
+      let c: Record<string, unknown>
+      try { c = JSON.parse(cspec.startsWith('@') ? readFileSync(resolve(cspec.slice(1)), 'utf8') : cspec) } catch (e) { throw new UsageError(`--cycle: ${(e as Error).message} (a JSON object {task, n, claim, policy?}, or @<file>)`) }
+      return (await import('../server/manifests.ts')).cycleFor(areaDir(p), { task: c.task, n: c.n, claim: c.claim, policy: c.policy, by: opt(p, 'by') ?? own?.agent ?? author ?? input?.requester ?? 'cli' }, manifest.ref)
+    })() : undefined
+    try { r = await x.request({ workspace: ws.reg.id, workflow, ...(notChosen ? { notChosen: true } : {}), text, author: author ?? input?.requester ?? '', receipt, by: opt(p, 'by') ?? own?.agent, via: 'cli', predecessor, node: opt(p, 'node'), ...(input ? { input } : {}), ...(attachments.length ? { attachments } : {}), ...(manifest ? { manifest } : {}), ...(assignment ? { assignment } : {}), ...(cycle ? { cycle } : {}), ...(trial ? { trial } : {}) }) } catch (e) { if (journal !== null) ev?.wfs.abort(journal); ev?.close(); throw e }
     if (ev && journal !== null) { const rec = await quietly(() => ev.wfs.finishRequest(journal, `${ws.reg.id}/${r.ref.workflow}/${r.ref.run}`)); if (rec) process.stderr.write(`Recorded in discussion ${ev.turn.conv}: workflow record ${rec.id} (executed).\n`) }
     ev?.close()
     const src = (await (await import('../server/runs.ts')).readRun(await (await import('../server/runspace.ts')).runSpace(ws, r.ref), r.ref)).record?.definition.source
     const from = src?.kind === 'published' ? ` Definition and code: ${src.repository}@${src.commit.slice(0, 10)} (${src.branch}).` : src?.kind === 'trial' ? ` Trial: ${src.file} (sha256 ${src.sha256.slice(0, 12)}) on ${src.baseline.repository}@${src.baseline.commit.slice(0, 10)}.` : src?.kind === 'workspace' ? ` Definition: workspace ${src.workspace} (${src.reason}).` : ''
-    out(`${r.duplicate ? 'Already requested (same receipt)' : 'Requested'}: run ${r.ref.workflow}/${r.ref.run} in ${ws.reg.id}; job ${r.job.id} is ${r.job.state}${r.job.worker ? ` for execution node ${r.job.worker}` : ''}.${from}`, r)
+    // workflow_oriented p1: what the chosen workflow serves, and the project's others.
+    const g = await giteaOf(p)
+    const note = g && ws.reg.project && !r.duplicate ? await (await import('../server/workflowChoice.ts')).choiceNote({ registryFile: registryFile(p), area: areaDir(p), gitea: g }, ws.reg.project, r.ref.workflow) : []
+    out([`${r.duplicate ? 'Already requested (same receipt)' : 'Requested'}: run ${r.ref.workflow}/${r.ref.run} in ${ws.reg.id}; job ${r.job.id} is ${r.job.state}${r.job.worker ? ` for execution node ${r.job.worker}` : ''}.${from}`, ...(manifest ? [`Manifest: ${manifest.ref.manifest}@v${manifest.ref.version} (sha256 ${manifest.ref.sha256.slice(0, 12)}…, catalog ${manifest.ref.catalog?.commit.slice(0, 12) ?? '?'}) as manifest.md in the run folder.`] : []), ...(assignment ? [`Assignment of task ${assignment.task}: ${describeAssignment(assignment)} (this run and every delegation from it).`] : []), ...(cycle ? [`Cycle context: ${(await import('../shared/cycle.ts')).cycleLine(cycle)}`] : []), ...note].join('\n'), { ...r, ...(note.length ? { choice: note } : {}) })
     return 0
   } catch (e) {
     if (e instanceof RequestError) throw new Refused(e.message, e.detail)
@@ -2058,7 +2566,7 @@ async function cmdDashboard(p: Parsed): Promise<number> {
   const lines = [`Gitea: ${d.gitea.state}${d.gitea.url ? ` ${d.gitea.url} (owner ${d.gitea.owner})` : ''}${d.gitea.error ? ` — ${d.gitea.error}` : ''}`, `Execution host: ${d.executor.state}${d.executor.detail ? ` — ${d.executor.detail}` : ''}`, '', 'Projects:']
   if (!d.projects.length) lines.push('  (none registered)')
   for (const pr of d.projects) {
-    lines.push(`  ${pr.id.padEnd(20)} ${pr.name ?? '?'}  root ${pr.root.fullName ?? pr.root.key}${pr.root.error ? ` (${pr.root.error})` : ''}  devdocs ${pr.devdocs ?? '?'}`)
+    lines.push(`  ${pr.id.padEnd(20)} ${pr.name ?? '?'}  root ${pr.root.fullName ?? pr.root.key}${pr.root.remote ? ` [shared remote ${pr.root.remote.url} ${pr.root.remote.branch}]` : ''}${pr.root.error ? ` (${pr.root.error})` : ''}  devdocs ${pr.devdocs ?? '?'}`)
     lines.push(`  ${' '.repeat(20)} definition ${pr.definition.error ? `NOT READ (${pr.definition.source}): ${pr.definition.error}` : `read from ${pr.definition.source}`}`)
     if (!pr.workspaces.length) lines.push(`  ${' '.repeat(20)} no workspace on this host (wfe project obtain ${pr.id})`)
     for (const w of pr.workspaces) lines.push(`  ${' '.repeat(20)} workspace ${w.id}: ${w.available ? (w.runs ? `${w.runs.ongoing} ongoing, ${w.runs.waitingOnPerson} waiting` : `runs not read: ${w.runsError}`) : `unavailable: ${w.reason}`}`)
@@ -2076,24 +2584,123 @@ async function cmdDashboard(p: Parsed): Promise<number> {
 
 // Runs' own working copies (p9, docs/storage.md): the host-local index.
 // The workflow observation (observer p3, server/observe.ts): read-only.
-async function cmdObserve(p: Parsed): Promise<number> {
-  const { Observer } = await import('../server/observe.ts')
+// Project services (fixes/project-services, docs/services.md): what each
+// project declares, on which node, and what that node reports.
+async function cmdServices(p: Parsed): Promise<number> {
+  const m = await import('../server/services.ts')
+  const { serviceLine, trialLine } = await import('../shared/services.ts')
+  // A service's secrets (service_needs p1): the owner's hand, on the coordinator's host. Never prints a value.
+  if (p.positional[0] === 'secret') {
+    if (process.env.WFE_ATTEMPT) throw new Refused('wfe services secret is for the owner (a person, or the Omni Agent) on the coordinator\'s host, not for a run\'s attempt. A run that needs a secret declares its name (project.yaml, services.<id>.secrets) and says so in its report; the service then reads "failed: secret … is not set" until the owner sets it.', { code: 'secret-refused' })
+    const [, sub, target, name, dash] = p.positional
+    const area = areaDir(p)
+    if (sub === 'list' && !target) {
+      const project = opt(p, 'project')
+      const all = await m.secretStates(area)
+      const rows = Object.entries(all).filter(([k]) => !project || k.split('/')[0] === project).flatMap(([k, v]) => v.map(s => ({ service: k, ...s })))
+      out(rows.length ? rows.map(r => `${r.service} ${r.name}: ${r.set ? `set ${r.since}, sha256 ${r.digest}…` : 'MISSING (the service does not start)'}${r.declared ? '' : ' — not declared by the service: given to nothing'}`).join('\n') : `No service${project ? ` of ${project}` : ''} declares a secret and none is set (project.yaml, services.<id>.secrets; docs/services.md).`, { secrets: rows })
+      return 0
+    }
+    if (sub === 'set' && target && name) {
+      const file = opt(p, 'file')
+      if (!!file === (dash === '-') || (dash !== undefined && dash !== '-')) throw new UsageError('wfe services secret set <project>/<service> <NAME> (--file <path> | -): the value comes from a file or from standard input, never from the command line')
+      let value: string
+      if (file) value = await readFile(file, 'utf8')
+      else { const chunks: Buffer[] = []; for await (const ch of process.stdin) chunks.push(ch as Buffer); value = Buffer.concat(chunks).toString('utf8') }
+      let r
+      try { r = await m.setSecret(area, target, name, value) } catch (e) { throw new Refused((e as Error).message) }
+      out(`${r.key} ${name}: ${r.replaced ? 'replaced' : 'set'} (sha256 ${r.digest}…). ${r.declared ? 'Its node restarts the service with it at its next pass (about a minute).' : 'No service declares this name yet: it is given to nothing until project.yaml on the default branch lists it under services.<id>.secrets.'}`, { ok: true, service: r.key, name, replaced: r.replaced, declared: r.declared, digest: r.digest })
+      return 0
+    }
+    if (sub === 'unset' && target && name && dash === undefined) {
+      let r
+      try { r = await m.unsetSecret(area, target, name) } catch (e) { throw new Refused((e as Error).message) }
+      out(r.was ? `${r.key} ${name}: unset.${r.declared ? ' The service declares it: its node stops it at its next pass and reports it failed until the secret is set again.' : ''}` : `${r.key} ${name} was not set.`, { ok: true, service: r.key, name, was: r.was, declared: r.declared })
+      return 0
+    }
+    throw new UsageError('wfe services secret set <project>/<service> <NAME> (--file <path> | -) | unset <project>/<service> <NAME> | list [--project <id>]')
+  }
   const x = await openExec(p)
   try {
-    const o = await new Observer(x, registryFile(p)).observe({ workspace: opt(p, 'workspace'), runs: p.opts.get('run') ?? [], terminal: p.flags.has('terminal') })
-    const lines = [`Observed ${o.observedAt} on ${o.host}: executor ${o.executor.state}${o.executor.ageSeconds !== null ? ` (heartbeat ${o.executor.ageSeconds} s ago)` : ''}${o.executor.slot ? `, executing ${o.executor.slot.workspace} ${o.executor.slot.run}` : ''}${o.executor.queued ? `, ${o.executor.queued} queued` : ''}`,
-      ...o.runs.map(r => `  ${`${r.identity.workspace} ${r.identity.workflow}/${r.identity.run}`.padEnd(36)} ${(r.situation ?? r.source.state).padEnd(16)} ${r.waiting ? `${r.waiting.responsible}: ${r.waiting.reason}` : ''}${r.problems.length ? `\n    ${r.problems.map(x => x.message).join('\n    ')}` : ''}`),
-      ...o.problems.map(x => `  problem: ${x.message}`)]
-    out(lines.join('\n'), o)
+    const desired = p.flags.has('refresh') ? (await m.refreshDesired(x.accessContext(), x.workers(), { force: true })).file : await m.readDesired(areaDir(p))
+    const project = opt(p, 'project')
+    const v = m.servicesView(areaDir(p), desired, x.workersState(), { project, secrets: await m.secretStates(areaDir(p), desired).catch(() => ({})), trials: await m.readTrials(areaDir(p)) })
+    const rows = v.services, problems = v.problems, trials = v.trials ?? []
+    const under = (project: string, service: string) => trials.filter(t => t.project === project && t.service === service).map(trialLine)
+    const lines = [
+      ...(rows.length ? rows.flatMap(r => [serviceLine(r), ...under(r.project, r.service)]) : [`No project service is declared${project ? ` by ${project}` : ''} (project.yaml, services; docs/services.md).`]),
+      // A tried service that is not live (declared only at the run's commit).
+      ...trials.filter(t => !rows.some(r => r.project === t.project && r.service === t.service)).flatMap(t => [`${t.project}/${t.service}: not live`, trialLine(t)]),
+      ...problems.map(x => `problem: ${x.project}${x.service ? `/${x.service}` : ''}: ${x.detail}`),
+      v.at ? `Declarations read ${v.at}${p.flags.has('refresh') ? ' (now)' : ''}; nodes report at their own pass (about a minute).` : 'Declarations were never read here: the executor\'s reconcile reads them (or: wfe services --refresh).',
+    ]
+    out(lines.join('\n'), { ...v, services: rows, problems })
     return 0
   } finally { x.close(); execStore = undefined }
+}
+
+async function cmdObserve(p: Parsed): Promise<number> {
+  const { Observer } = await import('../server/observe.ts')
+  const workspaceOpt = opt(p, 'workspace'), runs = p.opts.get('run') ?? [], terminal = p.flags.has('terminal'), view = opt(p, 'view'), maxAge = opt(p, 'max-age')
+  if (view && view !== 'work') throw new UsageError('--view is work')
+  if (maxAge !== undefined && !(Number(maxAge) >= 0)) throw new UsageError('--max-age is a number of seconds, 0 or more')
+  type Served = import('../server/observeSnapshot.ts').Served
+  let o: Served | null = null
+  let via = ''
+  if (!p.flags.has('local')) {
+    // fixes/longtask_board p1 (D9): one computation, many readers — the service's snapshot.
+    const q = new URLSearchParams()
+    if (workspaceOpt) q.set('workspace', workspaceOpt)
+    for (const r of runs) q.append('run', r)
+    if (terminal) q.set('terminal', '1')
+    if (view) q.set('view', view)
+    if (maxAge !== undefined) q.set('maxAge', maxAge)
+    try {
+      const r = await fetch(`http://127.0.0.1:${port(p)}/api/observe?${q}`, { signal: AbortSignal.timeout(20_000) })
+      const body = await r.json() as Served & { error?: string }
+      const { areaInstance } = await import('../server/version.ts')
+      const mine = areaInstance(dirname(registryFile(p)))
+      if (r.ok && body.schema && (!mine || !body.instance || body.instance === mine)) o = body
+      else via = r.ok ? 'the service on this port serves another installation' : `the service answered ${r.status}: ${body.error ?? ''}`
+    } catch (e) { via = `no service answered (${(e as Error).message})` }
+  }
+  if (!o) {
+    const x = await openExec(p)
+    try {
+      const local = await new Observer(x, registryFile(p)).observe({ workspace: workspaceOpt, runs, terminal, index: 'read' })
+      const { project } = await import('../server/observeSnapshot.ts')
+      o = project({ ...local, snapshot: { computedAt: local.observedAt, ageSeconds: 0, durationMs: null, refreshing: false, lastError: null, full: false } }, { view })
+      if (via) o.problems = [...o.problems, { code: 'local', message: `computed in this process: ${via}` }]
+    } finally { x.close(); execStore = undefined }
+  }
+  const s = o.snapshot
+  const lines = [`Observed ${o.observedAt} on ${o.host}: executor ${o.executor.state}${o.executor.ageSeconds !== null ? ` (heartbeat ${o.executor.ageSeconds} s ago)` : ''}${o.executor.slot ? `, executing ${o.executor.slot.workspace} ${o.executor.slot.run}` : ''}${o.executor.queued ? `, ${o.executor.queued} queued` : ''}`,
+    ...(s && s.ageSeconds ? [`  (snapshot ${s.ageSeconds} s old${s.refreshing ? ', refreshing' : ''})`] : []),
+    ...o.runs.map(r => `  ${`${r.identity.workspace} ${r.identity.workflow}/${r.identity.run}`.padEnd(36)} ${(r.situation ?? r.source.state).padEnd(16)} ${r.waiting ? `${r.waiting.responsible}: ${r.waiting.reason}` : ''}${r.problems.length ? `\n    ${r.problems.map(x => x.message).join('\n    ')}` : ''}`),
+    ...o.problems.map(x => `  problem: ${x.message}`)]
+  out(lines.join('\n'), o)
+  return 0
 }
 
 async function cmdRuns(p: Parsed): Promise<number> {
   const [sub] = p.positional
   if (sub === 'migrate') return cmdMigrate(p)
   if (sub === 'relocate') return cmdRelocate(p)
-  if (sub === 'storage' || sub === 'retire') return cmdRunsStorage(p, sub)
+  if (sub === 'storage' || sub === 'discard') return cmdRunsStorage(p, sub)
+  // expo p2: finished runs since a date across the registered projects, with the level the person gave them.
+  if (sub === 'finished') {
+    const since = opt(p, 'since'); if (!since) throw new UsageError('wfe runs finished --since <date> [--level none|looked-over|reviewed] [--project <id>] [--plumbing]')
+    const level = opt(p, 'level')
+    if (level && !['none', 'looked-over', 'reviewed'].includes(level)) throw new UsageError('--level is none, looked-over or reviewed')
+    const { finishedRuns } = await import('../server/lookOver.ts')
+    const x = await openExec(p)
+    try {
+      const r = await finishedRuns({ workspaces: async () => (await loadRegistry(registryFile(p))).workspaces, open: id => x.workspace(id) }, { since, ...(level ? { level: level as 'none' } : {}), ...(opt(p, 'project') ? { project: opt(p, 'project')! } : {}), plumbing: p.flags.has('plumbing') })
+      const word = (l: string) => l === 'looked-over' ? 'looked over' : l === 'none' ? 'not seen' : l
+      out([`${r.runs.length} run(s) finished since ${r.since}${level ? `, level ${level}` : ''}:`, ...r.runs.map(x => `  ${x.ref.padEnd(40)} ${x.ended.slice(0, 16)}Z  ${word(x.level)}${x.levelOf?.lookedOver ? ` (${x.levelOf.lookedOver.occasion.label}, ${x.levelOf.lookedOver.at.slice(0, 10)})` : ''}${x.levelOf?.synthetic && x.level === 'none' ? ' (synthetic check only)' : ''}  ${x.title ?? ''}`), ...r.unreadable.map(u => `  unreadable workspace ${u.workspace}: ${u.problem}`)].join('\n'), r)
+      return 0
+    } finally { x.close(); execStore = undefined }
+  }
   // project_migration p7: record the execution node of every unfinished run.
   if (sub === 'assign-nodes') {
     const by = opt(p, 'by'); if (!by) throw new UsageError('--by <name> is required')
@@ -2113,29 +2720,35 @@ async function cmdRuns(p: Parsed): Promise<number> {
   return entries.some(e => e.state === 'damaged') ? 1 : 0
 }
 
-// Which runs could be retired, and retiring an inspected selection
-// (improve_wfrun p2, docs/storage.md). Every run is checked again when its turn comes.
+// The run folders' lifetime (fixes/longtask_board p3, docs/storage.md *Lifetime*).
 async function cmdRunsStorage(p: Parsed, sub: string): Promise<number> {
-  const { inspectWorkspace, retireRun } = await import('../server/retention.ts')
   const x = await openExec(p)
   try {
     if (sub === 'storage') {
       const ws = await workspace(p)
-      const all = await inspectWorkspace(x, ws)
-      const lines = [`Run copies of workspace ${ws.reg.id}: ${all.filter(e => e.eligible).length} of ${all.length} could be retired now (running processes are checked when a run is retired).`, ...all.map(e => `  ${e.ref.padEnd(32)} ${e.state.padEnd(9)} ${e.eligible ? 'candidate' : e.state === 'retired' ? '' : e.reasons[0] ?? ''}`)]
-      out(lines.join('\n'), { workspace: ws.reg.id, runs: all })
+      const { judge, keepsOf, isDue } = await import('../server/discard.ts')
+      const { folders, readState } = await import('../server/discardPass.ts')
+      const keeps = await keepsOf(ws)
+      const refused = (await readState(x.ctx.area)).refused[ws.reg.id] ?? {}
+      const runs = []
+      for (const ref of await folders(ws)) {
+        const j = await judge(x, ws, ref, { keeps })
+        runs.push({ ...j, dueNow: isDue(j) && !j.reasons.length, ...(refused[j.ref] ? { refused: refused[j.ref] } : {}) })
+      }
+      const keepText = keeps.size ? ` Keeps: ${[...keeps].map(([w, ms]) => `${w} ${ms % 86_400_000 === 0 ? `${ms / 86_400_000}d` : `${ms / 3_600_000}h`}`).join(', ')}; the others 24h.` : ' Every workflow keeps 24h.'
+      const lines = [`Run folders of workspace ${ws.reg.id}: ${runs.length}, ${runs.filter(r => r.dueNow).length} due for deletion now.${keepText}`,
+        ...runs.map(r => `  ${r.ref.padEnd(32)} ${r.copy.padEnd(9)} ${r.kind ? `${r.kind}, due ${r.due}${r.dueNow ? ' (due now)' : ''}` : ''}${r.reasons.length ? `${r.kind ? '; ' : ''}kept: ${r.reasons[0]}` : ''}${'refused' in r && r.refused ? `  [refused since ${r.refused.since}]` : ''}`)]
+      out(lines.join('\n'), { workspace: ws.reg.id, keeps: Object.fromEntries(keeps), runs })
       return 0
     }
-    const file = opt(p, 'selection'); const by = opt(p, 'by')
-    if (!file || !by) throw new UsageError('wfe runs retire --selection <file.json> --by <name> [--dry-run]: the file lists {"workspace", "ref"} entries')
-    const selection = JSON.parse(await readFile(file, 'utf8')) as { workspace: string; ref: string; discard?: { path: string; reason: string }[] }[]
-    const results = []
-    for (const s of selection) {
-      const [workflow, run] = s.ref.split('/')
-      results.push({ workspace: s.workspace, ...await retireRun(x, await x.workspace(s.workspace), { workflow, run }, { by, dryRun: p.flags.has('dry-run'), discard: s.discard }) })
-    }
-    out(results.map(r => `  ${`${r.workspace}/${r.ref}`.padEnd(40)} ${r.outcome.padEnd(8)} ${r.reasons[0] ?? ''}`).join('\n'), { results })
-    return results.some(r => r.outcome === 'failed') ? 1 : 0
+    // One pass of the deletion by hand (the service runs it hourly).
+    const { discardPass } = await import('../server/discardPass.ts')
+    const limit = opt(p, 'limit'), pause = opt(p, 'pause')
+    const wsId = opt(p, 'workspace')
+    const r = await discardPass({ exec: x, area: x.ctx.area, registryFile: x.ctx.registryFile, dryRun: p.flags.has('dry-run'), workspace: wsId, ignoreLoad: p.flags.has('ignore-load'), limit: limit ? Number(limit) : undefined, pauseMs: pause ? Number(pause) : undefined, log: line => process.stderr.write(`${line}\n`), slowRefresh: () => false })
+    const per = Object.entries(r.perWorkspace).filter(([, v]) => v.due || v.deleted || v.refused).map(([w, v]) => `  ${w.padEnd(20)} ${r.dryRun ? 'would delete' : 'deleted'} ${v.deleted}, refused ${v.refused}, due ${v.due}, kept ${v.kept}`)
+    out([`Deletion${r.dryRun ? ' (dry run)' : ''}: ${r.deleted.length} ${r.dryRun ? 'would be deleted' : 'deleted'}, ${r.refused.length} refused, ${r.due} due${r.skipped ? `; stopped: ${r.skipped}` : ''}`, ...per, ...r.refused.map(f => `  refused ${f.workspace}/${f.ref}: ${f.reasons[0] ?? ''}`)].join('\n'), r)
+    return r.refused.some(f => f.outcome === 'failed') ? 1 : 0
   } finally { x.close(); execStore = undefined }
 }
 
@@ -2173,7 +2786,7 @@ async function cmdRenameProject(p: Parsed): Promise<number> {
       const v = await renamePreview(x, o)
       out([`Rename ${from} → ${to} (nothing was changed). Executor: ${v.executor}.`,
         `  workspace ${v.workspace.from} → ${v.workspace.to}${v.workspace.moved ? ' (moved already)' : ''}`,
-        `  runs ${v.runs.total}: to rename ${v.runs.toRename}, renamed ${v.runs.renamed}, retired ${v.runs.retired}`,
+        `  runs ${v.runs.total}: to rename ${v.runs.toRename}, renamed ${v.runs.renamed}`,
         `  session folders ${v.sessions}; context folder ${v.contexts ? 'present' : 'absent'}`,
         ...v.stores.filter(s => s.rows).map(s => `  ${s.store}.${s.change}: ${s.rows}`),
         ...v.problems.map(t => `  problem: ${t}`)].join('\n'), v)
@@ -2211,119 +2824,74 @@ async function cmdMigrate(p: Parsed): Promise<number> {
   } finally { x.close(); execStore = undefined }
 }
 
-// Run branch cleanup (improve_wfrun p3, docs/storage.md).
-async function cmdBranches(p: Parsed): Promise<number> {
-  const m = await import('../server/branchCleanup.ts')
-  const [sub, arg] = p.positional
-  const x = await openExec(p)
-  try {
-    const c = await m.cleanupContext(x)
-    const by = () => { const v = opt(p, 'by'); if (!v) throw new UsageError('--by <name> is required'); return v }
-    const { workspaces } = await import('../server/migrate.ts')
-    const only = opt(p, 'workspace')
-    const all = async () => { const list = await workspaces(x); const pick = list.filter(w => !only || w.reg.id === only); if (only && !pick.length) throw new Refused(`workspace "${only}" is not available`); return pick }
-    if (sub === 'inventory') {
-      const rows = []
-      for (const ws of await all()) rows.push(await m.inventory(c, ws))
-      const lines = rows.map(r => `  ${r.workspace.padEnd(16)} ${String(r.totals.refs).padStart(4)} run branches in ${Object.keys(r.totals.byRepository).length} repositories, ${r.unknown.length} with no owner here${r.unread.length ? `, ${r.unread.length} remotes unread` : ''}`)
-      out([`Run branches: ${rows.reduce((n, r) => n + r.totals.refs, 0)}.`, ...lines].join('\n'), { workspaces: rows })
-      return rows.some(r => r.unread.length) ? 1 : 0
-    }
-    if (sub === 'preview') {
-      const previews = []
-      for (const ws of await all()) previews.push(await m.previewWorkspace(c, ws, p.opts.get('run')))
-      const runs = previews.flatMap(v => v.runs)
-      const selection = m.selectionFrom(runs)
-      const file = opt(p, 'selection-out')
-      if (file) await writeFile(file, `${JSON.stringify(selection, null, 1)}\n`)
-      const lines = runs.map(r => `  ${`${r.workspace}:${r.ref}`.padEnd(44)} ${r.eligible ? `can go: ${r.refs.filter(z => z.eligible).length} branches` : `stays: ${r.reasons[0] ?? ''}`}`)
-      out([`${runs.filter(r => r.eligible).length} of ${runs.length} runs could lose ${selection.reduce((n, s) => n + s.refs.length, 0)} branches (nothing was changed).${file ? ` Selection: ${file}.` : ''}`, ...lines, m.STORAGE_LIMITS].join('\n'), { previews, selection, limits: m.STORAGE_LIMITS })
-      return 0
-    }
-    const wsOf = async (id: string) => { const w = (await workspaces(x)).find(z => z.reg.id === id); if (!w) throw new Refused(`workspace "${id}" is not available`); return w }
-    if (sub === 'delete') {
-      const file = opt(p, 'selection'); if (!file) throw new UsageError('--selection <file.json> is required')
-      const selection = JSON.parse(await readFile(file, 'utf8'))
-      const r = await m.deleteSelection(c, wsOf, selection, { by: by(), dryRun: p.flags.has('dry-run') })
-      out(r.map(z => `  ${z.workspace}:${z.ref} ${z.outcome}${z.reasons.length ? `: ${z.reasons[0]}` : ''}\n${z.refs.map(v => `    ${v.result} ${v.ref} at ${v.oid.slice(0, 12)}${v.detail ? ` (${v.detail})` : ''}`).join('\n')}`).join('\n'), { results: r })
-      return r.every(z => z.outcome === 'done') ? 0 : 1
-    }
-    if (sub === 'recreate') {
-      if (!arg || !only) throw new UsageError('wfe branches recreate <wf>/<run> --workspace <id> --by <name> [--dry-run]')
-      const [workflow, run] = arg.split('/')
-      const r = await m.recreateBranches(c, await wsOf(only), { workflow, run }, { by: by(), dryRun: p.flags.has('dry-run') })
-      out(r.refs.map(v => `  ${v.result} ${v.ref} at ${v.oid.slice(0, 12)}${v.detail ? ` (${v.detail})` : ''}`).join('\n') || '  (nothing was deleted for this run)', r)
-      return r.refs.some(v => v.result === 'conflict' || v.result === 'failed') ? 1 : 0
-    }
-    throw new UsageError('wfe branches inventory|preview|delete|recreate')
-  } finally { x.close(); execStore = undefined }
-}
-
-// Backup of retired runs (improve_wfrun p3, docs/storage.md).
-async function cmdBackup(p: Parsed): Promise<number> {
-  const b = await import('../server/runBackup.ts')
-  const [sub] = p.positional
-  const need = (k: string) => { const v = opt(p, k); if (!v) throw new UsageError(`--${k} is required`); return v }
-  if (sub === 'restore') {
-    const into = resolve(need('into'))
-    const from = opt(p, 'from')
-    const cfg = from ? { file: null, host: null, path: resolve(from).replace(/\/+$/, ''), ssh: [], keep: 7, checkouts: {} } : await b.loadBackupConfig(areaDir(p))
-    if (!cfg) throw new Refused('no backup destination is configured; pass --from <path>')
-    const r = await b.restoreGeneration(cfg, { generation: opt(p, 'generation'), into })
-    out(r.failures.length ? [`Generation ${r.id} does not verify; no recovery area was made.`, ...r.failures.slice(0, 20).map(f => `  ${f}`), `Runs affected: ${r.affected.join(', ') || '(all)'}`].join('\n') : `Generation ${r.id} restored and verified in ${r.seconds} s: ${r.files} files, ${(r.bytes / 2 ** 30).toFixed(2)} GiB. Isolated area: ${r.area}`, r)
-    return r.failures.length ? 1 : 0
+// Which workflow serves what (workflow_oriented p1).
+async function cmdWorkflows(p: Parsed): Promise<number> {
+  // workflow_oriented p3: a reading of choices (from the run records; Gitea not needed).
+  if (p.positional[0] === 'choices') {
+    const c = await import('../server/workflowChoices.ts')
+    const v = await c.workflowChoices({ registryFile: registryFile(p), area: areaDir(p) }, { since: opt(p, 'since'), project: opt(p, 'project'), workflow: opt(p, 'workflow'), fresh: true })
+    out(c.choicesText(v), v)
+    return 0
   }
-  if (sub === 'rehearse') {
-    const r = await b.rehearse({ into: resolve(need('into')), by: need('by'), failureCases: !p.flags.has('no-failure-cases'), only: p.opts.get('run') })
-    const bad = r.checks.filter(c => !c.ok)
-    out([`Rehearsal of ${r.generation} on ${r.host}: ${r.ok ? 'every check passed' : `${bad.length} of ${r.checks.length} checks failed`} in ${r.seconds} s. ${r.restored.runs} runs restored, ${(r.restored.bytes / 2 ** 30).toFixed(2)} GiB; ${r.compared} comparisons.`, ...bad.map(c => `  FAILED ${c.check}${c.run ? ` ${c.run}` : ''}: ${c.detail}`), `Details: ${join(resolve(need('into')), 'rehearsal.json')}`].join('\n'), r)
-    return r.ok ? 0 : 1
+  const m = await import('../server/workflowChoice.ts')
+  // workflow_oriented p3: another installation's correspondence, read where the directory says it is
+  // (its advertised page), so that a delegation across installations is chosen from serves as a local one.
+  const inst = opt(p, 'instance')
+  if (inst) {
+    const { Cluster } = await import('../server/cluster.ts')
+    const cl = new Cluster({ area: areaDir(p), registryFile: registryFile(p), exec: await openExec(p) })
+    const d = await cl.consult({ refresh: p.flags.has('refresh') })
+    // The peer itself (peers.json) when the directory does not list it; `parent` names this one's parent.
+    const { loadPeerConfig } = await import('../server/peerlink.ts')
+    const pc = loadPeerConfig(areaDir(p))
+    const peers = 'config' in pc ? pc.config.peers : []
+    const known = inst === 'parent' ? peers.find(x => x.parentage === 'parent') : peers.find(x => x.instance === inst || x.label === inst)
+    const id = known?.instance ?? inst
+    const found = d.directory?.entries.find(x => x.instance === id || x.advertisement?.name === inst)
+    const e = found ?? (known ? { instance: known.instance, state: 'peers.json' as const, endpoint: known.endpoint, advertisement: { name: known.label, view: null as string | null } } : undefined)
+    const base = e?.advertisement?.view ?? e?.endpoint?.replace(/\/api\/?$/, '/')
+    if (!e || !base) throw new Refused(`neither the directory (${d.source ?? 'none configured'}) nor peers.json names installation ${inst}${d.directory ? `; the directory lists ${d.directory.entries.map(x => x.instance).join(', ')}` : ''}${peers.length ? `; peers: ${peers.map(x => `${x.instance} (${x.label}, ${x.parentage})`).join(', ')}` : ''}`)
+    const [project, wf] = (p.positional[0] === 'show' ? p.positional[1] ?? '' : p.positional[0] ?? '').split('/')
+    const url = `${base.replace(/\/?$/, '/')}api/workflows${project ? `/${encodeURIComponent(project)}` : ''}${p.positional[0] === 'show' && wf ? `/${encodeURIComponent(wf)}` : ''}`
+    const r = await fetch(url, { signal: AbortSignal.timeout(20_000) }).catch(err => { throw new Refused(`${inst} did not answer at ${url}: ${(err as Error).message}`) })
+    const body = await r.json().catch(() => null) as Record<string, unknown> | null
+    if (!r.ok || !body) throw new Refused(`${inst} answered ${r.status} at ${url}${body?.error ? `: ${String(body.error)}` : ''}`)
+    const text = p.positional[0] === 'show' ? m.detailsText(body as never) : m.correspondenceText(body as never)
+    out(`On installation ${e.advertisement?.name ?? inst} (${e.instance}, ${e.state === 'peers.json' ? 'from peers.json' : `directory entry ${e.state}`}; ${url}):\n${text}\nA delegation there names it: wfe delegate request … with the delegate node's target instance ${e.instance} (wfe cluster resolve <project>/<workflow> --instance ${e.instance} says whether this side may request it).`, { instance: e.instance, url, ...body })
+    return 0
   }
-  const area = areaDir(p)
-  const x = await openExec(p)
+  const g = await giteaOf(p)
+  if (!g) throw new Refused(`published workflows are read from Gitea, which is not configured here (${giteaFile(p)})`)
+  const ctx = { registryFile: registryFile(p), area: areaDir(p), gitea: g, refresh: p.flags.has('refresh') }
   try {
-    const cfg = await b.loadBackupConfig(area)
-    if (sub === 'create') {
-      const r = await b.createBackup(x, { by: need('by') })
-      const covered = r.manifest?.runs.filter(z => z.covered).length ?? 0
-      out(r.outcome === 'failed' ? [`Backup failed; the last generation stays in place.`, ...r.failures.map(f => `  ${f}`)].join('\n') : [`Backup ${r.id}: ${r.outcome}. ${covered} of ${r.manifest!.runs.length} retired runs covered, ${r.manifest!.identityOnly.length} other runs for identity only, ${r.manifest!.files} files, ${(r.manifest!.bytes / 2 ** 30).toFixed(2)} GiB.`, ...r.failures.map(f => `  ${f}`), ...r.manifest!.runs.filter(z => !z.covered).map(z => `  not covered ${z.workspace}:${z.ref}: ${z.reasons[0]}`)].join('\n'), { ...r, manifest: undefined })
-      return r.outcome === 'failed' ? 1 : 0
-    }
-    if (sub === 'status') {
-      const o = await b.backupOverview(x) as { configured: boolean; destination: string | null; latest: string | null; status: Awaited<ReturnType<typeof b.readStatus>>; ageSeconds: number | null; generations: string[]; retired: number; uncovered: string[]; outside: { identityOnly: number; legacy: number } | null }
-      out(!o.configured ? 'No backup destination is configured.' : [`Last verified: ${o.status.last ? `${o.status.last.id}, ${Math.round((o.ageSeconds ?? 0) / 3600)} h ago, ${(o.status.last.bytes / 2 ** 30).toFixed(2)} GiB` : 'none'}. At the destination: LATEST ${o.latest ?? 'none'}, ${o.generations.length} generations.`, `Retired runs: ${o.retired}; not covered at their current generation: ${o.uncovered.length ? o.uncovered.join(', ') : 'none'}.`, `Outside the guarantee: ${o.outside ? `${o.outside.identityOnly} runs for identity only, ${o.outside.legacy} legacy names` : 'unknown'}; Gitea, workspaces, credentials.`, ...(o.status.lastAttempt ? [`Last attempt: ${o.status.lastAttempt.outcome} at ${o.status.lastAttempt.at}${o.status.lastAttempt.failures.length ? `: ${o.status.lastAttempt.failures.join('; ')}` : ''}`] : [])].join('\n'), o)
+    if (p.positional[0] === 'show') {
+      const [project, wf] = (p.positional[1] ?? '').split('/')
+      if (!project || !wf) throw new UsageError('wfe workflows show <project>/<workflow>')
+      const d = await m.workflowDetails(ctx, project, wf)
+      out(m.detailsText(d), d)
       return 0
     }
-    if (!cfg) throw new Refused('no backup destination is configured (run-backup.json)')
-    const dest = new b.Dest(cfg)
-    if (sub === 'list') {
-      const ids = await dest.generations(), latest = await dest.latest()
-      const rows = []
-      for (const id of ids) { const m = await b.readManifest(dest, id).catch(() => null); rows.push({ id, latest: id === latest, covered: m?.runs.filter(r => r.covered).length ?? null, runs: m?.runs.length ?? null, bytes: m?.bytes ?? null, release: m?.source.release?.agdevworld ?? null }) }
-      out(rows.map(r => `  ${r.id}${r.latest ? ' LATEST' : ''}  ${r.covered ?? '?'}/${r.runs ?? '?'} runs  ${r.bytes === null ? '?' : (r.bytes / 2 ** 30).toFixed(2)} GiB`).join('\n') || '  (no generations)', { generations: rows })
+    // workflow_oriented p3 ex1: every serves text with its state (the page #/serves); --unconfirmed only those.
+    if (p.positional[0] === 'serves') {
+      const sp = await import('../server/servesPage.ts')
+      const v = await sp.servesPage(ctx)
+      const shown = p.flags.has('unconfirmed') ? v.items.filter(i => !i.confirmed) : v.items
+      out([`What each workflow serves: ${v.counts.total} texts — ${v.counts.confirmed} confirmed, ${v.counts.unconfirmed} unconfirmed, ${v.counts.none} say nothing; ${v.counts.toCorrect} listed to correct. The owner's page: #/serves.`,
+        ...shown.map(i => `  ${i.key.padEnd(34)} ${!i.sha256 ? 'says nothing' : i.confirmed ? `confirmed by ${i.confirmed.by} ${i.confirmed.at.slice(0, 10)}` : 'unconfirmed'}${i.toCorrect.length ? ' · to correct' : ''}${i.author ? ` · written by ${i.author.name} ${i.author.at.slice(0, 10)}` : ''}`),
+        ...v.problems.map(x => `problem: ${x}`)].join('\n'), v)
       return 0
     }
-    if (sub === 'verify') {
-      const r = await b.verifyGeneration(dest, opt(p, 'generation'))
-      out(r.ok ? `Generation ${r.id}: every file and retained ref verified at ${dest.where}.` : [`Generation ${r.id ?? '(none)'} does NOT verify:`, ...r.failures.slice(0, 30).map(f => `  ${f}`), `Runs affected: ${r.affected.join(', ') || '(none named)'}`].join('\n'), r)
-      return r.ok ? 0 : 1
-    }
-    if (sub === 'reinstate') {
-      const r = await b.reinstate(x, cfg, { generation: opt(p, 'generation'), workspace: opt(p, 'workspace'), dryRun: p.flags.has('dry-run'), by: need('by') })
-      const changed = r.items.filter(i => i.action !== 'present')
-      out([`Reinstating from ${r.generation}${p.flags.has('dry-run') ? ' (dry run, nothing changed)' : ''}: ${changed.length} of ${r.items.length} items.`, ...changed.map(i => `  ${i.action} ${i.item}${i.detail ? `: ${i.detail}` : ''}`), ...r.losses.map(l => `  LOSS ${l}`)].join('\n'), r)
-      return 0
-    }
-    throw new UsageError('wfe backup create|status|list|verify|restore|rehearse|reinstate')
-  } finally { x.close(); execStore = undefined }
+    const c = await m.correspondence(ctx, p.positional[0])
+    out(m.correspondenceText(c), c)
+    return 0
+  } catch (e) { if (e instanceof RequestError) throw new Refused(e.message, e.detail); throw e }
 }
-
 const COMMANDS: Record<string, (p: Parsed) => Promise<number>> = {
-  backup: cmdBackup, branches: cmdBranches,
-  runs: cmdRuns, 'rename-project': cmdRenameProject, observe: cmdObserve, projects: cmdProjects, knowledge: cmdKnowledge, catalog: cmdCatalog, summon: cmdSummon, run: cmdRun, delegate: cmdDelegate, review: cmdReview, present: cmdPresent, share: cmdShare, project: cmdProject, repo: cmdRepo, gitea: cmdGitea, dashboard: cmdDashboard, exec: cmdExec, request: cmdRequest, peer: cmdPeer, teamwork: cmdTeamwork, cluster: cmdCluster, manage: cmdManage, submit: cmdSubmit,
+  workflows: cmdWorkflows,
+  methods: cmdMethods, runs: cmdRuns, 'rename-project': cmdRenameProject, observe: cmdObserve, services: cmdServices, projects: cmdProjects, knowledge: cmdKnowledge, catalog: cmdCatalog, summon: cmdSummon, run: cmdRun, delegate: cmdDelegate, review: cmdReview, present: cmdPresent, share: cmdShare, project: cmdProject, repo: cmdRepo, gitea: cmdGitea, dashboard: cmdDashboard, exec: cmdExec, request: cmdRequest, peer: cmdPeer, teamwork: cmdTeamwork, cluster: cmdCluster, manage: cmdManage, submit: cmdSubmit,
   create: cmdCreate, placement: cmdPlacement, register: cmdRegister, list: cmdList, status: cmdStatus, validate: cmdValidate,
   approve: cmdApprove, arrange: cmdArrange, 'add-repo': cmdAddRepo, workflow: cmdWorkflow, serve: cmdServe, setup: cmdSetup,
-  version: cmdVersion, nodes: cmdNodes, workspace: cmdWorkspace, draft: cmdDraft, boast: cmdBoast, context: cmdContext, challenge: cmdChallenge, conversation: cmdConversation, discussion: cmdConversation, dialogue: cmdDialogue, coordinate: cmdCoordinate,
+  version: cmdVersion, nodes: cmdNodes, workspace: cmdWorkspace, draft: cmdDraft, boast: cmdBoast, context: cmdContext, challenge: cmdChallenge, conversation: cmdConversation, discussion: cmdConversation, manifest: cmdManifest, dialogue: cmdDialogue, coordinate: cmdCoordinate,
 }
 
 // Execution coordination (improve_wfrun p4, docs/coordination.md).
@@ -2353,6 +2921,11 @@ async function cmdConversation(p: Parsed): Promise<number> {
     usage: m => new UsageError(m), refused: (m, d) => new Refused(m, d),
     exec: () => openExec(p), area: () => areaDir(p),
   })
+}
+
+// Manifests (big_long_task p4, docs/manifests.md): `wfe manifest …` is the conversation command's manifest part.
+async function cmdManifest(p: Parsed): Promise<number> {
+  return cmdConversation({ ...p, positional: ['manifest', ...p.positional] })
 }
 
 // Character dialogue (argue p5, docs/dialogue.md).
@@ -2479,7 +3052,7 @@ async function cmdWorkspaceMigrate(p: Parsed): Promise<number> {
     const pv = await m.migrationPreview(ctx, all ? undefined : ids)
     if (!p.flags.has('apply')) {
       const line = (x: import('../server/layoutMigrate.ts').MigrationPlan) => x.layout === 'envelope' ? `  ${x.id.padEnd(16)} already an envelope` : [
-        `  ${x.id.padEnd(16)} ${x.path} (${x.layout}): ${x.runs.length} run checkouts, retention ${x.retention ? 'yes' : 'no'}, dialogue ${x.dialogue ? 'yes' : 'no'}, ${x.dirty} uncommitted entries kept, ${x.sessions} session folders, ${x.presentations} presentation configs`,
+        `  ${x.id.padEnd(16)} ${x.path} (${x.layout}): ${x.runs.length} run checkouts, dialogue ${x.dialogue ? 'yes' : 'no'}, ${x.dirty} uncommitted entries kept, ${x.sessions} session folders, ${x.presentations} presentation configs`,
         x.localMoves.length ? `      to the workspace root: ${x.localMoves.join(', ')} (declare in project.yaml workspace.run-files what runs need)` : '',
         x.localKept.length ? `      stays in source/.local/: ${x.localKept.join(', ')}` : '',
         x.worktrees.length ? `      linked worktrees repaired: ${x.worktrees.join(', ')}` : '',
@@ -2590,6 +3163,53 @@ async function cmdCatalog(p: Parsed): Promise<number> {
   })
 }
 
+// Execution methods (doer p1, docs/execution-methods.md).
+async function cmdMethods(p: Parsed): Promise<number> {
+  const m = await import('../server/methods.ts')
+  const [sub = 'list', a1] = p.positional
+  const g = await giteaOf(p)
+  const ctx = { registryFile: registryFile(p), area: areaDir(p), gitea: g, giteaProblem: g ? undefined : `no Gitea setting at ${giteaFile(p)}` }
+  try {
+    if (sub === 'check') {
+      if (!a1) throw new UsageError('wfe methods check <file> [--id <id>]')
+      const r = m.checkText(await readFile(a1, 'utf8'), opt(p, 'id'))
+      out(r.method ? `valid: ${r.method.id} (${r.method.title}), attempt.scope ${r.method.attempt.scope}` : `invalid:\n${r.problems!.map(x => `  - ${x}`).join('\n')}`, r)
+      return r.method ? 0 : 1
+    }
+    if (sub === 'default') {
+      if (!a1) { const d = await m.loadDefault(areaDir(p)); out(`default: ${d.default}${d.file ? '' : ' (no execution.json: the core\'s)'}${d.problem ? `\nproblem: ${d.problem}` : ''}`, d); return d.problem ? 1 : 0 }
+      const r = await m.setDefault(ctx, areaDir(p), a1)
+      out(`default: ${r.default} (was ${r.previous})`, r)
+      return 0
+    }
+    const v = await m.methodsView(ctx, areaDir(p), { fresh: !!p.flags.has('fresh') || sub === 'show' })
+    const entry = (e: import('../server/methods.ts').MethodEntry) => [
+      `${e.ref} — ${e.title}${e.ref === v.default.value ? ' (default)' : ''}${e.executable ? '' : ' (not executable yet)'}`,
+      ...(e.about ? [`  ${e.about}`] : []), ...e.sentences.map(x => `  ${x}`),
+      ...(e.source ? [`  declared: ${e.source.project}:${e.source.path} @ ${e.source.commit.slice(0, 10)} (sha256 ${e.source.sha256.slice(0, 12)})`] : ['  declared: by the core (shared/method.ts); not a file']),
+      ...e.problems.map(x => `  problem: ${x}`),
+      `  used by: ${e.users.length ? e.users.map(u => `${u.project}/${u.workflow}${u.chosen === 'default' ? '' : ' (named)'}`).join(', ') : 'no workflow'}`,
+    ]
+    if (sub === 'show') {
+      const e = v.methods.find(x => x.ref === a1)
+      if (!e) throw new Refused(`no method ${a1} (${v.methods.map(x => x.ref).join(', ')})`)
+      out(entry(e).join('\n'), e)
+      return 0
+    }
+    if (sub !== 'list') throw new UsageError(HELP.methods)
+    out([
+      `role ${v.role.name}: ${v.role.holder ?? 'not filled (only builtin exists)'}; default ${v.default.value}${v.default.problem ? ` — ${v.default.problem}` : ''}`,
+      '', 'Fixed, the same under every method:', ...v.fixed.map(x => `  - ${x}`), '',
+      ...v.methods.flatMap(e => [...entry(e), '']),
+      ...(v.problems.length ? ['Problems:', ...v.problems.map(x => `  - ${x}`)] : ['No problems.']),
+    ].join('\n'), v)
+    return v.problems.length ? 1 : 0
+  } catch (e) {
+    if (e instanceof RequestError) throw new Refused(e.message, e.detail)
+    throw e
+  }
+}
+
 // Summoning a plan's projects (summoner p2, docs/summon.md).
 async function cmdSummon(p: Parsed): Promise<number> {
   return summonCommand({
@@ -2608,6 +3228,19 @@ async function cmdSummon(p: Parsed): Promise<number> {
         const r = await x.request({ ...o, via: 'cli' })
         return { message: `${r.duplicate ? 'Already requested (same receipt)' : 'Requested'}: run ${r.ref.workflow}/${r.ref.run} in ${o.workspace}; job ${r.job.id} is ${r.job.state}.`, data: r }
       } finally { x.close(); execStore = undefined }
+    },
+    opts: k => p.opts.get(k) ?? [],
+    // wfe create in the area's project root, as `wfe create --id` does (cluster_building p1).
+    createProject: async o => {
+      const gitea = await giteaOf(p)
+      if (!gitea) throw new Refused(`no Gitea setting at ${giteaFile(p)}: a project is made on this installation's Gitea`)
+      const dir = await workspaceDir(areaDir(p), `pj-${o.id}`, 'wfe summon create')
+      let subrepos
+      try { subrepos = o.subrepos.map(x => subrepoSpec(o.id, x)) } catch (e) { throw new UsageError((e as Error).message) }
+      const r = await createProject({ dir, id: o.id, name: o.name, intent: o.intent, goals: o.goals, sourcesDir: join(areaDir(p), 'sources'), registryFile: registryFile(p), gitea, subrepos })
+      const lines = r.steps.map(s => `  ${s.status.padEnd(6)} ${s.name}: ${s.detail}`)
+      if (r.commits.length) lines.push(...r.commits.map(c => `  commit ${short(c.commit)} ${c.message} (${c.repository})`))
+      return { ok: r.ok, message: r.message, lines, data: r }
     },
   })
 }
@@ -2689,10 +3322,10 @@ export async function main(argv: string[]): Promise<number> {
     const wrong = instanceMismatch(area)
     if (wrong) { console.error(`wfe: ${wrong}`); return 3 }
     ;(await import('../server/shares.ts')).setShareArea(area)
+    ;(await import('../server/sharedWorkflows.ts')).useSharedArea(area) // general_workflow p1
+    ;(await import('../server/person.ts')).usePersonSource(area, registryFile(p)) // expo p1 ex3: one person
   } catch (e) { if (!(e instanceof UsageError)) throw e }
   try {
-    // An isolated recovery area (docs/storage.md) never runs the operating commands.
-    if (['exec', 'request', 'peer'].includes(cmd)) { let area = ''; try { area = areaDir(p) } catch { /* no registry */ } if (area && existsSync(join(area, 'recovery.json'))) throw new Refused(`${area} is an isolated recovery area: wfe ${cmd} is not available in it`) }
     return await COMMANDS[cmd](p)
   } catch (e) {
     if (e instanceof UsageError) { console.error(`wfe ${cmd}: ${e.message}\n\n${cmd === 'run' ? 'See: wfe run help <subcommand>' : cmd === 'delegate' ? 'See: wfe delegate help <subcommand>' : cmd === 'review' ? 'See: wfe review help <subcommand>' : cmd === 'conversation' || cmd === 'discussion' ? 'Nothing was posted or recorded. See: wfe conversation help' : cmd === 'challenge' ? 'Nothing was written. See: wfe challenge help' : HELP[cmd]}`); return 2 }
@@ -2714,3 +3347,18 @@ export async function main(argv: string[]): Promise<number> {
 
 const invoked = (() => { try { return realpathSync(process.argv[1] ?? '') === fileURLToPath(import.meta.url) } catch { return false } })()
 if (invoked) process.exitCode = await main(process.argv.slice(2))
+
+// ultracheap_task p1 (docs/assignments.md): --task <id> with --profile <p> (the task's default) and/or
+// --profile-for <project>=<p> (repeatable). Neither profile option without --task, and --task without one, is refused.
+function assignmentOpts(p: Parsed, by: string): import('../shared/run.ts').RunAssignment | undefined {
+  const task = opt(p, 'task'), def = opt(p, 'profile'), per = p.opts.get('profile-for') ?? []
+  if (!task && !def && !per.length) return undefined
+  if (!task) throw new UsageError('--profile and --profile-for belong to a task: name it with --task <id>')
+  const projects: Record<string, string> = {}
+  for (const x of per) { const m = /^([^=]+)=(.+)$/.exec(x); if (!m) throw new UsageError(`--profile-for ${x}: expected <project>=<profile>`); projects[m[1]!.trim()] = m[2]!.trim() }
+  try { return validAssignment({ task, profiles: { ...(def ? { default: def } : {}), ...(Object.keys(projects).length ? { projects } : {}) }, by, at: new Date().toISOString() }) } catch (e) { throw new UsageError((e as Error).message) }
+}
+
+function describeAssignment(a: import('../shared/run.ts').RunAssignment): string {
+  return [...(a.profiles.default ? [`default ${a.profiles.default}`] : []), ...Object.entries(a.profiles.projects ?? {}).map(([k, v]) => `${k} ${v}`)].join(', ')
+}

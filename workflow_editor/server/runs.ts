@@ -3,31 +3,37 @@
 // history entry in one atomic replacement of run.json. The rules are in
 // shared/run.ts; this module only reads and writes files. The CLI and the
 // service both call it.
+import { currentProfile, timed } from './observeProfile.ts'
 import { createHash } from 'node:crypto'
 import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import type { FileProblem, RelatedRun, RunFile, RunResponse, RunSummary, SourceComparison } from '../shared/api.ts'
 import { approvalStates, canonicalJson, semanticDigest } from '../shared/canonical.ts'
 import { authoredNode, COMPILER_VERSION, compile, isGenerated, type EffectiveGraph, type StepSpec } from '../shared/compile.ts'
-import { DEFAULT_LANE, docSteps, ID_PATTERN, normalizeRepoPath, type Workflow } from '../shared/model.ts'
+import { committedUnder } from '../shared/runSummary.ts'
+import { DEFAULT_LANE, docSteps, ID_PATTERN, normalizeRepoPath, copylessOf, resolveRecordMode, type Workflow } from '../shared/model.ts'
 import { validateWorkflow } from '../shared/validate.ts'
 import {
   activeRevision, checkRecord, documentPath, fileAttachmentOf, graphOfState, hostOf, operate, presentationFolder, runDisplayTitle, type AdjustSource, type AdjustDiff, graphDiff, RUN_ID, RunError, runFolder, RUNS_ROOT, runKey, validRunRef, type Presentation,
   type BundleEntry, type DefinitionRef, type DefinitionSource, type DocumentEvidence, type EntrustRef, type Executor, type OpInput, type RepoContext, type RunGraph,
   type EntryMeta, type EvidenceClaims, type RetroEvidence, type RunInput, type RunRecord, type RunRef, type RunState, type RunStorage,
 } from '../shared/run.ts'
-import { requestFrom } from '../shared/run.ts'
-import { runStatus } from '../shared/status.ts'
+import { nextRunName, readiness, requestFrom, runLevel, validAssignment, type RunAssignment } from '../shared/run.ts'
+import { reviewObligationDue, routineReview, validCycle } from '../shared/cycle.ts'
+import { installationSlug } from './version.ts'
+import { runStatus, type StatusFacts } from '../shared/status.ts'
 import { citedFile, type SourceRef } from '../shared/intake.ts'
 import { isBraindumpId } from '../shared/catalog.ts'
 import { atomicWrite, inside, readTextOrNull, withinRoot } from './files.ts'
+import { SUMMARY_FILE, SUMMARY_SCHEMA, type RunRecordSummary } from '../shared/runSummary.ts'
 import { MANIFEST_KIND } from '../shared/review.ts'
 import { refsIn } from '../shared/shares.ts'
-import { parseSnapshot, type CatalogContext, type CatalogSnapshot, type RunCatalog } from '../shared/nodeCatalog.ts'
+import { parseSnapshot, snapshotVocabulary, type CatalogContext, type CatalogSnapshot, type RunCatalog } from '../shared/nodeCatalog.ts'
 import { withLock } from './lock.ts'
 import { blobSizeAt, listAt, resolveRev, RevError, showAt, type DevdocsInfo, type DevdocsRev } from './devdocs.ts'
 import { RequestError, WORKFLOWS_DIR, type Workspace } from './workspace.ts'
-import { allocating, copyByReceipt, listCopies, prepareCopy, readCopy, runSpace, storageOf, treeSpace, usedRuns } from './runspace.ts'
+import { asThePerson, isAgentName, thePerson } from './person.ts'
+import { allocating, copyByReceipt, copyDir, copiesRootOf, listCopies, prepareCopy, readCopy, runSpace, storageOf, treeSpace, usedRuns } from './runspace.ts'
 import { linkRecord } from './runrecord.ts'
 import type { AccessContext } from './access.ts'
 import { parseWorkflow, renderWorkflow } from './yamlDoc.ts'
@@ -40,7 +46,8 @@ export const RUN_FILE = 'run.json'
 export const DEFINITION_DIR = 'definition'
 // The person's node catalog as a run was given it (p7/ex1, docs/node-catalog.md).
 export const CATALOG_SNAPSHOT = 'context/node-catalog.json'
-const MAX_RUNS = 500
+// What a view of runs shows at most (the newest by last change; failure_farming p3).
+export const VIEW_RUNS = 500
 const MAX_FILES = 200
 const MAX_READ = 1024 * 1024
 
@@ -133,10 +140,13 @@ export interface Reading { text: string | null; record?: RunRecord; problem?: Fi
 // Parses and checks one run. Cached on the stat of run.json and the bundle.
 const cache = new Map<string, { key: string; reading: Reading }>()
 
-export async function readFrom(src: Source, expect: RunRef & { project?: string; formerly?: string[] }, cacheKey?: string): Promise<Reading> {
+// shared (smoother_wfe p2): the cached record itself, for a caller that only reads it
+// (a listing summarizes ~1,000 runs; copying each record was most of its time).
+export async function readFrom(src: Source, expect: RunRef & { project?: string; formerly?: string[] }, cacheKey?: string, shared = false): Promise<Reading> {
   if (cacheKey) {
     const hit = cache.get(cacheKey.split('\0')[0])
-    if (hit && hit.key === cacheKey) return { ...hit.reading, record: hit.reading.record && structuredClone(hit.reading.record) }
+    currentProfile()?.count(hit && hit.key === cacheKey ? 'parse.cached' : 'parse.read')
+    if (hit && hit.key === cacheKey) return { ...hit.reading, record: hit.reading.record && (shared ? hit.reading.record : structuredClone(hit.reading.record)) }
   }
   const text = await src.text(RUN_FILE)
   const reading = await (async (): Promise<Reading> => {
@@ -146,6 +156,17 @@ export async function readFrom(src: Source, expect: RunRef & { project?: string;
     const r = raw as Record<string, unknown>
     const bundle = await loadBundle(src, r?.definition)
     if (bundle.problem || !bundle.graph) return { text, problem: { kind: 'shape', message: bundle.problem ?? 'no graph', code: 'bundle' }, bundle }
+    // The person's node catalog as the run was given it (p7/ex1): checked
+    // by hash like the bundle, never re-read from the live catalog. Read first
+    // (use_braindump_more p4): its vocabulary is what the frozen graphs compile with.
+    const catProblem = await loadCatalogSnapshot(src, (raw ?? {}) as RunRecord, bundle)
+    if (catProblem) return { text, problem: { kind: 'shape', message: catProblem, code: 'bundle' }, bundle }
+    // doer p1: the execution method's declaration as the run froze it, by hash.
+    const mref = (r?.definition as DefinitionRef | undefined)?.method
+    if (mref?.file) {
+      const mt = await src.text(mref.file)
+      if (mt === null || sha256(mt) !== mref.sha256) return { text, problem: { kind: 'shape', message: `${mref.file} (the execution method ${mref.id} this run follows) is ${mt === null ? 'missing' : 'not what was frozen (sha256 differs)'}`, code: 'bundle' }, bundle }
+    }
     const frozen = followedGraph(r?.definition as DefinitionRef, bundle)
     if (typeof frozen === 'string') return { text, problem: { kind: 'shape', message: frozen, code: 'bundle' }, bundle }
     bundle.graph = frozen
@@ -156,10 +177,6 @@ export async function readFrom(src: Source, expect: RunRef & { project?: string;
     const revProblem = await loadRevisions(src, checked.record, bundle)
     if (revProblem) return { text, problem: { kind: 'shape', message: revProblem, code: 'bundle' }, bundle }
     bundle.graph = graphOfState(checked.record) ?? bundle.graph
-    // The person's node catalog as the run was given it (p7/ex1): checked
-    // by hash like the bundle, never re-read from the live catalog.
-    const catProblem = await loadCatalogSnapshot(src, checked.record, bundle)
-    if (catProblem) return { text, problem: { kind: 'shape', message: catProblem, code: 'bundle' }, bundle }
     // A copy made before a rename still holds the old project.yaml, and a committed
     // snapshot may still name the old project (rename/warden): the same project.
     if (expect.project !== undefined && checked.record.project !== expect.project && checked.record.createdAs !== expect.project && !expect.formerly?.includes(checked.record.project)) {
@@ -171,7 +188,10 @@ export async function readFrom(src: Source, expect: RunRef & { project?: string;
     return { text, record: checked.record, bundle }
   })()
   if (cacheKey) {
-    if (cache.size > 2000) cache.clear()
+    // fixes/longtask_board p1 (D14): 2,000 was below one installation's run count, so a
+    // whole observation cleared the cache every time and every reading parsed again.
+    // fixes/longtask_board p3: past the bound the oldest tenth goes, not the whole cache (no cliff).
+    if (cache.size > 10_000) { let n = 1_000; for (const k of cache.keys()) { cache.delete(k); if (--n <= 0) break } }
     cache.set(cacheKey.split('\0')[0], { key: cacheKey, reading: { ...reading, record: reading.record && structuredClone(reading.record) } })
   }
   return reading
@@ -195,7 +215,7 @@ function followedGraph(def: DefinitionRef, bundle: Bundle): RunGraph | string {
   // Same compiler: it must still produce exactly this graph. Another
   // version's graph is followed as frozen.
   if (eff.compiler === COMPILER_VERSION) {
-    const again = compile(root)
+    const again = compile(root, snapshotVocabulary(bundle.catalog))
     if (!again.ok || canonicalJson(again.graph) !== canonicalJson(eff)) return `the frozen graph differs from what ${COMPILER_VERSION} produces for the bundled definition`
   }
   return { nodes: eff.nodes, edges: eff.edges, ...(eff.groups ? { groups: eff.groups } : {}) }
@@ -228,7 +248,7 @@ async function loadRevisions(src: Source, rec: RunRecord, bundle: Bundle): Promi
     const authored = (g: RunGraph) => canonicalJson(Object.fromEntries(Object.entries(g.nodes).filter(([id]) => !isGenerated(id))))
     if (authored(rev.effective) !== authored(graphOf(parsed.model))) return `revision ${rev.revision}'s frozen graph differs from ${rev.file}`
     if (rev.effective.compiler === COMPILER_VERSION) {
-      const again = compile(parsed.model)
+      const again = compile(parsed.model, snapshotVocabulary(bundle.catalog))
       if (!again.ok || canonicalJson(again.graph) !== canonicalJson(rev.effective)) return `revision ${rev.revision}'s frozen graph differs from what ${COMPILER_VERSION} produces for ${rev.file}`
     }
     out.push({ revision: rev.revision, file: rev.file, text, workflow: parsed.model })
@@ -262,20 +282,23 @@ export async function runCatalog(ws: Workspace, ref: RunRef): Promise<RunCatalog
 
 // Every entrance resolves the run's place first (p9, server/runspace.ts):
 // its own working copy, or the project workspace for a run without one.
-export async function readRun(ws: Workspace, ref: RunRef): Promise<Reading & { dir: string }> {
-  const { space, dir, project, key } = await located(ws, ref)
-  return { ...(await readFrom(fsSource(dir), { ...ref, project, formerly: space.shared.reg.formerly }, key)), dir }
+// `runSig` (fixes/longtask_board p1): the stat of run.json taken before it
+// was read, so a caller that keys on it never keys a reading on a later file.
+export async function readRun(ws: Workspace, ref: RunRef, shared = false): Promise<Reading & { dir: string; runSig: string | null }> {
+  const { space, dir, project, key, runSig } = await located(ws, ref)
+  return { ...(await readFrom(fsSource(dir), { ...ref, project, formerly: space.shared.reg.formerly }, key, shared)), dir, runSig }
 }
 
 // Where a run's record is read and what its reading depends on: the place
 // (its copy or the project tree), the project it must belong to, and the
 // stat of every file read (run.json, the bundle, the catalog snapshot).
-async function located(ws: Workspace, ref: RunRef): Promise<{ space: Workspace; dir: string; project: string | undefined; key: string }> {
-  const space = await runSpace(ws, ref)
+async function located(ws: Workspace, ref: RunRef): Promise<{ space: Workspace; dir: string; project: string | undefined; key: string; runSig: string | null }> {
+  const space = await timed('locate.runSpace', () => runSpace(ws, ref))
   const dir = await inside(space.copyOf?.recordRoot ?? space.root, runDir(ref))
-  const project = await projectId(space)
-  const key = `${dir}\0${project}\0${await sigOf(join(dir, RUN_FILE))}\0${await bundleSigs(dir)}\0${await sigOf(join(dir, CATALOG_SNAPSHOT))}`
-  return { space, dir, project, key }
+  const project = await timed('locate.projectId', () => projectId(space))
+  let runSig: string | null = null
+  const key = await timed('locate.signatures', async () => `${dir}\0${project}\0${runSig = await sigOf(join(dir, RUN_FILE))}\0${await bundleSigs(dir)}\0${await sigOf(join(dir, CATALOG_SNAPSHOT))}`)
+  return { space, dir, project, key, runSig }
 }
 
 // A reading's identity without reading it (lighter_services p4): equal
@@ -307,17 +330,53 @@ export async function usableRun(ws: Workspace, ref: RunRef): Promise<{ record: R
 // The runs of a project: those recorded in the project tree and those with
 // their own working copy (p9), each once. A run with a copy is read there;
 // the project tree's folder of the same run, if any, is a snapshot.
-export async function runRefs(ws: Workspace, workflow?: string): Promise<RunRef[]> {
+// Every run, sorted by `<workflow>/<run>`. Lookups (a run by name, a receipt, the used run numbers) and observation
+// need all of them: a cap here hid warden's `recover` runs behind its `coordinate` runs (failure_farming p2) and could
+// make a bare run name unresolvable. Views cut their list themselves (newestRuns).
+export async function runRefs(ws: Workspace, workflow?: string, limit = Number.POSITIVE_INFINITY): Promise<RunRef[]> {
   ws = ws.shared
   const runs = await inside(ws.root, RUNS_DIR)
   const workflows = workflow ? [workflow] : (await readdir(runs, { withFileTypes: true }).catch(() => [])).filter(d => d.isDirectory() && ID_PATTERN.test(d.name)).map(d => d.name)
   const keys = new Set<string>()
+  const t = currentProfile() ? performance.now() : 0
   for (const wf of workflows) {
     for (const d of await readdir(join(runs, wf), { withFileTypes: true }).catch(() => [])) if (d.isDirectory() && RUN_ID.test(d.name)) keys.add(`${wf}/${d.name}`)
   }
-  for (const c of await listCopies(ws, workflow)) keys.add(runKey(c.ref))
+  currentProfile()?.add('list.runDirs', performance.now() - t)
+  for (const c of await timed('list.copies', () => listCopies(ws, workflow))) keys.add(runKey(c.ref))
   const out = [...keys].sort().map(k => { const [wf, run] = k.split('/'); return { workflow: wf, run } })
-  return out.slice(0, MAX_RUNS)
+  return out.slice(0, limit)
+}
+
+// Every run of the workspace by directory names only (fixes/longtask_board p1, D5):
+// the project tree's run folders and the copies' folders, no manifest read. The
+// observer's listing; `runRefs` keeps its behaviour for every other caller.
+export async function runNames(ws: Workspace): Promise<RunRef[]> {
+  ws = ws.shared
+  const keys = new Set<string>()
+  const scan = async (root: string) => {
+    for (const wf of (await readdir(root, { withFileTypes: true }).catch(() => [])).filter(d => d.isDirectory() && ID_PATTERN.test(d.name)).map(d => d.name)) {
+      for (const d of await readdir(join(root, wf), { withFileTypes: true }).catch(() => [])) if (d.isDirectory() && RUN_ID.test(d.name)) keys.add(`${wf}/${d.name}`)
+    }
+  }
+  await scan(await inside(ws.root, RUNS_DIR))
+  // fixes/longtask_board p3: a deleted run (its tombstone, no folder) is read by name only.
+  const { tombstones } = await import('./discard.ts')
+  for (const wf of new Set([...keys].map(k => k.split('/')[0]))) {
+    const dead = await tombstones(ws, wf)
+    if (dead.size) for (const run of dead.keys()) keys.delete(`${wf}/${run}`)
+  }
+  await scan(copiesRootOf(ws))
+  return [...keys].sort().map(k => { const [wf, run] = k.split('/'); return { workflow: wf, run } })
+}
+
+// Whether the workspace has this run (its folder or its copy), by two stats (D10).
+export async function runExists(ws: Workspace, ref: RunRef): Promise<boolean> {
+  ws = ws.shared
+  if (!ID_PATTERN.test(ref.workflow) || !RUN_ID.test(ref.run)) return false
+  const isDir = (p: string) => stat(p).then(s => s.isDirectory(), () => false)
+  if ((await isDir(join(await inside(ws.root, RUNS_DIR), ref.workflow, ref.run))) || await isDir(copyDir(ws, ref))) return true
+  return !!(await (await import('./discard.ts')).tombstoneOf(ws, ref))
 }
 
 // Node labels of the run's definition in force, for status words.
@@ -328,11 +387,12 @@ export function nodeNames(bundle: Reading['bundle'], r: RunRecord): Record<strin
 
 // `jobs` (project_migration p8 ex1): the run's jobs on the execution host,
 // when the caller has them; the status then tells queued from owed.
-export function summaryOf(ref: RunRef, reading: Pick<Reading, 'record' | 'problem' | 'bundle'>, jobs?: { state: string; reason: string }[]): RunSummary {
+// `factsOf` (fixes/run-status-gaps, server/statusFacts.ts): what the
+// execution host knows of the run, when the caller has it.
+export function summaryOf(ref: RunRef, reading: Pick<Reading, 'record' | 'problem' | 'bundle'>, factsOf?: (rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery'>): RunSummary {
   const base: RunSummary = { ref: runKey(ref), workflow: ref.workflow, run: ref.run, dir: runDir(ref) }
   const r = reading.record
   if (!r) return { ...base, problem: reading.problem }
-  const job = jobs ? jobs.find(j => j.state === 'queued' || j.state === 'claimed') ?? null : undefined
   const workflowName = reading.bundle.revisions?.at(-1)?.workflow.name ?? reading.bundle.entries[r.definition.root]?.workflow?.name
   return {
     title: runDisplayTitle(r, workflowName), workflowName,
@@ -341,8 +401,15 @@ export function summaryOf(ref: RunRef, reading: Pick<Reading, 'record' | 'proble
     input: requestFrom(r.input), executor: r.executor.name, executorHost: hostOf(r.executor), pendingInstructions: Object.values(r.instructions ?? {}).filter(i => !i.ack).length,
     decision: r.decisions.at(-1)?.decision,
     hold: r.control.hold ? { kind: r.control.hold.kind, by: r.control.hold.by } : undefined,
-    status: runStatus(r, { names: nodeNames(reading.bundle, r), ...(job !== undefined ? { job: job && { state: job.state as 'queued' | 'claimed', reason: job.reason } } : {}) }),
+    status: runStatus(r, { names: nodeNames(reading.bundle, r), ...(factsOf ? factsOf(r) : {}) }),
+    ended: r.ended, ...levelFields(r),
   }
+}
+
+// expo p2: the level and what it rests on, for every run list.
+function levelFields(r: RunRecord): Pick<RunSummary, 'level' | 'levelOf'> {
+  const { level, ...of } = runLevel(r)
+  return { level, ...(Object.keys(of).length ? { levelOf: of } : {}) }
 }
 
 function holderText(r: RunRecord, node: string): string {
@@ -355,15 +422,59 @@ function holderText(r: RunRecord, node: string): string {
   return w.holder
 }
 
-export async function listRuns(ws: Workspace, workflow?: string, jobsOf?: (ref: RunRef) => { state: string; reason: string }[]): Promise<RunSummary[]> {
-  const refs = await runRefs(ws, workflow)
+// controllable_run p1: what is known of a run whose record has no run.json (a deleted run
+// whose declaration was documents or none): its committed summary.json, else its tombstone's.
+export async function recordSummary(ws: Workspace, ref: RunRef): Promise<{ from: 'summary.json' | 'tombstone'; summary: RunRecordSummary } | null> {
+  const space = await runSpace(ws, ref).catch(() => null)
+  if (!space) return null
+  const dir = await inside(space.copyOf?.recordRoot ?? space.root, runDir(ref)).catch(() => null)
+  const text = dir ? await readTextOrNull(join(dir, SUMMARY_FILE)).catch(() => null) : null
+  try { const j = text ? JSON.parse(text) as RunRecordSummary : null; if (j?.schema === SUMMARY_SCHEMA) return { from: 'summary.json', summary: j } } catch { /* the tombstone's */ }
+  const t = space.copyOf?.deleted ?? await (await import('./discard.ts')).tombstoneOf(ws.shared, ref)
+  return t?.summary ? { from: 'tombstone', summary: t.summary } : null
+}
+
+export async function listRuns(ws: Workspace, workflow?: string, factsOf?: (ref: RunRef, rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery'>, only?: RunRef[]): Promise<RunSummary[]> {
+  const refs = only ?? await runRefs(ws, workflow)
   return Promise.all(refs.map(async ref => {
-    try { return summaryOf(ref, await readRun(ws, ref), jobsOf?.(ref)) } catch (e) {
+    try {
+      const reading = await readRun(ws, ref, true)
+      if (!reading.record && reading.problem?.code === 'missing') {
+        const s = await recordSummary(ws, ref)
+        // A summary-only run is listed by its summary; its problem says why there is no record to open.
+        if (s) return { ...summaryOf(ref, reading), problem: { kind: 'missing', code: 'summary-only', message: `${/^run-[a-z0-9]+-\d+$/.test(ref.run) && !ref.run.startsWith(`run-${installationSlug()}-`) ? `made by installation ${ref.run.split('-')[1]} (shared repository); here ` : ''}only its summary is kept (record: ${s.summary.record}; from ${s.from})` }, created: s.summary.created, updated: s.summary.updated, seq: s.summary.seq, execution: s.summary.state as RunSummary['execution'], ended: s.summary.ended }
+      }
+      return structuredClone(summaryOf(ref, reading, factsOf && (rec => factsOf(ref, rec))))
+    } catch (e) {
       // A run whose working copy cannot be used is listed with its problem.
       if (e instanceof RequestError) return summaryOf(ref, { problem: { kind: 'unreadable', message: e.message, code: 'run-copy' }, bundle: { entries: {} } })
       throw e
     }
   }))
+}
+
+// fixes/longtask_board p3 (p2 report1 §5): a view's list without parsing every
+// record. Each run's record is stat'ed where it may be (its copy's durable record,
+// its tree, the project checkout), the newest by modification time are read with
+// a margin, and those are ordered by their recorded last change.
+export async function listNewestRuns(ws: Workspace, limit = VIEW_RUNS, factsOf?: (ref: RunRef, rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery'>): Promise<{ runs: RunSummary[]; omitted: number }> {
+  const refs = await runRefs(ws)
+  const root = ws.shared.root
+  const mtimeOf = async (ref: RunRef) => {
+    const dir = copyDir(ws.shared, ref), f = runDir(ref)
+    const ms = await Promise.all([join(dir, 'record', f, RUN_FILE), join(dir, 'source', f, RUN_FILE), join(root, f, RUN_FILE)].map(p => stat(p).then(s => s.mtimeMs, () => 0)))
+    return Math.max(...ms)
+  }
+  const stamped = await Promise.all(refs.map(async ref => ({ ref, ms: await mtimeOf(ref) })))
+  const chosen = stamped.sort((a, b) => b.ms - a.ms).slice(0, limit + Math.max(50, Math.ceil(limit / 5))).map(x => x.ref)
+  const { runs } = newestRuns(await listRuns(ws, undefined, factsOf, chosen), limit)
+  return { runs, omitted: refs.length - runs.length }
+}
+
+// A view's list (`wfe run list`, the browser's runs): the newest `limit` by last change, and how many are left out.
+export function newestRuns(all: RunSummary[], limit = VIEW_RUNS): { runs: RunSummary[]; omitted: number } {
+  const sorted = all.slice().sort((a, b) => (b.updated ?? '').localeCompare(a.updated ?? '') || a.ref.localeCompare(b.ref))
+  return { runs: sorted.slice(0, limit), omitted: Math.max(0, sorted.length - limit) }
 }
 
 // "<workflow>/<run>", or a run id that is unique in the project.
@@ -399,8 +510,10 @@ async function related(ws: Workspace, ref: RunRef): Promise<RelatedRun> {
 
 // The current source of each bundled workflow, found by id: same bytes,
 // changed, or gone; and whether it now lives in another file.
+// Ids only (idle_cost_watch p1): validating every definition here read every peer project's published source,
+// a fetch of each project's repository per run view once the discovery cache had expired.
 async function compareSources(ws: Workspace, bundle: Bundle, def: DefinitionRef | undefined): Promise<SourceComparison[]> {
-  const { list } = await ws.workflowSummaries()
+  const list = await ws.workflowIds()
   const out: SourceComparison[] = []
   for (const [id, e] of Object.entries(bundle.entries)) {
     const source = def?.workflows[id]?.source
@@ -408,7 +521,9 @@ async function compareSources(ws: Workspace, bundle: Bundle, def: DefinitionRef 
     const hit = list.find(s => s.id === id)
     if (!hit) { out.push({ workflow: id, status: 'deleted', source, detail: `no workflow "${id}" in ${WORKFLOWS_DIR} now` }); continue }
     const current = await ws.readWorkflowFile(hit.file)
-    const file = `${WORKFLOWS_DIR}/${hit.file}`
+    // A shared workflow that cannot be made now is absent, as when the ids were found by materializing every one.
+    if (hit.shared && !current.workflow) { out.push({ workflow: id, status: 'deleted', source, detail: `no workflow "${id}" in ${WORKFLOWS_DIR} now${current.problem ? ` (${current.problem.message})` : ''}` }); continue }
+    const file = hit.shared ? hit.file : `${WORKFLOWS_DIR}/${hit.file}`
     out.push({ workflow: id, status: current.text === e.text ? 'same' : 'changed', source, file, renamed: !!source && source.startsWith(`${WORKFLOWS_DIR}/`) && source !== file })
   }
   return out
@@ -430,6 +545,15 @@ export async function runResponse(ws: Workspace, ref: RunRef, opts: { rev?: stri
     reading = { ...r, files: await fsSource(r.dir).list() }
   }
   const record = reading.record
+  // controllable_run p1: a deleted run without run.json is shown by its summary.
+  let summary: RunResponse['summary']
+  if (!record && ws.copyOf?.deleted && !opts.rev) {
+    const text = await readTextOrNull(join(await inside(ws.copyOf.recordRoot ?? ws.root, rel), SUMMARY_FILE)).catch(() => null)
+    let committed: RunRecordSummary | null = null
+    try { committed = text ? JSON.parse(text) as RunRecordSummary : null } catch { /* unreadable: the tombstone's */ }
+    if (committed?.schema === SUMMARY_SCHEMA) summary = { from: 'summary.json', summary: committed }
+    else if (ws.copyOf.deleted.summary) summary = { from: 'tombstone', summary: ws.copyOf.deleted.summary }
+  }
   const artifacts: RunResponse['artifacts'] = []
   let predecessor: RelatedRun | undefined
   if (record && !opts.rev) {
@@ -450,6 +574,8 @@ export async function runResponse(ws: Workspace, ref: RunRef, opts: { rev?: stri
     // The current definitions are the project workspace's (p9).
     sources: opts.rev ? [] : await compareSources(shared, reading.bundle, record?.definition),
     place: ws.copyOf ? { kind: 'run-copy', branch: record?.storage?.branch ?? null } : { kind: 'project' },
+    ...(ws.copyOf?.deleted ? { deleted: { at: ws.copyOf.deleted.at, by: ws.copyOf.deleted.by, why: ws.copyOf.deleted.why, state: ws.copyOf.deleted.state, cancelled: ws.copyOf.deleted.cancelled } } : {}),
+    ...(summary ? { summary } : {}),
     files: reading.files ?? [], predecessor, artifacts,
     ...(record ? { catalog: catalogOf(record, reading.bundle) } : {}),
     ...(record && !opts.rev && (record.input.references?.length || record.inputs || record.outputs) ? { shares: await (await import('./shareProbe.ts')).withinBudget((await import('./shares.ts')).availability(record).catch(() => undefined), () => undefined) } : {}),
@@ -475,7 +601,10 @@ export async function readRunFile(ws: Workspace, ref: RunRef, path: string, opts
   const own = !path.includes('/') && path !== RUN_FILE && path !== '.' && path !== '..' ? `${rel}/${path}` : null
   const normalized = normalizeRepoPath(path)
   const recorded = r.record?.artifacts.some(a => a.path === normalized) ? normalized : null
-  const target = own ?? recorded
+  // controllable_run p4: a deleted run without run.json lists no artifacts; its committed
+  // documents (nested ones too, e.g. presentations/p1/review.md) are read by their run-relative path.
+  const kept = !own && !recorded && !r.record && ws.copyOf?.deleted && normalized && normalized !== '.' && committedUnder('documents', normalized, null) ? `${rel}/${normalized}` : null
+  const target = own ?? recorded ?? kept
   if (!target) throw new RequestError(404, `"${path}" is neither a file of ${runKey(ref)} nor an artifact it records`)
   if (opts.rev) {
     // Only devdocs content belongs to this commit. Never fall back to a
@@ -491,11 +620,6 @@ export async function readRunFile(ws: Workspace, ref: RunRef, path: string, opts
   }
   const abs = await inside(ws.root, target)
   const s = await stat(abs).catch(() => null)
-  if (!s?.isFile() && ws.copyOf?.treeless) {
-    // A retired run's artifact: from its retained commit or archive, unchanged.
-    const kept = await (await import('./retention.ts')).retainedFile(ws, ref, target)
-    if (kept) { if (kept.length > MAX_READ) throw new RequestError(413, `${target} is larger than ${MAX_READ} bytes`); return { path: target, text: kept.toString('utf8') } }
-  }
   if (!s?.isFile()) throw new RequestError(404, `${target} does not exist`)
   if (s.size > MAX_READ) throw new RequestError(413, `${target} is larger than ${MAX_READ} bytes; open it in the editor`)
   return { path: target, text: await readFile(abs, 'utf8') }
@@ -503,13 +627,15 @@ export async function readRunFile(ws: Workspace, ref: RunRef, path: string, opts
 
 // ---- creation --------------------------------------------------------------------
 
+// big_long_task p3: an accepted manifest and its bytes (server/manifests.ts resolveManifest, carried).
+export interface GivenManifest { ref: import('./manifests.ts').ManifestRef; text: string }
 export interface CreateRunOptions {
   workflow: string // id or file name in devdocs/workflows
   name?: string // run id; default the next run-NNN
   input:
     // The run's request (user_catalog p3): a person's words, or what an agent wrote.
-    | { from: 'person'; text: string; author: string; recordedBy?: string; source?: SourceRef; attachments?: PinnedAttachment[] }
-    | { from: 'agent'; text: string; requester: string; entrustedBy: EntrustRef; onBehalfOf?: string; original?: string; source?: SourceRef; attachments?: PinnedAttachment[] }
+    | { from: 'person'; text: string; author: string; recordedBy?: string; source?: SourceRef; attachments?: PinnedAttachment[]; manifest?: GivenManifest; handedBackFrom?: string; workflowChosen?: false; assignment?: RunAssignment; cycle?: import('../shared/cycle.ts').RunCycle }
+    | { from: 'agent'; text: string; requester: string; entrustedBy: EntrustRef; onBehalfOf?: string; original?: string; source?: SourceRef; attachments?: PinnedAttachment[]; manifest?: GivenManifest; handedBackFrom?: string; assignment?: RunAssignment; cycle?: import('../shared/cycle.ts').RunCycle }
   // The agent identity. With `host`, the run is performed as the
   // definition's execution.agent (or as the host itself when none is
   // declared) and the host is recorded beside it (p6).
@@ -546,6 +672,8 @@ export interface CreateRunOptions {
   bundle?: SourceBundle
   definitionSource?: DefinitionSource
   definitionWs?: Workspace
+  // doer p1: the execution method, resolved before the copy is made (server/methods.ts).
+  method?: { ref: import('../shared/method.ts').MethodRef; text?: string }
   by: string
   via: string
   now?: Date
@@ -561,13 +689,12 @@ export interface CreatedRun { ref: RunRef; dir: string; record: RunRecord; files
 // grounded on it (server/catalog.ts citedText).
 export type PinnedAttachment = (import('../shared/intake.ts').ChallengeAttachmentRef & { text: string }) | (import('../shared/intake.ts').BraindumpAttachmentRef & { text: string }) | import('../shared/intake.ts').FileAttachmentRef
 
-// The next run-NNN: past every run recorded, held by a copy or named by a
-// run branch (p9). Called under the workspace's allocation lock.
+// The next run-<slug>-NNN (update_from_parent p2): past every run of this installation recorded, held by a
+// copy or named by a run branch (p9). Called under the workspace's allocation lock.
 async function nextRunId(ws: Workspace, workflow: string): Promise<string> {
   const project = await projectId(ws.shared)
   const runs = project ? await usedRuns(ws.shared, project, workflow) : new Set((await runRefs(ws, workflow)).map(r => r.run))
-  const used = [...runs].map(r => /^run-(\d+)$/.exec(r)?.[1]).filter((n): n is string => !!n).map(Number)
-  return `run-${String((used.length ? Math.max(...used) : 0) + 1).padStart(3, '0')}`
+  return nextRunName(runs, installationSlug())
 }
 
 function validEntrust(e: EntrustRef): EntrustRef {
@@ -588,17 +715,32 @@ function validEntrust(e: EntrustRef): EntrustRef {
 // Validates the source workflow and returns its saved bytes.
 type SourceBundle = { root: string; files: Record<string, { source: string; text: string; workflow: Workflow }>; warnings: string[] }
 async function sourceBundle(ws: Workspace, workflow: string): Promise<SourceBundle> {
+  // general_workflow p1: a shared workflow is resolved from the catalog as it is now.
+  const sw = await import('./sharedWorkflows.ts')
+  const shared = await sw.readShared({ maxAgeMs: 0 })
   const { list } = await ws.workflowSummaries()
   const find = (name: string) => list.find(s => s.id === name) ?? list.find(s => s.file === name || s.file === `${name}.yaml` || s.file === `${name}.yml`)
   const s = find(workflow)
-  if (!s?.id) throw new RequestError(404, `no workflow "${workflow}" in ${WORKFLOWS_DIR} (by id or file name)${s?.problem ? `: ${s.problem.message}` : ''}`)
+  if (!s?.id) throw new RequestError(404, `no workflow "${workflow}" in ${WORKFLOWS_DIR} (by id or file name)${s?.problem ? `: ${s.problem.message}` : ''}${shared.state !== 'ok' ? `; the shared workflows are unavailable: ${shared.problem}` : ''}`)
   const r = await ws.workflowResponse(s.file)
   if (!r.workflow || r.text === null) throw new RequestError(409, `${s.file} cannot be read: ${r.problem?.message}`)
   const errors = r.issues.filter(i => i.severity === 'error')
   if (errors.length) throw new RequestError(409, `${s.file} has validation errors; a run needs a valid definition (wfe validate ${s.id})`, errors)
   const warnings = r.issues.map(i => `${s.id}: ${i.code}: ${i.message}`)
-  return { root: s.id, files: { [s.id]: { source: `${WORKFLOWS_DIR}/${s.file}`, text: r.text, workflow: r.workflow } }, warnings }
+  // general_workflow p2: an own file with fragment positions is frozen expanded (the
+  // run follows the fragment's nodes at the revision it was made with).
+  let text = r.text
+  if (!s.shared && Object.values(r.workflow.nodes).some(n => n.fragment && !n.fragment.position)) {
+    const { newWorkflowText } = await import('./yamlDoc.ts')
+    const used = [...new Map(Object.values(r.workflow.nodes).filter(n => n.fragment).map(n => [n.fragment!.at, `${n.fragment!.id} r${n.fragment!.revision} at ${n.fragment!.at}${specializedLine(n.fragment!.specialized)}`])).values()]
+    text = newWorkflowText(r.workflow).replace(/^#[^\n]*\n/, `# ${WORKFLOWS_DIR}/${s.file} with the catalog's fragments expanded (${used.join('; ')}).\n`)
+  }
+  return { root: s.id, files: { [s.id]: { source: s.shared ? s.file : `${WORKFLOWS_DIR}/${s.file}`, text, workflow: r.workflow } }, warnings }
 }
+
+// general_workflow p3: what a position specialized, in one line.
+export const specializedLine = (s?: { with?: string[]; replace?: string[]; omit?: string[] }) => s ? ` (${[s.with?.length ? `own texts: ${s.with.join(', ')}` : '', s.replace?.length ? `own: ${s.replace.join(', ')}` : '', s.omit?.length ? `omitted: ${s.omit.join(', ')}` : ''].filter(Boolean).join('; ')})` : ''
+const fragmentsOf = (w: Workflow) => [...new Map(Object.values(w.nodes).filter(n => n.fragment && !n.fragment.position).map(n => [n.fragment!.at, { id: n.fragment!.id, revision: n.fragment!.revision, at: n.fragment!.at, ...(n.fragment!.specialized ?? {}) }])).values()]
 
 async function definitionRef(root: string, files: Record<string, { source: string; text: string; workflow: Workflow }>, warnings: string[]): Promise<DefinitionRef> {
   const workflows: Record<string, BundleEntry> = {}
@@ -608,6 +750,8 @@ async function definitionRef(root: string, files: Record<string, { source: strin
       file: `${DEFINITION_DIR}/${id}.yaml`, source: f.source, sha256: sha256(f.text),
       definitionDigest: await semanticDigest('definition', f.workflow),
       approvals: { intent: states.intent.status, definition: states.definition.status },
+      ...(f.workflow.shared && f.source.startsWith('shared:') ? { shared: { ...f.workflow.shared } } : {}),
+      ...(fragmentsOf(f.workflow).length ? { fragments: fragmentsOf(f.workflow) } : {}),
     }
   }
   return { root, workflows, warnings }
@@ -616,6 +760,7 @@ async function definitionRef(root: string, files: Record<string, { source: strin
 async function repoContext(ws: Workspace, files: Record<string, { workflow: Workflow }>): Promise<{ repositories: RepoContext[] }> {
   const bound = new Set(['.'])
   for (const f of Object.values(files)) for (const b of Object.values(f.workflow.repositories)) { const p = normalizeRepoPath(b.path); if (p) bound.add(p) }
+  if (ws.copyOf?.copyless) return { repositories: [] } // controllable_run p2: no tree, no repository state
   const repos = await ws.repositories()
   return {
     repositories: repos.filter(r => bound.has(r.path)).map(r => ({ path: r.path, head: r.head ?? null, branch: r.branch ?? null, dirty: r.initialized ? r.dirty : null })),
@@ -653,24 +798,65 @@ function inputOf(o: CreateRunOptions['input']): { input: RunInput; files: Record
   if (!o.text.trim() && !o.attachments?.some(a => a.kind === 'file')) throw new RequestError(400, 'the request text is empty')
   if (o.from === 'person') {
     if (!o.author?.trim()) throw new RequestError(400, 'a person\'s request needs its author: the person whose words it holds (--author)')
-    const input: RunInput = { kind: 'request', from: 'person', file: 'request.md', author: o.author.trim() }
-    if (o.recordedBy?.trim() && o.recordedBy.trim() !== input.author) input.recordedBy = o.recordedBy.trim()
+    // expo p1 ex3: the person is the installation's; the spelling given is kept beside it.
+    const who = asThePerson(o.author)
+    const input: RunInput = { kind: 'request', from: 'person', file: 'request.md', author: who.name ?? o.author.trim(), ...(who.given ? { givenAs: { author: who.given } } : {}) }
+    if (o.recordedBy?.trim() && o.recordedBy.trim() !== input.author && o.recordedBy.trim() !== who.given) input.recordedBy = o.recordedBy.trim()
     if (o.source) input.source = o.source
     input.sha256 = sha256(o.text) // what a request-sourced adjustment binds to (p7/ex1)
     withReferences(input, o.text)
     const files: Record<string, string> = { 'request.md': o.text }
     withAttachments(input, files, o.attachments)
+    withManifest(input, files, o.manifest)
+    withAssignment(input, o.assignment)
+    withCycle(input, o.cycle)
+    if (o.handedBackFrom) input.handedBackFrom = o.handedBackFrom
+    if (o.workflowChosen === false) input.workflowChosen = false
     return { input, files }
   }
   if (!o.requester?.trim()) throw new RequestError(400, 'an agent\'s request needs its requester: the agent that wrote it (--requester)')
   const input: RunInput = { kind: 'request', from: 'agent', file: 'request.md', requester: o.requester.trim(), entrustedBy: validEntrust(o.entrustedBy), sha256: sha256(o.text) }
-  if (o.onBehalfOf?.trim()) input.onBehalfOf = o.onBehalfOf.trim()
+  if (o.onBehalfOf?.trim()) {
+    const who = asThePerson(o.onBehalfOf, [input.requester])
+    input.onBehalfOf = who.name ?? o.onBehalfOf.trim()
+    if (who.given) input.givenAs = { onBehalfOf: who.given }
+  }
   if (o.source) input.source = o.source // where the request was said (shared/intake.ts SourceRef)
   const files: Record<string, string> = { 'request.md': o.text }
   if (o.original !== undefined) { input.original = 'original-input.md'; files['original-input.md'] = o.original }
   withReferences(input, o.text)
   withAttachments(input, files, o.attachments)
+  withManifest(input, files, o.manifest)
+  withAssignment(input, o.assignment)
+  withCycle(input, o.cycle)
+  if (o.handedBackFrom) input.handedBackFrom = o.handedBackFrom
   return { input, files }
+}
+
+// ultracheap_task p1 (docs/assignments.md): the task's profile assignment, checked and frozen with the request.
+function withAssignment(input: RunInput, a: RunAssignment | undefined) {
+  if (!a) return
+  try { input.assignment = validAssignment(a) } catch (e) { throw new RequestError(400, (e as Error).message) }
+}
+
+// situation_aware_workflow p1 (docs/cycles.md): the cycle context, checked and frozen with the request. It names the
+// manifest version the run is given, so a run with a cycle context carries that manifest.
+function withCycle(input: RunInput, c: import('../shared/cycle.ts').RunCycle | undefined) {
+  if (!c) return
+  let v: import('../shared/cycle.ts').RunCycle
+  try { v = validCycle(c) } catch (e) { throw new RequestError(400, (e as Error).message) }
+  const m = input.manifest
+  if (!m || `${m.manifest ?? m.conversation}@v${m.version}` !== v.manifest) throw new RequestError(409, `the cycle context names ${v.manifest}, but the run is given ${m ? `${m.manifest ?? m.conversation}@v${m.version}` : 'no manifest'}; a cycle is requested with its pinned manifest (--manifest ${v.manifest})`, { code: 'cycle-manifest' })
+  input.cycle = v
+}
+
+// The accepted manifest (big_long_task p3): its bytes in the run folder,
+// checked against the version's hash, and the reference in the input.
+function withManifest(input: RunInput, files: Record<string, string>, m: GivenManifest | undefined) {
+  if (!m) return
+  if (sha256(m.text) !== m.ref.sha256) throw new RequestError(409, `manifest ${m.ref.manifest ?? m.ref.conversation}@v${m.ref.version}: its text is not the accepted version (hash differs)`)
+  files[m.ref.file] = m.text
+  input.manifest = m.ref
 }
 
 // What the words carried (challenge p1, docs/challenges.md): each attached
@@ -691,7 +877,7 @@ function withAttachments(input: RunInput, files: Record<string, string>, attachm
       continue
     }
     if (a.kind === 'braindump') {
-      if (!isBraindumpId(a.id) || !/^[0-9a-f]{40,64}$/.test(a.commit)) throw new RequestError(400, `attachment ${a.id}@${a.commit} is not a cited braindump`)
+      if (!isBraindumpId(a.id.replace(/^cluster:/, '')) || !/^[0-9a-f]{40,64}$/.test(a.commit)) throw new RequestError(400, `attachment ${a.id}@${a.commit} is not a cited braindump`)
       const file = citedFile(a)
       if (seen.has(file)) continue
       seen.add(file)
@@ -746,10 +932,23 @@ export async function createRunInCopy(ws: Workspace, o: CreateRunOptions & { rec
     const { chooseNode, loadWorkers } = await import('./workers.ts')
     chooseNode(loadWorkers(o.area), { request: o.executor.node, workflow: src.files[src.root].workflow, project: (await ws.readProject().catch(() => ({ project: undefined }))).project })
   }
-  const { copy, workspace: into } = await prepareCopy(ws, { project, workflow: src.root, name: o.name, receipt: o.receipt }, env)
+  const method = await (await import('./methods.ts')).resolveMethod({ ctx: o.access ?? null, area: o.area ?? null, project, workflow: src.files[src.root].workflow })
+  const copyless = copylessOf(src.files[src.root].workflow)
+  if (copyless) await refuseRemote(o, src.files[src.root].workflow, ws)
+  const { copy, workspace: into } = await prepareCopy(ws, { project, workflow: src.root, name: o.name, receipt: o.receipt, copyless }, env)
   const have = await readRun(into, copy.ref)
   if (have.record) return { ref: copy.ref, dir: runDir(copy.ref), record: have.record, files: [], existing: true }
-  return createRunUnlocked(ws, { ...o, workflow: src.root, name: copy.ref.run, into, storage: storageOf(copy.manifest!), bundle: src, definitionSource: await workspaceSource(ws, 'no published source is configured here (no Gitea)') })
+  return createRunUnlocked(ws, { ...o, workflow: src.root, name: copy.ref.run, into, storage: copyless ? undefined : storageOf(copy.manifest!), bundle: src, method, definitionSource: await workspaceSource(ws, 'no published source is configured here (no Gitea)') })
+}
+
+// controllable_run p2: a run without a working copy is performed by a local worker of this
+// coordinator; the worker protocol materializes a run from its branches, which it has none of.
+async function refuseRemote(o: CreateRunOptions, workflow: Workflow, defWs: Workspace) {
+  if (!('host' in o.executor) || !o.area) return
+  const { chooseNode, isLocalNode, loadWorkers } = await import('./workers.ts')
+  const cfg = loadWorkers(o.area)
+  const pick = chooseNode(cfg, { request: o.executor.node, workflow, project: (await defWs.readProject().catch(() => ({ project: undefined }))).project })
+  if (pick.node && cfg.workers[pick.node] && !isLocalNode(cfg, pick.node)) throw new RequestError(409, `${workflow.id} declares execution.copy: none, and its runs are placed on ${pick.node}, a remote worker: a run without a working copy is performed by a local worker of this coordinator only. Nothing was created.`, { code: 'copyless-remote' })
 }
 
 // A run of the published workflow (improve_wfrun p1): the source is resolved
@@ -775,7 +974,13 @@ async function createPublished(ws: Workspace, project: string, o: CreateRunOptio
     const { chooseNode, loadWorkers } = await import('./workers.ts')
     chooseNode(loadWorkers(o.area), { request: o.executor.node, workflow, project: (await pub.readProject()).project })
   }
-  const { copy, workspace: into } = await prepareCopy(ws, { project, workflow: src.root, name: o.name, receipt: o.receipt, published: { ctx: o.access!, source: pub.source } }, env)
+  const method = await (await import('./methods.ts')).resolveMethod({ ctx: o.access ?? null, area: o.area ?? null, project, workflow })
+  // update_from_parent p1: the followed repositories the project records are brought to their home's head first (best effort).
+  if (o.access?.gitea) await (await import('./summon.ts')).followForProject({ registryFile: o.access.registryFile, area: o.access.area, gitea: o.access.gitea as import('./gitea.ts').Gitea }, ws.root).catch(() => null)
+  // controllable_run p2: a workflow declared without a working copy gets none (docs/storage.md *Runs without a copy*).
+  const copyless = copylessOf(workflow) && !prior?.manifest?.repositories.length
+  if (copyless) await refuseRemote(o, workflow, pub)
+  const { copy, workspace: into } = await prepareCopy(ws, { project, workflow: src.root, name: o.name, receipt: o.receipt, published: { ctx: o.access!, source: pub.source }, copyless }, env)
   const have = await readRun(into, copy.ref)
   if (have.record) return { ref: copy.ref, dir: runDir(copy.ref), record: have.record, files: [], existing: true }
   // Every repository the definition binds is in the copy.
@@ -790,7 +995,7 @@ async function createPublished(ws: Workspace, project: string, o: CreateRunOptio
     const w = draft ? null : await workspaceSource(ws, 'trial')
     definitionSource = { kind: 'trial', workspace: ws.reg.id, file: src.files[src.root].source, sha256: sha256(trialText!), head: w?.kind === 'workspace' ? w.head ?? null : null, dirty: w?.kind === 'workspace' && !!w.dirty, baseline: { project: s.project, repository: s.repository, branch: s.branch, commit: s.commit }, ...(draft ? { draft: { id: draft.id, revision: draft.revision, author: draft.author } } : {}) }
   }
-  return createRunUnlocked(ws, { ...o, workflow: src.root, name: copy.ref.run, into, storage: storageOf(copy.manifest!), bundle: src, definitionWs: pub, definitionSource })
+  return createRunUnlocked(ws, { ...o, workflow: src.root, name: copy.ref.run, into, storage: copy.manifest!.copy === 'none' ? undefined : storageOf(copy.manifest!), bundle: src, method, definitionWs: pub, definitionSource })
 }
 
 // A workspace's files as a definition source, said as such.
@@ -821,16 +1026,32 @@ async function createRunUnlocked(ws: Workspace, o: CreateRunOptions): Promise<Cr
   if (o.predecessor) validRunRef(o.predecessor, 'predecessor')
   const definition = await definitionRef(src.root, src.files, src.warnings)
   definition.source = o.definitionSource ?? await workspaceSource(ws, 'created in the workspace (wfe run create)')
+  // doer p1: the execution method, frozen beside the workflow (docs/execution-methods.md).
+  const method = o.method ?? await (await import('./methods.ts')).resolveMethod({ ctx: o.access ?? null, area: o.area ?? null, project, workflow: src.files[src.root].workflow })
+  definition.method = method.ref
+  // controllable_run p1: what the run leaves in the repository, frozen with the definition.
+  // p4: workflow, then project.yaml (at the definition's source), then the installation's record.json.
+  const installed = await (await import('./runrecord.ts')).loadRecordDefault(o.area)
+  if (installed.problem) throw new RequestError(409, `the installation's default record mode cannot be read: ${installed.problem}. Nothing was created.`, { code: 'record-default' })
+  const resolved = resolveRecordMode({ workflow: src.files[src.root].workflow, project: (await defWs.readProject().catch(() => ({ project: undefined }))).project, installation: installed.mode })
+  definition.record = resolved.mode
+  definition.recordFrom = resolved.from
+  if (dest.copyOf?.copyless) definition.copy = 'none'
+  if (method.text !== undefined) files[method.ref.file!] = method.text
   const context: { repositories: RepoContext[]; catalog?: CatalogContext } = await repoContext(dest, src.files)
+  let pinned: CatalogSnapshot | null = null
   if (o.area) {
     const { snapshotForRun } = await import('./nodeCatalog.ts')
     const snap = await snapshotForRun(o.area)
     if (snap.state === 'supplied') {
+      pinned = snap.snapshot
       files[CATALOG_SNAPSHOT] = snap.text
-      context.catalog = { state: 'supplied', file: CATALOG_SNAPSHOT, sha256: snap.sha256, generation: snap.snapshot.generation, templates: snap.snapshot.templates.length }
+      context.catalog = { state: 'supplied', file: CATALOG_SNAPSHOT, sha256: snap.sha256, generation: snap.snapshot.generation, templates: snap.snapshot.templates.length, ...(snap.snapshot.source?.kind === 'catalog' ? { commit: snap.snapshot.source.commit, repository: snap.snapshot.source.repository } : {}), ...(snap.snapshot.source?.kind === 'cluster' ? { provider: 'cluster' as const, commit: snap.snapshot.source.commit, repository: snap.snapshot.source.repository, branch: snap.snapshot.source.branch, ...(snap.stale ? { stale: true } : {}) } : {}) }
     } else context.catalog = { state: 'unavailable', problem: snap.problem }
   }
-  const compiled = compile(src.files[src.root].workflow)
+  // use_braindump_more p4: compiled with the vocabulary pinned beside the policy in
+  // the snapshot (WFE's default when the catalog was unavailable).
+  const compiled = compile(src.files[src.root].workflow, snapshotVocabulary(pinned))
   if (!compiled.ok) throw new RequestError(422, `${src.root} cannot be executed: ${compiled.message}. Nothing was written.`, { code: compiled.code })
   definition.effective = compiled.graph
   const graph: RunGraph = { nodes: compiled.graph.nodes, edges: compiled.graph.edges }
@@ -894,7 +1115,7 @@ export interface OpContext { by?: string; via: string; expectSeq?: number; now?:
 
 async function assertReady(space: Workspace, ref: RunRef) {
   const state = (await readCopy(space.shared, ref))?.manifest?.state
-  if (state && state !== 'ready') throw new RequestError(409, `run ${runKey(ref)}: its working copy is ${state}`, { code: 'run-retired' })
+  if (state && state !== 'ready') throw new RequestError(409, `run ${runKey(ref)}: its working copy is ${state}`, { code: 'run-copy' })
 }
 
 async function writeRecord(dir: string, record: RunRecord) {
@@ -914,13 +1135,14 @@ function nextQuestionId(record: RunRecord): string {
 export async function runOp(ws: Workspace, ref: RunRef, input: OpInput & EntryMeta, ctx: OpContext): Promise<{ record: RunRecord; ref: RunRef; duplicate?: boolean }> {
   if (input.op === 'run.create') throw new RequestError(400, 'runs are created with create, not as an operation')
   ws = await runSpace(ws, ref)
+  if (ws.copyOf?.deleted) throw (await import('./runspace.ts')).deletedError(ref, ws.copyOf.deleted)
   const file = join(await inside(ws.copyOf?.recordRoot ?? ws.root, runDir(ref)), RUN_FILE)
   try {
     return await withLock(file, async () => {
       // A write takes the run's lock on the durable folder, wherever it was
       // spelled; the tree's link is repaired here if something replaced it,
-      // and an attempt begins only in a ready copy (a retirement in progress
-      // holds this same lock when it decides).
+      // and an attempt begins only in a ready copy (a deletion holds this
+      // same lock when it decides).
       if (ws.copyOf?.recordRoot && !ws.copyOf.treeless) await linkRecord(ws.root, ref, ws.copyOf.owner!)
       if (input.op === 'attempt.begin' && ws.copyOf) await treeSpace(ws.copyOf.shared, ref).then(s => assertReady(s, ref))
       return runOpLocked(ws, ref, input, ctx)
@@ -933,7 +1155,11 @@ export async function runOp(ws: Workspace, ref: RunRef, input: OpInput & EntryMe
 
 export async function runOpLocked(ws: Workspace, ref: RunRef, input: OpInput & EntryMeta, ctx: OpContext): Promise<{ record: RunRecord; ref: RunRef; duplicate?: boolean }> {
   const { record, graph, dir, bundle } = await usableRun(ws, ref)
+  // doer p2: every executor entry carries its attempt's id, node.cancel included (new entries only:
+  // run-008's cancels were written without one and replay as they were).
+  if (input.op === 'node.cancel' && !input.attempt && !input.operator && record.control.attempt && ctx.by === record.executor.name) throw new RequestError(409, `attempt ${record.control.attempt.id} is executing this run; its cancel carries its id (WFE_ATTEMPT)`, { code: 'attempt-required' })
   const prepared = await prepareOp(ws, ref, record, graph, input)
+  ctx = personBy(prepared.op, ctx, record)
   const next = applyOp(record, prepared, graph, ctx)
   if (next === record) return { record, ref, duplicate: true }
   // Reminders (fix5): a completion, a question; evaluated on what this
@@ -942,18 +1168,116 @@ export async function runOpLocked(ws: Workspace, ref: RunRef, input: OpInput & E
   const boundary: Boundary | null = op.op === 'node.complete' ? { kind: 'complete', node: op.node }
     : op.op === 'question.ask' ? { kind: 'ask', node: op.node ?? null, to: op.to, presents: op.presentation !== undefined || op.output !== undefined || !!op.subject?.length }
       : null
-  if (boundary && ctx.advice) await adviseOrRefuse(ws, ctx.advice, boundary, { record, after: next, graph, authored: activeDefinition(record, bundle).workflow, catalog: catalogOf(record, bundle) })
+  if (boundary && ctx.advice) {
+    const passed = await adviseOrRefuse(ws, ctx.advice, boundary, { record, after: next, graph, authored: activeDefinition(record, bundle).workflow, catalog: catalogOf(record, bundle) }).catch(e => { if (ctx.advice?.yes) return []; throw e })
+    // doer p1: what --yes continued past stays in the record.
+    if (passed.length) (next.history[next.history.length - 1] as { passed?: string[] }).passed = [...new Set(passed.map(r => r.code))]
+  }
   await writeRecord(dir, next)
+  if (CONDITION_AFTER.has(op.op)) return { record: await evaluateConditions(ws, ref, dir).catch(() => null) ?? next, ref }
   return { record: next, ref }
 }
 
+// situation_aware_workflow p1 (docs/cycles.md): after an entry that can make a review node reachable (a completion,
+// a cancellation dropping a predecessor, an adjustment inserting a fragment), WFE evaluates the machine condition of
+// every review node that is now ready and has none recorded, once, under the same lock. A skip completes the node
+// with its reason and evidence so the successors are runnable; a required review is left to the ordinary round.
+const CONDITION_AFTER = new Set(['node.complete', 'node.cancel', 'node.fail', 'run.adjust', 'run.record-done', 'review.cleanup', 'cycle.reserve', 'attempt.begin', 'run.resume', 'presentation.register'])
+async function evaluateConditions(ws: Workspace, ref: RunRef, dir: string): Promise<RunRecord | null> {
+  let { record, graph } = await usableRun(ws, ref)
+  let changed = false
+  for (let guard = 0; guard < 20; guard++) {
+    const due = readiness(record.nodes, graph, record.drops).ready.filter(id => graph.nodes[id]?.type === 'review' && !record.nodes[id]?.disposition
+      && (graph.nodes[id].expectations ?? []).some(x => x.key === 'conditional' && x.condition === 'routine-review')
+      && !Object.values(record.reviews ?? {}).some(r => r.node === id))
+    if (!due.length) break
+    const id = due[0]
+    const d = routineReview(record)
+    const preds = graph.edges.filter(e => e.to === id).map(e => e.from)
+    const checks = preds.map(p => record.nodes[p]?.outcome?.text ? `the agent's check (${p}): ${record.nodes[p]!.outcome!.text.slice(0, 600)}` : null).filter((x): x is string => !!x)
+    const results = Object.values(record.presentations ?? {}).map(p => `result ${p.id} "${p.title}" (${p.state}): ${p.folder}`)
+    const op = { op: 'review.condition', node: id, outcome: d.outcome, condition: d.condition, reason: d.reason, evidence: [...d.evidence, ...results, ...checks], basis: d.basis } as unknown as OpInput & EntryMeta
+    record = applyOp(record, { op }, graph, { by: 'wfe', via: 'condition' })
+    changed = true
+  }
+  // situation_aware_workflow p3 (docs/cycles.md *Review obligation*): the person's review of what a one-off run
+  // delivers, recorded once when it is first established, so it outlives the review node.
+  if (!record.cancelled && !record.ended) {
+    const isPerson = (n: string | undefined) => !!n && !!thePerson() && !isAgentName(n, [record.executor?.name])
+    const due = reviewObligationDue(record as never, graph as never, thePerson(), isPerson)
+    if (due) {
+      const op = { op: 'delivery.require', obligation: `o${Object.keys(record.obligations ?? {}).length + 1}`, ...due } as unknown as OpInput & EntryMeta
+      record = applyOp(record, { op }, graph, { by: 'wfe', via: 'obligation' })
+      changed = true
+    }
+  }
+  if (!changed) return null
+  await writeRecord(dir, record)
+  return record
+}
+
+// agdev_philosophy p7: why an incorporate ack is refused while a review round
+// of the run is undecided (null: it is not).
+export function undecidedReviewProblem(record: RunRecord, ref: RunRef, op: { response: string; instructions?: string[]; notReview?: string }): string | null {
+  if (op.response !== 'incorporate' || op.notReview?.trim()) return null
+  const undecided = Object.values(record.reviews ?? {}).filter(r => !r.decision && r.state !== 'cancelled')
+  for (const id of op.instructions ?? []) {
+    const ins = record.instructions?.[id]
+    const open = ins ? undecided.filter(r => r.prepared.at <= ins.at) : []
+    if (open.length) return `instruction ${id} arrived while ${open.map(r => `${r.id} (on ${r.node}, ${r.state})`).join(', ')} awaits ${open[0].reviewer ?? 'the person'}'s review. It is likely their answer to the review. If they accept the work, record their approval first: wfe review approve ${ref.workflow}/${ref.run} ${open[0].id} --because instruction:${id} (then acknowledge and do what else they asked after the review node). If they want it changed, record their requested changes first: wfe review request-changes ${ref.workflow}/${ref.run} ${open[0].id} --feedback "<their words>" --because instruction:${id}; then acknowledge, do the work and prepare a new round (--previous ${open[0].id}). If it does not concern the review, acknowledge with --not-review "<why>".`
+  }
+  return null
+}
+
+// expo p1 ex3: the fields that name a person (a question's addressee, an
+// answer's or instruction's giver, a hand-off's receiver, a reviewer) are the
+// installation's person whatever the spelling given; the spelling is kept in
+// the entry (`givenAs`). Agents' names (the run's executor and requester, a
+// project) stay as given.
+function personFields(op: OpInput & EntryMeta, record: RunRecord): void {
+  const agents = [record.executor?.name, record.input?.requester]
+  const field = (o: Record<string, unknown>, k: string) => {
+    if (typeof o[k] !== 'string') return
+    const who = asThePerson(o[k] as string, agents)
+    if (!who.given || !who.name) return
+    o[k] = who.name
+    op.givenAs = { ...(op.givenAs ?? {}), [k]: who.given }
+  }
+  const o = op as unknown as Record<string, unknown>
+  if (op.op === 'question.ask' || op.op === 'run.handoff') field(o, 'to')
+  else if (op.op === 'question.answer' || op.op === 'instruction.receive') field(o, 'from')
+  else if (op.op === 'review.prepare') field(o, 'reviewer')
+}
+
+// The person's own acts from a page (Start review, a decision) are recorded as
+// the installation's person: a browser no longer names itself (expo p1 ex3).
+function personBy(op: OpInput & EntryMeta, ctx: OpContext, record: RunRecord): OpContext {
+  if (!(op.op === 'review.start' || op.op === 'review.decide') || op.attempt || op.operator) return ctx
+  const who = asThePerson(ctx.by, [record.executor?.name, record.input?.requester])
+  if (!who.name || who.name === ctx.by) return ctx
+  if (who.given) op.givenAs = { ...(op.givenAs ?? {}), by: who.given }
+  return { ...ctx, by: who.name }
+}
 // The file layer of one operation: what the reducer is given is checked on
 // disk here (documents, presentations, deliverables) and recorded as
 // evidence; the reducer checks the evidence, never the files.
 interface PreparedOp { op: OpInput & EntryMeta; docProblem?: string }
 async function prepareOp(ws: Workspace, ref: RunRef, record: RunRecord, graph: RunGraph, input: OpInput & EntryMeta): Promise<PreparedOp> {
   const op = structuredClone(input) as OpInput & EntryMeta
+  personFields(op, record)
+  // A review node is the person's (docs/reviews.md): no agent starts, waits on
+  // or completes it. Refused for new entries only, so records written before
+  // still replay. Check the work first on an agent review node before it.
+  if ((op.op === 'node.start' || op.op === 'node.wait' || op.op === 'node.complete') && graph.nodes[op.node]?.type === 'review')
+    throw new RequestError(422, `"${op.node}" is a human review node: no agent ${op.op.slice(5)}s it. Hand the work to the person with wfe review prepare ${ref.workflow}/${ref.run} ${op.node} --summary "<what was done, what to check>" --subject <presentation>…; WFE then records the person's start, decision and cleanup and completes the node. Your own check of the work belongs on a node before it (e.g. agent-review).`, { code: 'review-node' })
   if (op.op === 'question.ask' && !op.question) op.question = nextQuestionId(record)
+  // An instruction taken into the work while a review round is still
+  // undecided (agdev_philosophy p7, docs/reviews.md "Feedback given as an
+  // instruction"): the person spoke about the work instead of reviewing it.
+  // The round is decided first with their words, or the ack says why it does
+  // not concern it; otherwise the rework is presented to nobody. New entries
+  // only, so records written before still replay.
+  if (op.op === 'instruction.ack') { const p = undecidedReviewProblem(record, ref, op); if (p) throw new RequestError(409, p, { code: 'review-undecided' }) }
   if (op.op === 'expectation.assess' && op.claims) {
     op.evidence = (await checkedEvidence(ws, record, op.claims)).evidence
     delete op.claims
@@ -1013,7 +1337,8 @@ async function prepareOp(ws: Workspace, ref: RunRef, record: RunRecord, graph: R
     if (last && op.result && last.seq !== op.result.seq) throw new RequestError(409, `this run completed again at seq ${last.seq}, after the result (seq ${op.result.seq}) the correction returns; it is not applied to the newer result`, { code: 'result-superseded' })
   }
   if (op.op === 'run.decide') {
-    if (op.decision === 'accepted' && ws.copyOf?.treeless) throw new RequestError(409, `run ${runKey(ref)} has no working copy now, and an acceptance binds to its files: restore it first (wfe run restore ${runKey(ref)})`, { code: 'run-retired' })
+    if (op.decision === 'accepted' && ws.copyOf?.copyless) throw new RequestError(409, `run ${runKey(ref)} has no working copy by declaration (execution.copy: none); an acceptance binds to files it does not have`, { code: 'run-copy' })
+    if (op.decision === 'accepted' && ws.copyOf?.treeless) throw new RequestError(409, `run ${runKey(ref)}: its working copy is missing, and an acceptance binds to its files`, { code: 'run-copy' })
     delete op.subject
     const q = op.question ? record.questions[op.question] : undefined
     if (q?.subject) op.subject = (await Promise.all(q.subject.map(d => checkSubject(ws, d.path).catch(() => null)))).filter((d): d is DocumentEvidence => !!d)
@@ -1123,7 +1448,7 @@ export interface AdjustResult {
 
 // Node fields of the contract (docs/contract.md); anything else is kept in
 // the file and means nothing to a run.
-const KNOWN_NODE_FIELDS = new Set(['type', 'name', 'description', 'repositories', 'workflow', 'project', 'accepts', 'confirms', 'activity', 'appearance', 'template', 'example', 'expectations', 'specializes', 'knowledge'])
+const KNOWN_NODE_FIELDS = new Set(['type', 'name', 'description', 'repositories', 'workflow', 'project', 'accepts', 'confirms', 'activity', 'appearance', 'template', 'example', 'expectations', 'specializes', 'knowledge', 'fragment'])
 function adjustNotes(raw: unknown, active: Workflow, next: Workflow): string[] {
   const notes: string[] = []
   const nodes = (raw && typeof raw === 'object' ? (raw as { nodes?: Record<string, unknown> }).nodes : undefined) ?? {}
@@ -1219,12 +1544,14 @@ export async function adjustRun(ws: Workspace, ref: RunRef, o: AdjustOptions, ct
     // new confirming talk after the completed one.
     const confirming = Object.entries(next.nodes).filter(([, n]) => n.confirms === 'result').map(([id]) => id)
     const unfinished = confirming.filter(id => record.nodes[id]?.state !== 'completed')
-    for (const i of validateWorkflow(next)) {
+    // use_braindump_more p4: the run's own vocabulary, even after the parent adopted another.
+    const vocabulary = snapshotVocabulary(bundle.catalog)
+    for (const i of validateWorkflow(next, { vocabulary })) {
       if (i.severity !== 'error') continue
       if (i.code === 'confirms-duplicate' && unfinished.length <= 1) continue
       problem('adjust-graph', i.message)
     }
-    const compiled = compile(next)
+    const compiled = compile(next, vocabulary)
     if (!compiled.ok) problem('adjust-graph', compiled.message)
     const authored = authoredDiff(active.workflow, next)
     const notes = adjustNotes(parsed.doc.toJS(), active.workflow, next)
@@ -1378,9 +1705,10 @@ export async function recordDone(ws: Workspace, ref: RunRef, o: RecordDoneOption
       for (const b of before) next.edges.push({ from: node, to: b })
     }
     const text = renderWorkflow(parsed.doc, next)
-    const errors = validateWorkflow(next).filter(i => i.severity === 'error')
+    const vocabulary = snapshotVocabulary(bundle.catalog)
+    const errors = validateWorkflow(next, { vocabulary }).filter(i => i.severity === 'error')
     if (errors.length) throw new RequestError(422, `the definition with ${node} does not validate: ${errors.map(i => i.message).join('; ')}`, { code: 'adjust-graph' })
-    const compiled = compile(next)
+    const compiled = compile(next, vocabulary)
     if (!compiled.ok) throw new RequestError(422, compiled.message, { code: 'adjust-graph' })
     // The evidence, checked to exist now.
     const { evidence, artifacts } = await checkedEvidence(ws, record, { artifacts: o.artifacts, commits: o.commits, entries: o.entries, questions: o.questions, outputs: o.outputs, presentations: o.presentation ? [o.presentation] : [] })

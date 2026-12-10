@@ -41,6 +41,7 @@ import { publicationOrder } from './publish.ts'
 import { copyDir, ownerOf } from './runspace.ts'
 import { folderIn, stageRecord } from './runrecord.ts'
 import type { Workspace } from './workspace.ts'
+import { parseProject } from './yamlDoc.ts'
 
 export interface RevisionEntry { path: string; tree: string }
 
@@ -168,7 +169,13 @@ export interface IntegrateOptions {
   dryRun?: boolean
   guards?: Guard[] // project_migration p4: guarded bindings of the run's definition in force
   save: (steps: IntegrationStep[]) => void // durable journal write, before and after each push
+  // update_from_parent p1: the home of a followed copy (server/summon.ts homeRoute), asked per repository with its
+  // origin URL and target; null keeps the local Gitea.
+  home?: (originUrl: string, target: string) => Promise<HomeRoute | null>
 }
+export interface HomeRoute { repository: string; url: string; branch: string; env: Record<string, string>; credential: string; follow: () => Promise<{ status: string; detail: string }> }
+// What an integration that waits for an unreachable home says (exec queues it again).
+export const HOME_WAIT = 'waiting for the home'
 
 export async function integrate(o: IntegrateOptions): Promise<IntegrationOutcome> {
   const repos = ordered(o.storage)
@@ -187,9 +194,13 @@ export async function integrate(o: IntegrateOptions): Promise<IntegrationOutcome
       if (!step.target) { fail('attention', `${step.repo}: no integration target was recorded (the project workspace had no branch checked out)`); break }
       // The candidate: the run branch as saved and published.
       const fetchRun = await git(dir, ['fetch', '-q', 'origin', `+refs/heads/${step.branch}:refs/remotes/origin/${step.branch}`], { env: o.env, timeoutMs: 120_000 })
-      if (fetchRun.code !== 0) { fail('failed', `fetching the run branch failed: ${fetchRun.stderr.trim()}`); break }
+      const base0 = o.storage.repositories.find(r => r.path === step.repo)?.base
+      // controllable_run p1: a run branch never pushed because the run left it at its base
+      // (a run that commits nothing of its record) is read as unchanged.
+      const unpushed = fetchRun.code !== 0 && /couldn't find remote ref|could not find remote ref/i.test(fetchRun.stderr) && !!base0 && await revOf(dir, `refs/heads/${step.branch}`) === base0
+      if (fetchRun.code !== 0 && !unpushed) { fail('failed', `fetching the run branch failed: ${fetchRun.stderr.trim()}`); break }
       const candidate = await revOf(dir, `refs/heads/${step.branch}`)
-      if (!candidate || candidate !== await revOf(dir, `refs/remotes/origin/${step.branch}`)) { fail('attention', `${step.repo}: the run branch ${step.branch} is not saved as published (local ${candidate?.slice(0, 10) ?? 'missing'}); its checkpoint is published first`); break }
+      if (!candidate || (!unpushed && candidate !== await revOf(dir, `refs/remotes/origin/${step.branch}`))) { fail('attention', `${step.repo}: the run branch ${step.branch} is not saved as published (local ${candidate?.slice(0, 10) ?? 'missing'}); its checkpoint is published first`); break }
       if (step.candidate && step.candidate !== candidate) { step.observed = undefined; step.result = undefined; step.method = undefined; step.pushed = undefined; step.state = 'pending' }
       step.candidate = candidate
       // A repository the run made no commit in is left as its target has it:
@@ -227,10 +238,27 @@ export async function integrate(o: IntegrateOptions): Promise<IntegrationOutcome
   return { state: some ? 'partial' : blocking, steps, error: stop ? `${stop.repo}: ${stop.error}` : undefined }
 }
 
-// One repository, under its target's lock.
+// One repository, under its target's lock. A followed copy (update_from_parent p1) integrates into its home:
+// follow first, combine with the home's head, push there, follow again; a home that moved in between is
+// combined with again (bounded); a home that does not answer leaves the step waiting, nothing pushed anywhere.
 async function integrateOne(o: IntegrateOptions, step: IntegrationStep, dir: string, candidate: string, admin: (repo: string, path: string) => boolean, results: Map<string, string>, message: string, saveAll: () => void): Promise<StepState> {
-  const fetched = await git(dir, ['fetch', '-q', 'origin', `+refs/heads/${step.target}:refs/remotes/origin/${step.target}`], { env: o.env, timeoutMs: 120_000 })
-  if (fetched.code !== 0) { step.state = 'failed'; step.error = `fetching ${step.target} failed: ${fetched.stderr.trim()}`; return step.state }
+  const origin = (await git(dir, ['remote', 'get-url', 'origin'])).stdout.trim()
+  const home = o.home ? await o.home(origin, step.target) : null
+  if (!home) return integrateOnce(o, step, dir, candidate, admin, results, message, saveAll, null)
+  for (let attempt = 1; ; attempt++) {
+    await home.follow().catch(() => null)
+    const state = await integrateOnce(o, step, dir, candidate, admin, results, message, saveAll, home)
+    if (state !== 'attention' || !step.error?.includes('moved while integrating') || attempt >= 3) return state
+  }
+}
+
+async function integrateOnce(o: IntegrateOptions, step: IntegrationStep, dir: string, candidate: string, admin: (repo: string, path: string) => boolean, results: Map<string, string>, message: string, saveAll: () => void, home: HomeRoute | null): Promise<StepState> {
+  const remote = home ? home.url : 'origin', branch = home ? home.branch : step.target, env = home ? { ...o.env, ...home.env } : o.env
+  // shared_remote p1: the remote is named in every failure, so the retry is seen to go to the same target.
+  const url = home ? home.url : (await git(dir, ['remote', 'get-url', 'origin'])).stdout.trim()
+  const where = home ? `the home's ${branch} (${home.url})` : `${step.target} (${url})`
+  const fetched = await git(dir, ['fetch', '-q', '--', remote, `+refs/heads/${branch}:refs/remotes/origin/${step.target}`], { env, timeoutMs: 120_000 })
+  if (fetched.code !== 0) { step.state = 'failed'; step.error = home ? `${HOME_WAIT}: ${home.url} does not answer (${fetched.stderr.trim().split('\n').pop()}); nothing was integrated, it continues when the home answers` : `fetching ${step.target} from ${url} failed (retry integrates at the same target): ${fetched.stderr.trim()}`; return step.state }
   const observed = (await revOf(dir, `refs/remotes/origin/${step.target}`))!
   // A retry: what an earlier try pushed is found on the target, not pushed again.
   if (step.result && await isAncestor(dir, step.result, observed)) { step.pushed = true; step.state = 'done'; step.error = undefined; return step.state }
@@ -254,20 +282,47 @@ async function integrateOne(o: IntegrateOptions, step: IntegrationStep, dir: str
     step.method = 'merge'; result = combined
   }
   step.result = result
+  // fixes/run_selflock: a project.yaml nobody can read does not reach the
+  // target. Every later run, the registry and the project's services read
+  // it there (audioanlys freework/run-005 broke it on its run branch).
+  if (step.repo === '.' && result !== observed) {
+    const problem = await projectProblem(dir, observed, result)
+    if (problem) { step.state = 'attention'; step.error = `the result's project.yaml ${problem}; nothing was pushed to ${step.target}. Repair it on the run branch ${step.branch} (a correction or a recovery of the run), then integrate again`; return step.state }
+  }
   if (o.dryRun) { step.state = 'planned'; return step.state }
   if (result === observed) { step.pushed = true; step.state = 'done'; return step.state }
   step.pushed = false
   saveAll() // the journal names the commit before it can reach the remote
-  const p = await git(dir, ['push', '--porcelain', 'origin', `${result}:refs/heads/${step.target}`], { env: o.env, timeoutMs: 120_000 })
+  const p = await git(dir, ['push', '--porcelain', '--', remote, `${result}:refs/heads/${branch}`], { env, timeoutMs: 120_000 })
   if (p.code !== 0) {
-    step.state = 'attention'
-    step.error = /rejected|non-fast-forward|fetch first/i.test(p.stderr + p.stdout) ? `${step.target} moved while integrating (nothing was forced); retry to combine again: ${(p.stderr.trim() || p.stdout.trim()).split('\n').pop()}` : `pushing ${step.target} failed: ${p.stderr.trim()}`
+    const text = p.stderr + p.stdout
+    const unreachable = /could not resolve|connection refused|timed out|unable to access|Could not read from remote/i.test(text) && !/rejected/i.test(text)
+    step.state = unreachable ? 'failed' : 'attention'
+    step.error = /rejected|non-fast-forward|fetch first/i.test(text) ? `${where} moved while integrating (nothing was forced); retry to combine again: ${(p.stderr.trim() || p.stdout.trim()).split('\n').pop()}`
+      : step.state === 'failed' && home ? `${HOME_WAIT}: pushing to ${home.url} failed (${p.stderr.trim().split('\n').pop()}); it continues when the home answers`
+        : step.state === 'failed' ? `${url} does not answer: pushing ${step.target} failed (${p.stderr.trim().split('\n').pop()}); nothing was integrated there; retry integrates the same result at the same target`
+        : `pushing ${where} failed${home ? ` (credential: ${home.credential})` : ''}: ${p.stderr.trim()}`
     return step.state
   }
   step.pushed = true
   step.state = 'done'
-  await git(dir, ['fetch', '-q', 'origin', `+refs/heads/${step.target}:refs/remotes/origin/${step.target}`], { env: o.env, timeoutMs: 60_000 })
+  await git(dir, ['fetch', '-q', '--', remote, `+refs/heads/${branch}:refs/remotes/origin/${step.target}`], { env, timeoutMs: 60_000 })
+  // The local followed copy moves to what was just pushed.
+  if (home) { const f = await home.follow().catch(e => ({ status: 'failed', detail: (e as Error).message })); if (f.status !== 'equal' && f.status !== 'moved') step.error = `pushed to the home; the local copy did not follow: ${f.detail}` }
   return step.state
+}
+
+// Why the root project.yaml of `result` must not replace the one of
+// `observed`: null when it is unchanged or reads as a project.
+async function projectProblem(dir: string, observed: string, result: string): Promise<string | null> {
+  const blob = async (rev: string) => /^100(?:644|755) blob ([0-9a-f]+)\t/.exec((await git(dir, ['ls-tree', rev, '--', 'project.yaml'])).stdout)?.[1] ?? null
+  const [before, after] = [await blob(observed), await blob(result)]
+  if (before === after) return null
+  if (!after) return 'is removed (or is not a regular file)'
+  const text = await git(dir, ['cat-file', 'blob', after])
+  if (text.code !== 0) return `cannot be read (${text.stderr.trim()})`
+  const parsed = parseProject(text.stdout)
+  return parsed.ok ? null : `cannot be read as a project (${parsed.problem.message})`
 }
 
 // The combined result of a moved target and the candidate, made in a

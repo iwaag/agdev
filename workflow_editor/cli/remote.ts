@@ -19,27 +19,28 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { hostname, tmpdir } from 'node:os'
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { atomicWrite } from '../server/files.ts'
 import { withLock } from '../server/lock.ts'
-import { tarCreate, tarExtract } from '../server/tarball.ts'
 import type { StorageTask } from '../server/exec.ts'
 import { git } from '../server/git.ts'
 import { Gitea, loadGiteaSetting } from '../server/gitea.ts'
 import { publishRun, type RepoStep } from '../server/publish.ts'
 import type { Workspace } from '../server/workspace.ts'
 import { WORKER_LAYOUT, workerTree } from '../server/workers.ts'
-import { runFolder } from '../shared/run.ts'
+import { isFrozenRunFile, runFolder } from '../shared/run.ts'
+import { codeVersion } from '../server/version.ts'
 import type { InputManifestFile } from '../server/shares.ts'
 
 export const WORKER_FILE = 'worker.json'
 const LAUNCH_STALE_MS = 120_000
 const LOG_CHUNK = 4 * 1024 * 1024
 
-interface WorkerConfig { area: string; coordinator: string; worker: string; label: string; token: string; facts: Record<string, string> }
+// `address` (bette_gui p1): this host's own name, reported so views can link to what runs here; the coordinator's workers.json may name another.
+interface WorkerConfig { area: string; coordinator: string; worker: string; label: string; address: string; token: string; facts: Record<string, string> }
 interface Dispatched { path: string; kind: string; initialized: boolean; branch: string | null; target: string | null; base: string | null; head: string | null; url: string | null }
 interface Held { workspace: string; workflow: string; run: string; project: string; tree: string; log: string; shipped: number; pid: number | null; began: string; copy: Dispatched[] }
 interface State { attempts: Record<string, Held>; claim?: { receipt: string; at: string }; offer?: unknown }
@@ -55,11 +56,17 @@ function loadConfig(area: string): WorkerConfig {
   const tokenFile = resolve(area, String(raw.tokenFile ?? 'worker.token'))
   const token = existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : ''
   if (typeof raw.coordinator !== 'string' || typeof raw.worker !== 'string') throw new Failure(`${file} needs "coordinator" (the WFE service URL) and "worker" (this node's id)`)
-  return { area, coordinator: raw.coordinator.replace(/\/?$/, '/'), worker: raw.worker, label: typeof raw.label === 'string' ? raw.label : hostname(), token, facts: (raw.facts ?? {}) as Record<string, string> }
+  return { area, coordinator: raw.coordinator.replace(/\/?$/, '/'), worker: raw.worker, label: typeof raw.label === 'string' ? raw.label : hostname(), address: hostname(), token, facts: (raw.facts ?? {}) as Record<string, string> }
 }
 const copiesRoot = (c: WorkerConfig) => join(c.area, 'copies')
 const logsDir = (c: WorkerConfig) => join(c.area, '.local', 'exec', 'logs')
 const stateFile = (c: WorkerConfig) => join(c.area, '.local', 'worker', 'state.json')
+// The follower's state (double_layer_network p3, `agdevctl worker-host follow`): reported with every
+// heartbeat; while it says `drain` a new release is built and waits for the live attempts, so nothing new is claimed.
+export interface WorkerUpdate { state: 'building' | 'waiting' | 'failed' | 'pinned'; target: string; since: string; checked?: string; drain?: boolean; attempts?: string[]; reason?: string }
+function updateState(c: WorkerConfig): WorkerUpdate | null {
+  try { return JSON.parse(readFileSync(join(c.area, '.local', 'worker', 'update.json'), 'utf8')) as WorkerUpdate } catch { return null }
+}
 async function readState(c: WorkerConfig): Promise<State> {
   try { return JSON.parse(await readFile(stateFile(c), 'utf8')) as State } catch { return { attempts: {} } }
 }
@@ -131,12 +138,21 @@ const runKeyOf = (h: Pick<Held, 'workspace' | 'workflow' | 'run'>) => ({ workspa
 
 // Uploads the files under `paths` that differ from the record copy's (the
 // run's run.json never: it is the coordinator's).
-async function upload(c: WorkerConfig, h: Pick<Held, 'workspace' | 'workflow' | 'run' | 'tree'>, paths: string[]) {
+// A changed frozen file (the run's definition bundle or catalog snapshot) is
+// never sent: the coordinator refuses it, since it would make the record
+// unreadable. An agent's forwarded command fails with the reason; the end of
+// an attempt (`frozen: 'leave'`) sends the rest and leaves the record's copy
+// as it is, so the attempt still ends (double_layer_network p2).
+async function upload(c: WorkerConfig, h: Pick<Held, 'workspace' | 'workflow' | 'run' | 'tree'>, paths: string[], frozen: 'refuse' | 'leave' = 'refuse') {
   const record = `${runFolder(h)}/run.json`
   const mine = await localManifest(h.tree, paths, rel => rel.split(sep).join('/') === record)
   if (!Object.keys(mine).length) return 0
   const theirs = ((await call(c, 'POST', 'manifest', { body: { ...runKeyOf(h), paths } })).json as { files: Record<string, string> }).files
-  const send = Object.keys(mine).filter(f => mine[f] !== theirs[f])
+  const changed = Object.keys(mine).filter(f => mine[f] !== theirs[f])
+  const frozenChanged = changed.filter(f => isFrozenRunFile(h, f))
+  if (frozenChanged.length && frozen === 'refuse') throw new Failure(`refused: your copy changes the run's frozen definition (${frozenChanged.join(', ')}). These files are fixed when the run is created and checked by hash; restore them (git checkout -- <file>) and change the workflow with wfe run adjust instead`)
+  if (frozenChanged.length) process.stderr.write(`wfe: not sent, the run's frozen files changed in this copy: ${frozenChanged.join(', ')}; the record keeps its own\n`)
+  const send = changed.filter(f => !frozenChanged.includes(f))
   if (!send.length) return 0
   const t = await run('tar', ['-cf', '-', ...send], h.tree)
   if (t.code !== 0) throw new Failure(`tar failed: ${t.stderr.trim()}`)
@@ -175,8 +191,22 @@ async function shipLog(c: WorkerConfig, id: string, h: Held): Promise<number> {
 
 async function gitEnv(c: WorkerConfig): Promise<Record<string, string>> {
   const file = join(c.area, 'gitea.json')
-  if (!existsSync(file)) return { GIT_TERMINAL_PROMPT: '0' }
-  return new Gitea(await loadGiteaSetting(file)).gitEnv()
+  const env = existsSync(file) ? await new Gitea(await loadGiteaSetting(file)).gitEnv() : { GIT_TERMINAL_PROMPT: '0' }
+  return { ...env, ...await identityEnv(c) }
+}
+// A host whose user has no Git identity commits checkpoints as the worker
+// (a fresh worker host could not publish at all: "Author identity unknown",
+// double_layer_network p2). A configured identity is used as it is.
+let identity: Record<string, string> | null = null
+async function identityEnv(c: WorkerConfig): Promise<Record<string, string>> {
+  if (identity) return identity
+  const has = async (k: string) => (await git(c.area, ['config', '--get', k])).stdout.trim() !== ''
+  const name = await has('user.name'), email = await has('user.email')
+  identity = {
+    ...(name ? {} : { GIT_AUTHOR_NAME: `agdev worker ${c.worker}`, GIT_COMMITTER_NAME: `agdev worker ${c.worker}` }),
+    ...(email ? {} : { GIT_AUTHOR_EMAIL: `${c.worker}@agdev-worker.invalid`, GIT_COMMITTER_EMAIL: `${c.worker}@agdev-worker.invalid` }),
+  }
+  return identity
 }
 const depth = (p: string) => (p === '.' ? 0 : p.split('/').length)
 async function must(dir: string, args: string[], env: Record<string, string>, what: string, timeoutMs = 600_000) {
@@ -304,11 +334,13 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
       // changed under a lock, so several wfe processes may run at once).
       const lane = opt(p, 'lane')
       if (lane && lane !== 'default') throw new Failure(`${c.worker} is a remote worker; extra lanes ("${lane}") are served on the coordinator's host only (docs/workers.md, "Lanes")`)
+      const update = updateState(c)
+      if (update?.drain) return { idle: `switching to release ${update.target.slice(0, 12)} once ${update.attempts?.length ? update.attempts.join(', ') : 'the live attempts'} end; claiming nothing new` }
       const profiles = opt(p, 'profiles-json'), sessions = opt(p, 'sessions-json'), contract = opt(p, 'contract')
       const m = contract ? /^([^=]+)=([0-9a-f]{64})$/.exec(contract) : null
       const offer = { ...(profiles ? { profiles: JSON.parse(profiles) } : {}), ...(sessions ? { sessions: JSON.parse(sessions) } : {}), ...(m ? { contract: { name: m[1], sha256: m[2] } } : {}) }
       const receipt = await mutateState(c, st => { st.offer = offer; st.claim ??= { receipt: randomUUID(), at: new Date().toISOString() }; return st.claim.receipt })
-      const answer = (await call(c, 'POST', 'claim', { body: { backend: opt(p, 'backend') ?? null, offer, receipt, facts: { label: c.label, root: copiesRoot(c), layout: WORKER_LAYOUT, host: c.facts } } })).json as Record<string, unknown>
+      const answer = (await call(c, 'POST', 'claim', { body: { backend: opt(p, 'backend') ?? null, offer, receipt, facts: { label: c.label, root: copiesRoot(c), address: c.address, servicesRoot: join(c.area, 'services'), layout: WORKER_LAYOUT, host: c.facts } } })).json as Record<string, unknown>
       await mutateState(c, st => { delete st.claim })
       if ('idle' in answer) return answer
       const attempt = answer.attempt as { id: string; log: string | null }
@@ -316,9 +348,7 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
       const ws = (answer.workspace as { id: string; project: string })
       const h: Held = { workspace: ws.id, workflow: ref.workflow, run: ref.run, project: ws.project, tree: workerTree(copiesRoot(c), ws.id, ref), log: join(logsDir(c), `${attempt.id}.jsonl`), shipped: 0, pid: null, began: new Date().toISOString(), copy: (answer.copy ?? []) as Dispatched[] }
       try {
-        const made = !existsSync(join(h.tree, '.git'))
         await materialize(c, h.tree, h.copy)
-        if (made) await restoreWorkerFiles(c, h)
         await download(c, h, [runFolder(ref)])
         await stageInputs(c, h)
         await overlay(c, ws.project, h.tree)
@@ -341,7 +371,7 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
     }
     case 'finished': {
       const code = opt(p, 'exit-code') !== undefined ? Number(opt(p, 'exit-code')) : null
-      return finish(c, s, arg, { code, signal: opt(p, 'signal') ?? null, lost: p.flags.has('lost'), interrupted: opt(p, 'interrupted'), attached: opt(p, 'attached') })
+      return finish(c, s, arg, { code, signal: opt(p, 'signal') ?? null, lost: p.flags.has('lost'), interrupted: opt(p, 'interrupted'), attached: opt(p, 'attached'), kind: opt(p, 'kind') })
     }
     case 'session': return (await call(c, 'POST', 'session', { body: { attempt: arg, ...(opt(p, 'attached') ? { attached: opt(p, 'attached') } : { missing: opt(p, 'detail') ?? '' }) } })).json
     case 'context': return (await call(c, 'POST', 'context', { body: { attempt: arg, delivered: p.flags.has('delivered'), detail: opt(p, 'detail') } })).json
@@ -351,7 +381,7 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
       // --facts-json (improve_wfrun p4): the executor's measured load joins this host's facts.
       let extra: Record<string, unknown> = {}
       try { extra = JSON.parse(opt(p, 'facts-json') ?? '{}') as Record<string, unknown> } catch { extra = {} }
-      const beat = await call(c, 'POST', 'heartbeat', { body: { pid: Number(opt(p, 'pid')) || process.pid, detail: opt(p, 'detail') ?? '', offer: s.offer, facts: { label: c.label, root: copiesRoot(c), layout: WORKER_LAYOUT, host: c.facts, ...extra } } })
+      const beat = await call(c, 'POST', 'heartbeat', { body: { pid: Number(opt(p, 'pid')) || process.pid, detail: opt(p, 'detail') ?? '', offer: s.offer, facts: { label: c.label, root: copiesRoot(c), address: c.address, servicesRoot: join(c.area, 'services'), layout: WORKER_LAYOUT, host: c.facts, release: codeVersion().release?.agdevworld ?? null, update: updateState(c), ...extra } } })
       // Logs are shipped outside the lock (it can take a while); each offset
       // is then recorded against the state as it is now.
       for (const [id, h] of Object.entries(s.attempts)) {
@@ -361,6 +391,21 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
       if ((beat.json as { storageTasks?: number }).storageTasks) startStorageTick(c)
       return { ok: true }
     }
+    // Project services (fixes/project-services, docs/services.md): this
+    // node asks what it should run, brings its services there and says what it left.
+    case 'services': {
+      const { reconcileServices } = await import('../server/serviceHost.ts')
+      // `env`: the cluster's service environment (save_load p2); a coordinator of an older release sends none.
+      // `trials` (service_needs p2): the tried services this node holds; each is marked and run beside the live ones.
+      const { services: live, trials, env: clusterEnv, secrets } = (await call(c, 'GET', 'services')).json as { services: import('../shared/services.ts').DesiredService[]; trials?: import('../shared/services.ts').DesiredService[]; env?: Record<string, string>; secrets?: Record<string, Record<string, string>> }
+      const wanted = [...live.filter(d => !d.trial), ...(trials ?? []).filter(d => d.trial)]
+      const file = join(c.area, 'gitea.json')
+      const own = existsSync(file) ? new Gitea(await loadGiteaSetting(file)) : null
+      const lines: string[] = []
+      const services = await reconcileServices(wanted, { root: join(c.area, 'services'), gitEnv: () => gitEnv(c), urlOf: d => own ? own.cloneUrl(d.repository.owner, d.repository.name) : d.repository.url, env: clusterEnv ?? {}, secrets: secrets ?? {}, log: m => lines.push(m) })
+      await call(c, 'POST', 'services', { body: { services } })
+      return { ok: true, services, log: lines }
+    }
     case 'reconcile': return { ok: true, notes: await reconcile(c, s, p.opts.get('holding') ?? []) }
     case 'adopt': {
       const due = (await call(c, 'GET', 'due')).json as { attempts: { id: string; pid: number | null; state: string; lane?: string | null }[] }
@@ -368,10 +413,10 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
     }
     case 'status': case 'workers': return (await fetch(new URL('api/workers', c.coordinator)).then(r => r.json()))
   }
-  throw new Failure('wfe exec claim|started|session|context|finished|stops|heartbeat|reconcile|adopt|status (on a worker)')
+  throw new Failure('wfe exec claim|started|session|context|finished|stops|heartbeat|reconcile|adopt|services|status (on a worker)')
 }
 
-// ---- this worker's copies in a run's lifecycle (improve_wfrun p2, docs/storage.md) ------------
+// ---- this worker's copies of deleted runs (fixes/longtask_board p3, docs/storage.md) ------------
 
 // Work the heartbeat must not wait for: one process at a time (its lock), started
 // when the coordinator says tasks are due.
@@ -384,92 +429,28 @@ function startStorageTick(c: WorkerConfig) {
   p.unref()
 }
 
-// One pass over the tasks. A copy with an open attempt here is refused; a copy
-// that is gone is `absent`. Committed work the coordinator cannot have (local
-// commits, branches or tags no remote has) travels as bundle files in the archive.
+// One pass over the tasks: each removes this worker's copy of a deleted run. A
+// copy with an open attempt here is refused (the task stays and is tried again);
+// a task of another action (an older release's) is reported and touches nothing.
 async function storageTick(c: WorkerConfig, s: State): Promise<unknown> {
   const { tasks } = (await call(c, 'GET', 'storage-tasks')).json as { tasks: StorageTask[] }
   const done: string[] = []
   for (const t of tasks) {
-    const body = { workspace: t.workspace, workflow: t.workflow, run: t.run, generation: t.generation }
+    const body = { workspace: t.workspace, workflow: t.workflow, run: t.run }
     const tree = workerTree(copiesRoot(c), t.workspace, t)
     try {
       if (Object.values(s.attempts).some(h => h.workspace === t.workspace && h.workflow === t.workflow && h.run === t.run)) {
         await call(c, 'POST', 'storage-report', { body: { ...body, state: 'refused', detail: 'an attempt of this run is open here' } })
-      } else if (t.action === 'remove') {
+      } else if (t.action !== 'remove') {
+        await call(c, 'POST', 'storage-report', { body: { ...body, state: 'ignored', detail: `unknown action ${t.action}` } })
+      } else {
         await rm(dirname(tree), { recursive: true, force: true })
         await call(c, 'POST', 'storage-report', { body: { ...body, state: 'removed' } })
-      } else if (!existsSync(join(tree, '.git'))) {
-        await call(c, 'POST', 'storage-report', { body: { ...body, state: 'absent', detail: 'this worker holds no copy of the run' } })
-      } else {
-        const a = await archiveWorkerCopy(tree, t)
-        if (a.file) await call(c, 'PUT', 'storage-archive', { rawFile: a.file, query: { ...runKeyOf(t), generation: String(t.generation) } })
-        await call(c, 'POST', 'storage-report', { body: { ...body, state: 'archived', files: a.files, treeBytes: a.treeBytes, archive: a.file ? { sha256: a.sha256!, bytes: a.bytes } : null } })
-        if (a.file) await rm(dirname(a.file), { recursive: true, force: true })
       }
       done.push(`${t.action} ${t.workflow}/${t.run}`)
     } catch (e) { done.push(`${t.action} ${t.workflow}/${t.run} failed: ${(e as Error).message}`) }
   }
   return { ok: true, done }
-}
-
-// The worker-only bytes of a copy: everything Git would not bring back, and the
-// commits no remote has as bundles. Its run folder is the coordinator's.
-async function archiveWorkerCopy(tree: string, t: StorageTask) {
-  const entries: string[] = []
-  const repos = (await git(tree, ['submodule', 'status', '--recursive'])).stdout.split('\n').map(l => /^[ +U][0-9a-f]+ (\S+)/.exec(l)?.[1]).filter((x): x is string => !!x)
-  const own = runFolder(t)
-  const tmp = await mkdtemp(join(tmpdir(), 'wfe-storage-'))
-  const walk = async (rel: string) => {
-    const st = await lstat(join(tree, rel)).catch(() => null)
-    if (!st) return
-    if (st.isDirectory() && !st.isSymbolicLink()) {
-      const names = (await readdir(join(tree, rel))).filter(n => !repos.includes(`${rel}/${n}`))
-      if (!names.length) entries.push(rel)
-      for (const n of names) await walk(`${rel}/${n}`)
-    } else if (st.isFile() || st.isSymbolicLink()) entries.push(rel)
-    else throw new Failure(`${rel}: neither a file, a folder nor a symbolic link`)
-  }
-  for (const repo of ['.', ...repos]) {
-    const dir = repo === '.' ? tree : join(tree, repo)
-    const prefix = repo === '.' ? '' : `${repo}/`
-    const st = await git(dir, ['status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=normal', '--ignore-submodules=dirty'], { timeoutMs: 600_000 })
-    if (st.code !== 0) throw new Failure(`${repo}: ${st.stderr.trim()}`)
-    const parts = st.stdout.split('\0')
-    for (let i = 0; i < parts.length; i++) {
-      const e = parts[i]
-      if (e.length < 4) continue
-      if (e[0] === 'R' || e[0] === 'C') i++
-      const full = `${prefix}${e.slice(3)}`.replace(/\/+$/, '')
-      if (full === own || full.startsWith(`${own}/`) || repos.includes(full) || e.slice(0, 2).includes('D')) continue
-      await walk(full)
-    }
-    const count = await git(dir, ['rev-list', '--count', '--branches', '--tags', '--not', '--remotes'])
-    if (count.stdout.trim() !== '0' && count.code === 0) {
-      const name = `.local/wfe-worker-bundles/${repo === '.' ? 'root' : repo.replace(/[^A-Za-z0-9_.-]+/g, '_')}.bundle`
-      await mkdir(dirname(join(tree, name)), { recursive: true })
-      const b = await git(dir, ['bundle', 'create', '-q', join(tree, name), '--branches', '--tags', '--not', '--remotes'], { timeoutMs: 3_600_000 })
-      if (b.code !== 0) throw new Failure(`${repo}: its unpublished commits cannot be bundled: ${b.stderr.trim()}`)
-      if (!entries.includes(name)) entries.push(name)
-    }
-  }
-  const treeBytes = await new Promise<number | null>(res => { const d = spawn('du', ['-sk', tree], { stdio: ['ignore', 'pipe', 'ignore'] }); let o = ''; d.stdout.on('data', x => { o += x }); d.on('close', code => res(code === 0 ? Number(o.split(/\s/)[0]) * 1024 : null)); d.on('error', () => res(null)) })
-  if (!entries.length) { await rm(tmp, { recursive: true, force: true }); return { file: null, files: 0, treeBytes, sha256: null, bytes: 0 } }
-  const file = join(tmp, 'files.tgz')
-  await tarCreate(file, tree, [...new Set(entries)])
-  const check = join(tmp, 'check')
-  await tarExtract(file, check)
-  for (const e of new Set(entries)) if (!(await lstat(join(check, e)).catch(() => null))) throw new Failure(`the archive lacks ${e}`)
-  await rm(check, { recursive: true, force: true })
-  return { file, files: new Set(entries).size, treeBytes, sha256: await sha256File(file), bytes: (await stat(file)).size }
-}
-
-// A copy this worker made anew for a restored run gets back what only it had.
-async function restoreWorkerFiles(c: WorkerConfig, h: Pick<Held, 'workspace' | 'workflow' | 'run' | 'tree'>) {
-  const r = await call(c, 'GET', 'storage-archive', { query: { ...runKeyOf(h) } })
-  if (r.status === 204 || !r.bytes?.length) return
-  const tmp = await mkdtemp(join(tmpdir(), 'wfe-storage-'))
-  try { await writeFile(join(tmp, 'files.tgz'), r.bytes); await tarExtract(join(tmp, 'files.tgz'), h.tree) } finally { await rm(tmp, { recursive: true, force: true }) }
 }
 
 // What this worker holds of an attempt it has no bookkeeping for (its state
@@ -492,12 +473,12 @@ async function heldFrom(c: WorkerConfig, a: { id: string; workspace: string; wor
 // report, then the checkpoint the worker publishes from its copy. Without a
 // copy here there is nothing of this host to publish, and the checkpoint
 // says so.
-async function finish(c: WorkerConfig, s: State, id: string, exit: { code: number | null; signal: string | null; lost?: boolean; interrupted?: string; attached?: string }) {
+async function finish(c: WorkerConfig, s: State, id: string, exit: { code: number | null; signal: string | null; lost?: boolean; interrupted?: string; attached?: string; kind?: string }) {
   const h = s.attempts[id]
   if (h) {
     const at = await shipLog(c, id, h).catch(() => null)
     if (at !== null) await mutateState(c, st => { if (st.attempts[id]) st.attempts[id].shipped = Math.max(st.attempts[id].shipped, at) })
-    await upload(c, h, [runFolder(h)])
+    await upload(c, h, [runFolder(h)], 'leave')
   }
   const r = (await call(c, 'POST', 'finished', { body: { attempt: id, ...exit } })).json as { outcome: string; checkpoint: { id: number; mode: string; state: string } | null; resumeJob: unknown }
   let checkpoint = r.checkpoint
@@ -633,6 +614,7 @@ export async function remoteMain(argv: string[], local: (argv: string[]) => Prom
       console.log(JSON.stringify({ worker: c.worker, coordinator: c.coordinator, area, copies: copiesRoot(c), attempts: s.attempts }, null, 2))
       return 0
     }
+    if (cmd === 'services' && sub === 'secret') throw new Failure('wfe services secret is for the owner on the coordinator\'s host: a secret is not set or listed from a worker')
     return await forward(c, argv)
   } catch (e) {
     if (e instanceof Failure) {

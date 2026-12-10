@@ -63,7 +63,7 @@ new one is refused. A copy that does not verify is never switched to; the regist
 naming the source.
 
 Linked worktrees of the source (`git worktree`) are reported and stay with the source.
-Runs live inside their workspace (`.agdev/runs`, `.agdev/retention`) and nothing
+Runs live inside their workspace (`.agdev/runs`) and nothing
 names a run copy by absolute path, so they move with it. Run records, messages and reports
 are history and are not rewritten.
 

@@ -68,6 +68,42 @@ edges:
   not a discussion activity.
 - The node catalog's `human-review` template makes one; `wfe nodes
   instantiate human-review --run <run> --after <node>` adds it to a run.
+- **No agent starts, waits on or completes a review node.** `node.start`,
+  `node.wait` and `node.complete` on one are refused (`review-node`) for new
+  entries; records written before replay as they were. Only `review.prepare`
+  opens it and only the round (approval with cleanup, or requested changes)
+  ends it. A request from another agent does not change who reviews: the
+  round waits for the person (the installation's one person: `onBehalfOf` or the named reviewer,
+  recorded as that person whatever the spelling, [conversations.md](conversations.md#the-person-expo-p1-ex3)), never
+  for the requesting agent. (double_layer_network: two runs had their agents
+  complete the review node themselves and hand it to the requesting agent,
+  so the person saw a finished review they never wrote.)
+- **Unprepared is not the person's move.** Until `wfe review prepare`
+  records a round, the person has nothing to start. An attempt that ends
+  with only unprepared review nodes ready is held `interrupted`, cause
+  `review-unprepared`, and the executor resumes it once per review node
+  with the steps. Prepare names at least one presentation, and a
+  presentation is registered only from a running node, so completing the
+  node that makes a review ready while the run has no presentation answers
+  with the `review-unpresented` reminder: register while that node runs.
+  (particlelives/freework/run-016: present launched a native app and
+  completed with nothing registered; two attempts ended without a round, a
+  recovery took it for the person's review, and the person was told the run
+  waited for a resume.)
+- **Agent review first (recommended).** The agent's own check is a node of
+  its own, right before the human review: the catalog's `agent-review`
+  example (a `do` node) opens each presentation the way the person will,
+  compares it with the request and expectations, fixes what it can and
+  records what it could not judge. Graph: `… → present → agent-review →
+  human-review → cleanup`. It never replaces the human review.
+
+## A routine review in a long task's cycle (situation_aware_workflow p1)
+
+A review node marked `conditional` / `condition: routine-review` is evaluated by WFE once, when it
+becomes ready (`review.condition`): in an ordinary cycle whose accepted manifest delegates the cycle's
+review it is **skipped** — completed with the reason and evidence, no round, no person's decision,
+no authority — and `review.prepare` on it is refused (`review-skipped`); otherwise it is **required**
+and the round below applies. [cycles.md](cycles.md).
 
 ## A round
 
@@ -133,6 +169,33 @@ correction. The rejected round stays in the record with its evidence; the
 next round names it as `previous` and is reviewed on its own, with new
 frozen subjects: an old approval never covers it.
 
+**Feedback given as an instruction** (agdev_philosophy p7). The person
+often answers a presentation by speaking about the work in the
+conversation instead of opening the review: an instruction that reaches the
+run (directly, or relayed by a delegating run's agent with `wfe delegate
+instruct --because instruction:<i>`) while a round is still undecided. Its
+round's subjects are frozen, so rework presented afterwards is only *newer
+material* beside it, and nobody would bring it to the person. The receiving
+agent therefore decides the round first with those words (recorded as the
+person's decision, `relayed.by` the agent): their acceptance with `wfe
+review approve <run> <rv> --because instruction:<i>` — recorded without a
+Start review while the round is `awaiting` or `start-failed`, since they saw
+the work and said so — or their feedback with `wfe review request-changes
+<run> <rv> --feedback … --because instruction:<i>`, after which the
+continuation above makes the new round. An `incorporate` ack of an
+instruction that arrived after an undecided round was prepared is refused
+(`review-undecided`) until the round is decided, unless the ack says why the
+instruction does not concern it (`--not-review <why>`, kept as
+`ack.notReview`). Asking about it (`clarify`) or sending it to a new run
+needs neither.
+(Why: particlelives/freework/run-019 rv1, 2026-11-23: the person's #705
+reached the child as an instruction during rv1; the child redid the work,
+presented p2 and ended; rv1 still waited on p1, the parent on the child.)
+(ex2: particlelives/freework/run-023 rv1, the same day: the person's
+"合格" (#749) reached the child as an instruction; only requested changes
+were offered, an agent's approval needed a Start review, so the child did
+the follow-up work without deciding the round and rv1 kept waiting.)
+
 ## After approval (p17 ex1)
 
 Why: conversation `20261025-013759-jz8ebz`. gimmickimg/freework/run-013
@@ -172,7 +235,7 @@ completes an approved round, the review node completes; the entry records
   owns the work from then on, with the ordinary rules (it is held
   `left-ready` if it ends leaving it).
 
-The executor (`afterRelease`) queues one ordinary `resume` for it, receipt
+The executor (`ExecStore.continue`, its `release` input) queues one ordinary `resume` for it, receipt
 `review-approved:<ws>/<round uid>@<seq>` (the uid carries the run's
 creation, the seq the completing entry). One rule decides for all three
 deliveries:
@@ -241,10 +304,43 @@ decided.
 
 Error codes: `review-unknown`, `review-open`, `review-subjects`,
 `review-state`, `review-starting`, `review-stale`, `review-closed`,
-`review-unavailable`, `review-superseded`, `review-agent`.
+`review-unavailable`, `review-superseded`, `review-agent`, `review-undecided`.
 
-## Reviews and retirement (improve_wfrun p2)
+## Reviews and deletion (fixes/longtask_board p3)
 
-A review round that is not settled, and a presentation still available, keep the run's working copy ([storage.md](storage.md)
-*Retirement*). History does not: a settled review stays in the durable record, and an old presentation's files are in the run's folder.
+An open review round, and a presentation still available, keep a finished run from deletion ([storage.md](storage.md)
+*Lifetime*). A settled review does not: it stays in the run's record, which outlives the folder on the default branch.
+
+## Looked over together (expo p2)
+
+A weaker fact than a review, kept apart from it: **the person looked over the
+results of several finished runs together, on some occasion, without
+assessing each one.** An expo closed by the person is one such occasion; a
+demo day, a weekly read-through or a hand-over are others. The core does not
+know what an expo is: the occasion is a free label.
+
+| | |
+| --- | --- |
+| Record | `run.json` `lookedOver[]`: `{by, at, seq, occasion: {label, ref?}, via, service?, receipt?, relayed?}`, operation `run.look-over` |
+| Who | the installation's person only. From a page or a project service (no attempt) it is recorded as the person, the service kept as `service`. From an executing attempt it is refused unless it relays the person's own words of **the attempt's own run** (`--because instruction:<i>` or `answer:<q>`); then `by` is the person and `relayed: {by, run, because}` the agent |
+| Allowed on | a completed run; a cancelled or unfinished run is skipped with the reason |
+| What it is not | not written into `reviews` or `decisions`; not an approval, not an acceptance of a delegated result, not permission to integrate. It changes no node, wakes nothing and queues nothing |
+| One call, many runs | `POST api/look-over {runs: ["<project>/<workflow>/<run>", …], occasion: {label, ref?}, via?, receipt?}` or `wfe run look-over <file|-> --occasion <label> [--ref …] [--receipt …]`. Each run is written under its own lock; the same receipt records nothing twice (`already`); the answer says per run `recorded`, `already` or `skipped` with why. One run that cannot be recorded does not fail the others. The generic `runs/<wf>/<run>/ops` route does not take it |
+
+**The level** of a finished run is derived when it is read, never stored:
+`reviewed` (a round a person approved) > `looked-over` > `none`. A synthetic
+check (`--synthetic`) is not a person's review: the run counts as `none` and
+is shown as "a synthetic check only". It is in WFE's run list (個別レビュー済み /
+まとめて確認済み / 未確認) and run view, in `wfe run list` and `--json`
+(`level`, `levelOf`), and in the listing across projects:
+
+```
+wfe runs finished --since <date> [--level none|looked-over|reviewed] [--project <id>] [--plumbing]
+GET api/runs/finished?since=<date>&level=none&project=<id>
+```
+
+which answers every completed run that ended since the date, with its level
+and, when looked over, on which occasion. Coordination's own runs are left out
+unless asked. An agent asked to "prefer what I have not looked at yet" reads
+this instead of every run.
 

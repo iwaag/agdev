@@ -17,8 +17,6 @@ import { createReadStream, existsSync } from 'node:fs'
 import { mkdir, open, readFile, readdir, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join, normalize, sep } from 'node:path'
-import { pipeline } from 'node:stream/promises'
-import { receiveWorkerArchive, workerArchiveFile, workerStorageReport, type WorkerReport } from './retention.ts'
 import { fileURLToPath } from 'node:url'
 import type { ExecStore, HostOffer, WorkerFacts } from './exec.ts'
 import type { RepoStep } from './publish.ts'
@@ -26,7 +24,8 @@ import { readRun, RUN_FILE, runDir } from './runs.ts'
 import { treeSpace } from './runspace.ts'
 import { loadRegistry, observe } from './registry.ts'
 import { RequestError, Workspace } from './workspace.ts'
-import type { RunRef } from '../shared/run.ts'
+import { thePerson } from './person.ts'
+import { isFrozenRunFile, type RunRef } from '../shared/run.ts'
 
 const WFE_CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'wfe.ts')
 const MAX_JSON = 8 * 1024 * 1024
@@ -60,19 +59,13 @@ async function authorize(cfg: WorkerRouteConfig, req: IncomingMessage, worker: s
   if (!want || a.length !== b.length || !timingSafeEqual(a, b)) throw new RequestError(401, `not authorized as worker "${worker}"`)
 }
 
-async function lifecycleWorkspace(cfg: WorkerRouteConfig, workspace: string): Promise<Workspace> {
-  const reg = (await loadRegistry(cfg.registryFile)).workspaces.find(w => w.id === workspace)
-  if (!reg) throw new RequestError(404, `workspace "${workspace}" is not registered`)
-  return new Workspace(reg)
-}
-
 // The record copy of a run assigned to this worker; refused for any other run.
 async function runOfWorker(cfg: WorkerRouteConfig, worker: string, workspace: string, ref: RunRef): Promise<{ ws: Workspace; tree: string; record: string | null }> {
   const reg = (await loadRegistry(cfg.registryFile)).workspaces.find(w => w.id === workspace)
   if (!reg) throw new RequestError(404, `workspace "${workspace}" is not registered`)
   if (!(await observe(reg)).available) throw new RequestError(409, `workspace "${workspace}" is not available`)
   const ws = new Workspace(reg)
-  const space = await treeSpace(ws, ref) // a retired run takes no files: a delayed upload cannot resurrect it
+  const space = await treeSpace(ws, ref) // a run without its tree takes no files: a delayed upload cannot resurrect it
   if (!space.copyOf) throw new RequestError(409, `run ${ref.workflow}/${ref.run} has no record copy`)
   const rec = (await readRun(space, ref)).record
   if (!rec) throw new RequestError(409, `run ${ref.workflow}/${ref.run} cannot be read`)
@@ -139,6 +132,14 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
     if (method === 'GET') return send(res, 200, { workers: x.workersState() })
     throw new RequestError(404, 'no route')
   }
+  // worker_gate p1 (docs/workers.md *Accepting new runs*): a person opens or closes a remote worker to new
+  // runs from the pages. No token, like the person's other writes from a browser; `by` defaults to the person.
+  if (action === 'gate' && method === 'POST') {
+    const b = await json(req)
+    if (typeof b.accepting !== 'boolean') throw new RequestError(400, 'accepting (true or false) is required')
+    const by = typeof b.by === 'string' && b.by.trim() ? b.by.trim() : thePerson() ?? 'person'
+    return send(res, 200, { worker: x.setGate(worker, b.accepting, by, typeof b.reason === 'string' && b.reason.trim() ? b.reason.trim() : null) })
+  }
   await authorize(cfg, req, worker)
   const q = url.searchParams
   switch (`${method} ${action}`) {
@@ -147,31 +148,15 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
       x.heartbeat(worker, Number(b.pid) || 0, typeof b.detail === 'string' ? b.detail : '', { offer: b.offer as HostOffer | undefined, facts: b.facts as WorkerFacts | undefined })
       return send(res, 200, { ok: true, storageTasks: (await x.storageTasks(worker)).length })
     }
-    // A worker's own copies in a run's lifecycle (improve_wfrun p2, docs/storage.md).
+    // A worker's copies of deleted runs (fixes/longtask_board p3, docs/storage.md *Lifetime*):
+    // its tasks, and its report, which closes the task unless the removal was refused.
     case 'GET storage-tasks': return send(res, 200, { tasks: await x.storageTasks(worker) })
-    case 'PUT storage-archive': {
-      const { workspace, ref } = refOf(q)
-      await receiveWorkerArchive(await lifecycleWorkspace(cfg, workspace), ref, worker, Number(q.get('generation')), req as never)
-      return send(res, 200, { ok: true })
-    }
-    case 'GET storage-archive': {
-      const { workspace, ref } = refOf(q)
-      const file = workerArchiveFile(await lifecycleWorkspace(cfg, workspace), ref, worker)
-      const st = await stat(file).catch(() => null)
-      if (!st) { res.writeHead(204); res.end(); return }
-      res.writeHead(200, { 'content-type': 'application/gzip', 'content-length': st.size, 'cache-control': 'no-store' })
-      await pipeline(createReadStream(file), res)
-      return
-    }
     case 'POST storage-report': {
       const b = await json(req)
       const { workspace, ref } = refOf(b)
-      const r = await workerStorageReport(await lifecycleWorkspace(cfg, workspace), ref, worker, b as unknown as WorkerReport)
-      // A stale report is answered and its task forgotten: the current one has its own.
-      const tasks = await x.storageTasks(worker)
-      const t = tasks.find(k => k.workspace === workspace && k.workflow === ref.workflow && k.run === ref.run)
-      if (t && t.generation <= Number(b.generation)) await x.storageTaskDone(worker, t)
-      return send(res, 200, r)
+      const t = (await x.storageTasks(worker)).find(k => k.workspace === workspace && k.workflow === ref.workflow && k.run === ref.run)
+      if (t && b.state !== 'refused') await x.storageTaskDone(worker, t)
+      return send(res, 200, { accepted: true })
     }
     case 'POST claim': {
       const b = await json(req)
@@ -180,7 +165,7 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
     case 'POST started': { const b = await json(req); x.started(str(b.attempt, 'attempt'), Number(b.pid), worker); return send(res, 200, { ok: true }) }
     case 'POST finished': {
       const b = await json(req)
-      const r = await x.finished(str(b.attempt, 'attempt'), { code: typeof b.code === 'number' ? b.code : null, signal: typeof b.signal === 'string' ? b.signal : null, lost: b.lost === true, interrupted: typeof b.interrupted === 'string' ? b.interrupted : undefined, attached: typeof b.attached === 'string' ? b.attached : undefined }, worker)
+      const r = await x.finished(str(b.attempt, 'attempt'), { code: typeof b.code === 'number' ? b.code : null, signal: typeof b.signal === 'string' ? b.signal : null, lost: b.lost === true, interrupted: typeof b.interrupted === 'string' ? b.interrupted : undefined, attached: typeof b.attached === 'string' ? b.attached : undefined, kind: typeof b.kind === 'string' ? b.kind : undefined }, worker)
       return send(res, 200, { ok: true, ...r })
     }
     case 'POST session': {
@@ -191,8 +176,22 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
       const b = await json(req)
       return send(res, 200, { ok: true, ...await x.contextDelivery(str(b.attempt, 'attempt'), { delivered: b.delivered === true, detail: typeof b.detail === 'string' ? b.detail : undefined }, worker) })
     }
+    // Project services (fixes/project-services, docs/services.md): what this
+    // node should run, and what its pass left.
+    // `secrets` (service_needs p1): the values of this worker's own services' declared secrets, and of no other node's.
+    // `trials` (service_needs p2): the tried services this worker holds, apart from `services`: a worker of an older release
+    // ignores them (taken for live services, it would move the live one to a run's commit).
+    case 'GET services': { const m = await import('./services.ts'); const services = await m.desiredFor(cfg.area, worker), trials = await m.trialsFor(cfg.area, worker); return send(res, 200, { services, trials, env: await m.serviceEnv(cfg.area), secrets: await m.secretsFor(cfg.area, [...services, ...trials]) }) }
+    case 'POST services': {
+      const b = await json(req)
+      x.reportServices(worker, Array.isArray(b.services) ? b.services as import('../shared/services.ts').ServiceReport[] : [])
+      return send(res, 200, { ok: true })
+    }
     case 'GET stops': return send(res, 200, x.stopsDue(worker).map(a => ({ id: a.id, pid: a.pid, run: `${a.workflow}/${a.run}`, workspace: a.workspace, requested: a.stop_requested })))
     case 'GET due': return send(res, 200, x.workerDue(worker))
+    // idle_cost_watch p3: the executor's cheap check before a claim. `queued: false` lets it skip one ordinary claim;
+    // the claim itself stays authoritative (placement, admission, holds, drain, receipts).
+    case 'GET queued': return send(res, 200, { queued: x.anyQueued() })
     case 'POST checkpoint': {
       const b = await json(req)
       return send(res, 200, await x.workerCheckpoint(Number(b.id), worker, { state: b.state as never, steps: (b.steps ?? []) as RepoStep[], error: typeof b.error === 'string' ? b.error : undefined }))
@@ -230,6 +229,16 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
       const record = `${runDir(ref)}/${RUN_FILE}`
       const names = list.stdout.toString('utf8').split('\n').filter(Boolean)
       for (const n of names) { confined(tree, n.replace(/\/$/, '') || '.'); if (normalize(n) === normalize(record)) throw new RequestError(400, `${record} is the coordinator's record; it is never uploaded`) }
+      // The run's frozen files are checked by hash on every read: an upload
+      // that changes one would make the record unreadable, so it is refused
+      // whole, with the files named (double_layer_network p2).
+      const changed: string[] = []
+      for (const n of names.filter(n => !n.endsWith('/') && isFrozenRunFile(ref, n))) {
+        const mine = await tar(['-xOf', '-', n], tree, data)
+        const here = await readFile(join(tree, n)).catch(() => null)
+        if (mine.code !== 0 || !here || !here.equals(mine.stdout)) changed.push(n)
+      }
+      if (changed.length) throw new RequestError(409, `refused: the upload changes the run's frozen definition (${changed.join(', ')}). These files are fixed when the run is created and checked by hash; restore them in your copy (git checkout or the record's copy) and change the workflow with wfe run adjust instead`, { frozen: changed })
       // -P: the run folder is a link to the durable record (improve_wfrun p2),
       // which a macOS tar otherwise refuses to extract through; every name was
       // confined above.
@@ -261,6 +270,9 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
         if (v && typeof v === 'object' && typeof (v as { tree?: unknown }).tree === 'string') return { tree: String((v as { tree: string }).tree) }
         throw new RequestError(400, 'argv entries are text or {tree: <relative path>}')
       })
+      // Service secrets are set on the coordinator's host by the owner, never through a worker (service_needs p1).
+      const words = argv.filter((v): v is string => typeof v === 'string' && !v.startsWith('-'))
+      if (words[0] === 'services' && words[1] === 'secret') throw new RequestError(403, 'wfe services secret is for the owner on the coordinator\'s host; a worker does not set or list secrets', { code: 'secret-refused' })
       let cwd = cfg.area, root: string | null = null
       if (typeof b.workspace === 'string' && b.workspace) {
         const { workspace, ref } = refOf(b)

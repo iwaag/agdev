@@ -1,9 +1,7 @@
 // HTTP routes of the local service. JSON in, JSON out; the UI is one client.
-import { spawn } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { readFile, stat } from 'node:fs/promises'
-import { basename, dirname, extname, isAbsolute, join, normalize, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { readFile } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join } from 'node:path'
 import type { RepositoryStatus, WorkspaceSummary, WorkspacesResponse } from '../shared/api.ts'
 import { APPROVAL_KINDS, type ApprovalKind, type Documentation, type Project, type Workflow } from '../shared/model.ts'
 import { addNewRepository, createProject } from './create.ts'
@@ -14,13 +12,15 @@ import type { ExecStore } from './exec.ts'
 import { REPO_CATEGORIES, type RepoCategory } from './registry.ts'
 import { BoundaryError } from './files.ts'
 import { loadRegistry, observe, registerWorkspace, RegistryError, type Registration, type Registry } from './registry.ts'
-import { listRuns, readRunFile, runOp, runResponse, resolveRef } from './runs.ts'
-import { OPS, hostOf, runKey, type OpInput, type RunRef } from '../shared/run.ts'
+import { listNewestRuns, listRuns, readRunFile, runOp, runResponse, resolveRef } from './runs.ts'
+import { OPS, hostOf, validAssignment, type OpInput, type RunRecord, type RunRef } from '../shared/run.ts'
 import type { Watcher } from './watch.ts'
 import { areaInstance, codeVersion } from './version.ts'
 import { loadPresentConfig } from './present.ts'
 import { assertNotRetired, assertWorkspaceAllowed, loadBoundary, retiredByUrl } from './boundary.ts'
 import { RequestError, Workspace } from './workspace.ts'
+import { hostFacts } from './statusFacts.ts'
+import { asThePerson, thePerson, usePersonSource } from './person.ts'
 
 export interface ServiceConfig {
   registryFile: string
@@ -33,7 +33,6 @@ export interface ServiceConfig {
   // Host names the service answers to; absent: any (the service is meant to
   // be reached from the LAN under any of the host's names).
   allowedHosts?: string[]
-  distDir?: string // serve the built UI from the same origin
   watcher?: Watcher
   gitea?: Gitea
   giteaProblem?: string
@@ -74,7 +73,39 @@ async function body(req: IncomingMessage, max = MAX_BODY): Promise<unknown> {
     if (size > max) throw tooLarge(size)
     chunks.push(chunk as Buffer)
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw new RequestError(400, 'invalid JSON body') }
+  let v: unknown
+  try { v = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw new RequestError(400, 'invalid JSON body') }
+  return asPersonBody(v)
+}
+
+// expo p1 ex3: one person per installation. A write's `author`, `by` or
+// `reviewer` naming a person by another spelling (a browser's old name,
+// another installation's) is taken as the installation's person; agents'
+// names stay. The spelling given is kept beside it as `givenAs`.
+function asPersonBody(v: unknown): unknown {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return v
+  const o = v as Record<string, unknown>
+  for (const k of ['author', 'by', 'reviewer', 'onBehalfOf']) {
+    if (typeof o[k] !== 'string' || !(o[k] as string).trim()) continue
+    const who = asThePerson(o[k] as string)
+    if (who.given && who.name) { o[k] = who.name; o.givenAs = { ...(o.givenAs && typeof o.givenAs === 'object' ? o.givenAs as object : {}), [k]: who.given } }
+  }
+  return o
+}
+
+// attach_to_braindump p1: a file's bytes as the whole body (any content type), at most `max`.
+async function rawBody(req: IncomingMessage, max: number): Promise<Buffer> {
+  const tooLarge = (n: number) => new RequestError(413, `the file is too large (${n} bytes; at most ${max})`, { code: 'attachment-limit', limit: max, actual: n })
+  const declared = Number(req.headers['content-length'] ?? 0)
+  if (declared > max) throw tooLarge(declared)
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length
+    if (size > max) throw tooLarge(size)
+    chunks.push(chunk as Buffer)
+  }
+  return Buffer.concat(chunks)
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -143,10 +174,13 @@ export function createHandler(config: ServiceConfig) {
   const area = config.area ?? dirname(config.registryFile)
   // Shared areas resolve against this area's shares.json (project_migration p6).
   void import('./shares.ts').then(m => m.setShareArea(area))
+  usePersonSource(area, config.registryFile) // expo p1 ex3: one person per installation
   const texts = (v: unknown) => Array.isArray(v) && v.every(x => typeof x === 'string')
 
   const agdev: AgdevContext = { registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem, executor: config.exec ? async () => config.exec!.executorState() : undefined, workers: config.exec ? async () => config.exec!.workersState().map(w => ({ id: w.id, label: w.label, local: w.local, state: w.state, at: w.at, detail: w.detail })) : undefined }
   const needExec = () => { if (!config.exec) throw new RequestError(503, 'execution is not configured on this service'); return config.exec }
+  // big_long_task p4: manifests are accepted into the catalog, read through this context.
+  const manifestCtx = async () => ({ registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem, challenges: await challengeStore() })
   // fix6: the delegated results a run reports are assessed with its completion (reads children through this host's delegation store).
   const assessAdvice = () => config.exec ? { assess: async (rec: import('../shared/run.ts').RunRecord) => (await import('./delegate.ts')).delegatedReminders(config.exec!.delegate, rec) } : {}
   // tidy p2: what a conductor's last completion leaves unsaid in its
@@ -291,24 +325,6 @@ export function createHandler(config: ServiceConfig) {
     return false
   }
 
-  async function serveStatic(res: ServerResponse, url: URL): Promise<boolean> {
-    if (!config.distDir) return false
-    const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '')
-    let file = join(config.distDir, rel)
-    if (!file.startsWith(config.distDir + sep) && file !== config.distDir) return false
-    const st = await stat(file).catch(() => null)
-    // The embeddable graph (argue p4 ex3, src/embed/): its fixed names are
-    // never answered with the editor's page, and never cached stale.
-    const embed = rel.startsWith(`embed${sep}`) || rel.startsWith('embed/')
-    if (embed && (!st || st.isDirectory())) return false
-    if (!st || st.isDirectory()) file = join(config.distDir, 'index.html')
-    const data = await readFile(file).catch(() => null)
-    if (!data) return false
-    res.writeHead(200, { 'content-type': MIME[extname(file)] ?? 'application/octet-stream', ...(embed ? { 'cache-control': 'no-cache' } : {}) })
-    res.end(data)
-    return true
-  }
-
   return async function handle(req: IncomingMessage, res: ServerResponse) {
     try {
       // Only answer to the listed host names, when a list is given.
@@ -326,10 +342,11 @@ export function createHandler(config: ServiceConfig) {
       }
       const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
       if (parts[0] !== 'api') {
-        if (method === 'GET' && await serveStatic(res, url)) return
-        if (method === 'GET' && !config.distDir && url.pathname === '/') {
+        // purify_agdev p2: the service is the API only. The page is the editor-page role's release, served by
+        // the installation's web origin at /wfe/ (docs/summon.md); the CLI (wfe) needs no page.
+        if (method === 'GET' && url.pathname === '/') {
           res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('This is the workflow editor API only.\nOpen the UI through the Vite dev server (npm run dev → http://127.0.0.1:5175),\nor run `npm start` to serve the built UI here.\n')
+          res.end('This is the workflow editor service: its HTTP API is under /api/.\nThe editor page is served by the installation\'s web origin at /wfe/ when a project fills the editor-page role (wfe summon status); the CLI is wfe.\n')
           return
         }
         throw new RequestError(404, 'not found')
@@ -470,6 +487,23 @@ export function createHandler(config: ServiceConfig) {
           const out = []
           for (const r of rows) { const v = await mf.checkFile(mf.refOf(r)); out.push({ message: r.message, ordinal: r.ordinal, attachment: r.attachment, name: r.name, bytes: r.bytes, sha256: r.sha256, state: v.state, detail: v.detail }) }
           return send(res, 200, { conversation: wsId, verified: out.filter(x => x.state === 'verified').length, files: out })
+        }
+        // big_long_task p4 (docs/manifests.md): the manifests linked to this room, each its own
+        // agreement (api/manifests/<id> for one). A name from before p4 (the conversation's
+        // accepted version) still reads its bytes through aliases.json.
+        if (wsId && (b === 'manifests' || b === 'manifest') && (method === 'GET' || method === 'HEAD')) {
+          const mx = await import('./manifests.ts')
+          const vb = viewBaseOf(area)
+          if (b === 'manifests' && !file) {
+            const list = await mx.listManifests(area, { conversation: wsId })
+            return send(res, 200, { conversation: wsId, manifests: list.map(r => mx.manifestSummary(r, vb)), alias: (await mx.readAliases(area)).conversations[wsId] ?? null, list: mx.roomListLink(vb, wsId) })
+          }
+          if (b === 'manifest' && file === 'versions' && action) {
+            const al = await mx.aliasOf(area, wsId, Number(action.replace(/^v/, '')))
+            if (!al || !('manifest' in al) || al.version === undefined) throw new RequestError(404, `conversation ${wsId} has no manifest v${action}: a manifest has its own id since big_long_task p4 (api/conversations/${wsId}/manifests)`)
+            return await (await import('./manifestApi.ts')).sendVersion(res, method, url, await manifestCtx(), al.manifest, al.version)
+          }
+          throw new RequestError(404, `a conversation's manifests: api/conversations/${wsId}/manifests; one manifest: api/manifests/<id>`)
         }
         // Facilitation: start (with a brief: the person's words to the
         // conductor) or end. Joining a member or changing presentation never
@@ -615,8 +649,73 @@ export function createHandler(config: ServiceConfig) {
         return await workerRoute({ exec: needExec(), registryFile: config.registryFile, area }, req, res, parts.slice(2), url)
       }
 
-      // Backup of retired runs (improve_wfrun p3, docs/storage.md): read-only here.
-      if (a === 'backup' && method === 'GET') return send(res, 200, await (await import('./runBackup.ts')).backupOverview(needExec()))
+      // expo p2 (docs/reviews.md *Looked over together*): the person looked over
+      // finished runs together on an occasion; and the listing of finished runs
+      // with their level. A page's or a service's write is the installation's person's.
+      if (a === 'look-over' && !wsId && method === 'POST') {
+        const input = await body(req) as Record<string, unknown>
+        const { lookOver } = await import('./lookOver.ts')
+        const occ = (input.occasion && typeof input.occasion === 'object' ? input.occasion : {}) as { label?: unknown; ref?: unknown }
+        const because = typeof input.because === 'string' ? (() => {
+          const m = /^(answer|instruction):([a-z0-9]+)(?::(\d+))?$/.exec(input.because as string)
+          if (!m) throw new RequestError(400, 'because is answer:<question>[:<n>] or instruction:<id>')
+          return m[1] === 'answer' ? { kind: 'answer' as const, question: m[2], ...(m[3] ? { answer: Number(m[3]) } : {}) } : { kind: 'instruction' as const, instruction: m[2] }
+        })() : undefined
+        const r = await lookOver({ workspaces: async () => (await registry()).workspaces, open: workspace, attemptRun: config.exec ? id => config.exec!.attemptRun(id) : undefined, via: 'http' }, {
+          runs: Array.isArray(input.runs) ? input.runs as string[] : [], occasion: { label: typeof occ.label === 'string' ? occ.label : '', ...(typeof occ.ref === 'string' ? { ref: occ.ref } : {}) },
+          ...(typeof input.via === 'string' && input.via.trim() ? { via: input.via.trim() } : {}), ...(typeof input.receipt === 'string' ? { receipt: input.receipt } : {}),
+          ...(typeof input.by === 'string' ? { by: input.by } : {}), ...(typeof input.attempt === 'string' && input.attempt ? { attempt: input.attempt } : {}), ...(because ? { because } : {}),
+        })
+        return send(res, 200, r)
+      }
+      if (a === 'runs' && wsId === 'finished' && !b && method === 'GET') {
+        const { finishedRuns } = await import('./lookOver.ts')
+        const level = url.searchParams.get('level') || undefined
+        if (level && !['none', 'looked-over', 'reviewed'].includes(level)) throw new RequestError(400, 'level is none, looked-over or reviewed')
+        res.setHeader('access-control-allow-origin', '*')
+        return send(res, 200, await finishedRuns({ workspaces: async () => (await registry()).workspaces, open: workspace }, { since: url.searchParams.get('since') ?? '', ...(level ? { level: level as 'none' } : {}), ...(url.searchParams.get('project') ? { project: url.searchParams.get('project')! } : {}), plumbing: url.searchParams.get('plumbing') === '1' }))
+      }
+
+      // The installation's person (expo p1 ex3, docs/conversations.md "The person"): one person per
+      // installation; readable from any origin, like api/services, so a page or service anywhere records as them.
+      if (a === 'person' && method === 'GET' && !wsId) {
+        res.setHeader('access-control-allow-origin', '*')
+        return send(res, 200, { person: thePerson() })
+      }
+      // What waits for the person across projects (situation_aware_workflow p2, docs/person-requests.md):
+      // reviews, questions and signaller's decisions, read from their owners; read-only. ?maxAge=<s> (default 10).
+      if (a === 'person' && wsId === 'requests' && !b && method === 'GET') {
+        const { personRequests } = await import('./personRequests.ts')
+        const { ConversationService } = await import('./conversationService.ts')
+        const svc = await import('./services.ts')
+        const pr = personRequests({
+          exec: config.exec ?? null, registryFile: config.registryFile,
+          conversations: () => config.conversations ? new ConversationService(config.conversations) : null,
+          answerBase: () => { try { return config.exec?.reviews.presenter.config().answerBase ?? null } catch { return null } },
+          signaller: async () => {
+            const x = needExec()
+            const v = svc.servicesView(area, await svc.readDesired(area), x.workersState(), { project: 'signaller' })
+            return v.services.find(s => s.service === 'schedule' && s.url)?.url ?? null
+          },
+        })
+        const maxAge = url.searchParams.has('maxAge') ? Number(url.searchParams.get('maxAge')) : 10
+        if (!Number.isFinite(maxAge) || maxAge < 0) throw new RequestError(400, 'maxAge is a number of seconds, 0 or more')
+        res.setHeader('access-control-allow-origin', '*')
+        return send(res, 200, await pr.get(maxAge))
+      }
+
+      // Project services (fixes/project-services, docs/services.md): each
+      // declared service beside what its node reports. Read-only.
+      if (a === 'services' && method === 'GET') {
+        const m = await import('./services.ts')
+        // ?project=<id> (bette_gui p1): that project's services, and where its runs are performed by default.
+        const x = needExec(), desired = await m.readDesired(area), workers = x.workersState(), project = url.searchParams.get('project') || undefined
+        // Readable from any origin (expo p1 ex2): a Boast page runs in an opaque origin and finds its
+        // project's service here (docs/boast.md "Buttons that start something"). Read-only, as before.
+        res.setHeader('access-control-allow-origin', '*')
+        const recent = project ? m.recentOf(x.recentWorkers(), (await loadRegistry(config.registryFile)).workspaces.filter(w => w.project === project).map(w => w.id)) : []
+        return send(res, 200, { person: thePerson(), ...m.servicesView(area, desired, workers, { project, secrets: await m.secretStates(area, desired).catch(() => ({})), trials: await m.readTrials(area) }), ...(project ? { execution: m.projectExecution(area, desired, x.workers(), workers, project, recent) } : {}) })
+      }
 
       // Usage (retire_old_ui p1, docs/usage.md): read-only.
       if (a === 'usage' && method === 'GET') {
@@ -629,6 +728,16 @@ export function createHandler(config: ServiceConfig) {
         return send(res, 200, await config.usage.usage(period as import('./usage.ts').Period))
       }
 
+      // Attempts in a time window (big_long_task p7, docs/workers.md "Attempts in a window"): read-only,
+      // paged, placement and time only (no logs, no usage).
+      if (a === 'attempts' && !wsId && method === 'GET') {
+        const iso = (k: string) => { const v = url.searchParams.get(k); if (!v || Number.isNaN(Date.parse(v))) throw new RequestError(400, `${k} is an ISO time`); return new Date(v).toISOString() }
+        const from = iso('from'), to = iso('to')
+        if (from >= to) throw new RequestError(400, 'from is before to')
+        const limit = Number(url.searchParams.get('limit') ?? 500)
+        return send(res, 200, needExec().attemptsWindow({ from, to, after: url.searchParams.get('after'), limit: Number.isFinite(limit) ? limit : 500 }))
+      }
+
       // The code this service runs (an installed release names its agdev commit).
       if (a === 'version' && !wsId && method === 'GET') return send(res, 200, { ...codeVersion(), instance: areaInstance(dirname(config.registryFile)), registry: config.registryFile, webOrigin: webOriginOf(area) })
 
@@ -639,7 +748,7 @@ export function createHandler(config: ServiceConfig) {
         if (!wsId && method === 'POST') {
           const input = await body(req, 256 * 1024) as Record<string, unknown>
           const s = (k: string) => typeof input[k] === 'string' ? input[k] as string : ''
-          const r = await sub.submit(needExec(), { requester: s('requester'), workflow: s('workflow'), key: s('key'), text: s('text'), ...(s('about') ? { about: s('about') } : {}), ...(s('workspace') ? { workspace: s('workspace') } : {}) })
+          const r = await sub.submit(needExec(), { requester: s('requester'), workflow: s('workflow'), key: s('key'), text: s('text'), ...(s('about') ? { about: s('about') } : {}), ...(s('subject') ? { subject: s('subject') } : {}), ...(s('workspace') ? { workspace: s('workspace') } : {}) })
           return send(res, r.duplicate ? 200 : 201, { submission: r })
         }
         if (wsId && method === 'GET') return send(res, 200, { submission: await sub.viewOf(needExec(), decodeURIComponent(wsId)) })
@@ -671,7 +780,7 @@ export function createHandler(config: ServiceConfig) {
             if (!('config' in c)) throw new RequestError(503, 'disabled' in c ? c.disabled : c.problems.join('; '), { code: 'peer-config' })
             const p = c.config.peers.find(x => x.instance === who.peer)
             if (!p) throw new RequestError(403, `${who.peer} holds a credential of this installation but is not a configured peer`, { code: 'peer-identity' })
-            return send(res, 200, { instance: c.config.self, you: p.instance, label: p.label, credential: who.credential, scope: who.scope, accept: who.scope === 'work' ? p.accept : [], ...(who.scope === 'manage' ? { grants: p.grant, manages: p.manage, parentage: p.parentage } : {}), at: new Date().toISOString() })
+            return send(res, 200, { instance: c.config.self, you: p.instance, label: p.label, credential: who.credential, scope: who.scope, accept: who.scope === 'work' ? p.accept : [], ...(who.scope === 'work' ? { acceptCreated: p.acceptCreated, listed: p.explicit.accept } : {}), ...(who.scope === 'manage' ? { grants: p.grant, manages: p.manage, parentage: p.parentage } : {}), at: new Date().toISOString() })
           }
           throw new RequestError(405, 'peers/messages: POST an envelope, or GET peers/messages/<id>; peers/self: GET')
         } finally { s.close() }
@@ -679,6 +788,33 @@ export function createHandler(config: ServiceConfig) {
 
       // The cluster directory (cluster_teamwork p2, docs/cluster.md): read-only,
       // unauthenticated, from caches (no repository is fetched per read).
+      // cluster_building p2: every installation's projects as this installation's
+      // directory (or its cached copy) has them, with the pages a person needs.
+      if (a === 'cluster' && wsId === 'projects' && !b && method === 'GET') {
+        const { Cluster } = await import('./cluster.ts')
+        const cl = new Cluster({ area, registryFile: config.registryFile, exec: needExec() })
+        const d = await cl.consult({}).catch(e => ({ source: null, fetched: null, stale: (e as Error).message, directory: null }))
+        const page = (view: string | null, rel: string) => { try { return view ? new URL(rel, view).href : null } catch { return null } }
+        return send(res, 200, {
+          source: d.source, fetched: d.fetched, stale: d.stale, self: d.directory?.instance ?? null,
+          installations: (d.directory?.entries ?? []).map(e => ({
+            instance: e.instance, name: e.advertisement?.name ?? null, host: e.advertisement?.host ?? null, state: e.state, via: e.via, fetched: e.fetched, error: e.error,
+            advertised: !!e.advertisement?.projects, about: e.advertisement?.about ?? null,
+            pages: { dashboard: page(e.advertisement?.view ?? null, '#/'), conversations: page(e.advertisement?.view ?? null, '../hangout/'), catalog: page(e.advertisement?.view ?? null, '#/catalog') },
+            offers: (e.advertisement?.offers ?? []).map(o => ({ project: o.project, workflow: o.workflow, problem: o.problem, derived: o.derived ?? null })),
+            projects: (e.advertisement?.projects ?? []).map(x => ({ ...x, page: page(e.advertisement?.view ?? null, `#/ws/${encodeURIComponent(x.id)}`) })),
+          })),
+        })
+      }
+      // cluster_building p3: this installation's `about`, edited on the Cluster view.
+      if (a === 'cluster' && wsId === 'about' && !b && method === 'POST') {
+        const input = await body(req) as { about?: unknown }
+        if (input.about !== null && typeof input.about !== 'string') return send(res, 400, { error: 'about is text (or null to clear)' })
+        const { setAbout, Cluster } = await import('./cluster.ts')
+        const r = setAbout(area, input.about as string | null)
+        if (r.changed) await new Cluster({ area, registryFile: config.registryFile, exec: needExec() }).advertisement({ force: true }).catch(() => null)
+        return send(res, 200, { ok: true, ...r })
+      }
       if (a === 'cluster' && (wsId === 'advertisement' || wsId === 'directory') && !b && method === 'GET') {
         const { Cluster } = await import('./cluster.ts')
         const cl = new Cluster({ area, registryFile: config.registryFile, exec: needExec() })
@@ -717,15 +853,87 @@ export function createHandler(config: ServiceConfig) {
         } finally { s.close() }
       }
 
+      // Execution methods (doer p1, docs/execution-methods.md): read; the default is set with a check.
+      if ((a === 'methods' || a === 'execution') && !wsId) {
+        const m = await import('./methods.ts')
+        const actx = { registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem }
+        if (a === 'methods' && method === 'GET') return send(res, 200, await m.methodsView(actx, area, { fresh: url.searchParams.get('fresh') === '1' }))
+        if (a === 'execution' && method === 'GET') return send(res, 200, await m.loadDefault(area))
+        if (a === 'execution' && method === 'PUT') {
+          const b = await body(req) as { default?: unknown }
+          if (typeof b?.default !== 'string') throw new RequestError(400, 'expected {default: <method>}')
+          const r = await m.setDefault(actx, area, b.default)
+          m.forgetMethodsView()
+          return send(res, 200, r)
+        }
+      }
+
       // What tells this installation from another (docs/site.md): display facts only.
-      if (a === 'site' && !wsId && method === 'GET') return send(res, 200, (await import('./site.ts')).siteView(area))
+      if (a === 'site' && !wsId && method === 'GET') {
+        // The workbench's link (aggressive_modularization p1): the workbench-page role's project, its service `workbench`, while it runs.
+        let workbench: { project: string; url: string } | null = null
+        try {
+          const holder = (await (await import('./summon.ts')).loadRoles(area))?.roles['workbench-page']
+          if (holder && config.exec) {
+            const m = await import('./services.ts')
+            const s = m.servicesView(area, await m.readDesired(area), config.exec.workersState(), { project: holder.project }).services.find(x => x.service === 'workbench')
+            if (s?.url && (s.status === 'running' || s.status === 'behind')) workbench = { project: holder.project, url: s.url }
+          }
+        } catch { /* no link */ }
+        return send(res, 200, { ...(await import('./site.ts')).siteView(area), workbench })
+      }
 
       // The workflow observation (observer p3, docs/observation.md): read-only.
+      // fixes/longtask_board p1 (docs/observation.md, Cost and freshness): the default
+      // question (optionally one workspace, optionally `view=work`) is served from the
+      // shared snapshot within `maxAge`; named runs, `terminal=1` and `profile=1` are
+      // computed now (a profile reads the settled index without rewriting it).
       if (a === 'observe' && !wsId && method === 'GET') {
         const { Observer } = await import('./observe.ts')
-        return send(res, 200, await new Observer(config.exec ?? null, config.registryFile).observe({
-          workspace: url.searchParams.get('workspace') || undefined, runs: url.searchParams.getAll('run'), terminal: url.searchParams.get('terminal') === '1',
-        }))
+        const snap = await import('./observeSnapshot.ts')
+        const q = url.searchParams
+        const workspace = q.get('workspace') || undefined, runs = q.getAll('run'), terminal = q.get('terminal') === '1', profile = q.get('profile') === '1', view = q.get('view') || undefined
+        if (view && view !== 'work') throw new RequestError(400, `view "${view}" is not known (view=work)`)
+        if (runs.length || terminal || profile) {
+          const o = await new Observer(config.exec ?? null, config.registryFile).observe({ workspace, runs, terminal, profile, ...(profile && !runs.length && !terminal ? { index: 'read' as const } : {}) })
+          return send(res, 200, snap.project({ ...o, snapshot: { computedAt: o.observedAt, ageSeconds: 0, durationMs: null, refreshing: false, lastError: null, full: false } }, { view }))
+        }
+        const maxAge = q.has('maxAge') ? Number(q.get('maxAge')) : 30
+        if (!Number.isFinite(maxAge) || maxAge < 0) throw new RequestError(400, 'maxAge is a number of seconds, 0 or more')
+        const holder = snap.observationSnapshot(config.exec ?? null, config.registryFile)
+        holder.start()
+        const s = await holder.get(maxAge)
+        if (!s) return send(res, 503, { error: `the observation's first snapshot is not ready yet (no refresh ended within ${snap.WAIT_MS / 1000} s); ask again shortly`, code: 'snapshot-not-ready', snapshot: holder.meta() })
+        return send(res, 200, snap.project(s, { workspace, view }))
+      }
+
+      // ---- which workflow serves what (workflow_oriented p1): read-only ----
+      if (a === 'workflows' && method === 'GET' && wsId === 'choices') {
+        // workflow_oriented p3: a reading of choices (server/workflowChoices.ts).
+        const q = (k: string) => url.searchParams.get(k) || undefined
+        return send(res, 200, await (await import('./workflowChoices.ts')).workflowChoices({ registryFile: config.registryFile, area }, { since: q('since'), project: q('project'), workflow: q('workflow'), fresh: q('fresh') === '1' }))
+      }
+      // workflow_oriented p3 ex1: what each workflow serves, for the owner's pass (server/servesPage.ts).
+      if (a === 'workflows' && wsId === 'serves') {
+        const m = await import('./servesPage.ts')
+        if (!config.gitea) throw new RequestError(409, `published workflows are read from Gitea, which is not configured here${config.giteaProblem ? `: ${config.giteaProblem}` : ''}`)
+        const ctx: import('./access.ts').AccessContext = { registryFile: config.registryFile, area, gitea: config.gitea, refresh: url.searchParams.get('refresh') === '1' }
+        if (!b && method === 'GET') return send(res, 200, await m.servesPage(ctx))
+        const input = await body(req) as Record<string, unknown>
+        const str = (v: unknown) => typeof v === 'string' ? v : ''
+        if (b === 'confirm' && method === 'POST') return send(res, 200, { ok: true, confirmation: await m.confirmServes(area, { key: str(input.key), sha256: str(input.sha256), by: str(input.by) }) })
+        if (b === 'edit' && method === 'POST') {
+          const sv = (input.serves ?? {}) as Record<string, unknown>
+          return send(res, 200, await m.editServes(ctx, { key: str(input.key), by: str(input.by), serves: { when: str(sv.when), ...(str(sv.not) ? { not: str(sv.not) } : {}), ...(str(sv.needs) ? { needs: str(sv.needs) } : {}) }, ...(input.base !== undefined ? { base: input.base === null ? null : str(input.base) } : {}) }))
+        }
+        throw new RequestError(404, 'api/workflows/serves: GET, POST confirm, POST edit')
+      }
+      if (a === 'workflows' && method === 'GET') {
+        const m = await import('./workflowChoice.ts')
+        if (!config.gitea) throw new RequestError(409, `published workflows are read from Gitea, which is not configured here${config.giteaProblem ? `: ${config.giteaProblem}` : ''}`)
+        const ctx: import('./access.ts').AccessContext = { registryFile: config.registryFile, area, gitea: config.gitea, refresh: url.searchParams.get('refresh') === '1' }
+        if (wsId && b) return send(res, 200, await m.workflowDetails(ctx, wsId, b))
+        return send(res, 200, await m.correspondence(ctx, wsId || undefined))
       }
 
       // ---- project access (project_migration p4, docs/access.md): read-only ----
@@ -756,6 +964,22 @@ export function createHandler(config: ServiceConfig) {
         throw new RequestError(404, 'not found')
       }
 
+      // ---- manifests (big_long_task p4, docs/manifests.md): each its own agreement, accepted into the catalog ----
+      if (a === 'manifests') {
+        const { viewBaseOf } = await import('./conversations.ts')
+        const cs = config.conversations
+        let person: string | null = null
+        let has = (_: string) => true
+        if (cs) {
+          const { ConversationService } = await import('./conversationService.ts')
+          const ds = new ConversationService(cs)
+          const cfg = ds.config()
+          person = 'disabled' in cfg ? null : cfg.person
+          has = (id: string) => !!ds.conversation(id)
+        }
+        return await (await import('./manifestApi.ts')).handle(req, res, url, parts, { ctx: await manifestCtx(), viewBase: viewBaseOf(area), person, conversationExists: has, send, body: r => body(r) })
+      }
+
       // ---- the catalog (user_catalog p1, docs/mycatalog.md): braindumps, reviews, grounds ----
       if (a === 'catalog') {
         const m = await import('./catalog.ts')
@@ -783,7 +1007,13 @@ export function createHandler(config: ServiceConfig) {
         }
         if (wsId === 'reviews' && id === 'request' && method === 'POST') return await upkeep('review')
         if (wsId === 'publication' && !id && method === 'GET') return send(res, 200, await m.publicationStatus(ctx, { maxAgeMs: fresh }))
-        if (!wsId && method === 'GET') return send(res, 200, await m.catalogView(ctx, { maxAgeMs: fresh }))
+        // cluster_building p1: the cluster's catalog this installation reads (read-only).
+        if (wsId === 'cluster' && method === 'GET') {
+          const st = await m.internals.needSetting(ctx)
+          if (!id) { const v = await m.catalogView(ctx, { maxAgeMs: fresh }); return send(res, 200, v.configured ? { cluster: v.cluster } : { cluster: null }) }
+          return send(res, 200, await (await import('./catalogCluster.ts')).clusterBraindump(ctx, st, id))
+        }
+        if (!wsId && method === 'GET') return send(res, 200, await m.catalogViewTimed(ctx, { maxAgeMs: fresh }))
         if (wsId === 'braindumps') {
           if (!id && method === 'POST') {
             const input = await body(req) as Record<string, unknown>
@@ -816,10 +1046,39 @@ export function createHandler(config: ServiceConfig) {
             return send(res, 200, await m.changeBraindump(ctx, { op: 'remove', id, author: str(input.author, 'author'), force: input.force === true }))
           }
         }
+        // attach_to_braindump p1: a braindump's attachment, GET api/catalog/attachments/<path>/<name>?at=<commit>
+        // (the revision the page shows; the head without it); ?download=1 to save it.
+        if (wsId === 'attachments' && (method === 'GET' || method === 'HEAD')) {
+          const rest = parts.slice(3)
+          if (rest.length < 2) throw new RequestError(404, 'api/catalog/attachments/<braindump path>/<file name>')
+          const f = await m.attachmentFile(ctx, rest.slice(0, -1).join('/'), rest[rest.length - 1], url.searchParams.get('at') || undefined)
+          return (await import('./challengeApi.ts')).sendFile(res, method, f.name, f.bytes, { 'x-catalog-commit': f.commit }, url.searchParams.get('download') === '1')
+        }
         // user_catalog p6 ex1: drafts, outside Git (server/catalogDrafts.ts).
         if (wsId === 'drafts') {
           const d = await import('./catalogDrafts.ts')
           const [did, sub] = parts.slice(3)
+          // attach_to_braindump p1: a draft's files. POST …/files?name=&base=&author= with the bytes as the body;
+          // GET (HEAD) …/files/<name> for a preview (?download=1 to save it); DELETE …/files/<name> {base, author}.
+          if (did && sub === 'files') {
+            const name = parts.slice(5).join('/')
+            if (!name && method === 'POST') {
+              const { MAX_ATTACHMENT_BYTES } = await import('../shared/catalog.ts')
+              const q = (k: string) => url.searchParams.get(k) ?? undefined
+              const base = Number(q('base'))
+              if (!Number.isInteger(base)) throw new RequestError(400, 'base must be the draft revision the file is added to')
+              return send(res, 200, await d.addDraftFile(ctx, did, { name: str(q('name'), 'name'), bytes: await rawBody(req, MAX_ATTACHMENT_BYTES), base, by: str(q('author'), 'author') }))
+            }
+            if (name && (method === 'GET' || method === 'HEAD')) {
+              const f = await d.draftAttachmentFile(ctx, did, name)
+              return (await import('./challengeApi.ts')).sendFile(res, method, f.name, f.bytes, {}, url.searchParams.get('download') === '1')
+            }
+            if (name && method === 'DELETE') {
+              const input = await body(req) as Record<string, unknown>
+              if (typeof input.base !== 'number' || !Number.isInteger(input.base)) throw new RequestError(400, 'base must be a revision number')
+              return send(res, 200, await d.removeDraftFile(ctx, did, name, { base: input.base, by: str(input.author, 'author') }))
+            }
+          }
           const input = method === 'GET' ? {} : await body(req) as Record<string, unknown>
           const num = (v: unknown, k: string) => { if (typeof v !== 'number' || !Number.isInteger(v)) throw new RequestError(400, `${k} must be a revision number`); return v }
           if (!did && method === 'GET') return send(res, 200, await d.listDrafts(ctx))
@@ -903,12 +1162,52 @@ export function createHandler(config: ServiceConfig) {
           const receipt = `catalog-answer-${ref.run}-${question}-${text(input.version) ?? 'words'}`
           const r = await runOp(ws, ref, { op: 'question.answer', question, text: answer.text, from: author, receipt } as unknown as OpInput, { by: author, via: 'browser' })
           const x = config.exec
-          const job = x && hostOf(r.record.executor) === x.executor ? await x.afterAnswer(ws, ref, question) : null
+          const job = x && hostOf(r.record.executor) === x.executor ? (await x.continue(ws, ref)).job : null
           return send(res, 200, { ok: true, duplicate: r.duplicate ?? false, message: `Answered ${ref.workflow}/${ref.run} ${question}${job ? '; the publisher resumes' : ''}.`, text: answer.text, job })
         }
         if (wsId === 'publication' && id === 'add' && method === 'POST') {
           const input = await body(req) as Record<string, unknown>
           return send(res, 200, await (await import('./catalogRules.ts')).publicationAdd(ctx, { id: str(input.path, 'path'), author: str(input.author, 'author') }))
+        }
+        // use_braindump_more p2: operating guidance, read by the review and corrected by the owner (server/guidance.ts).
+        if (wsId === 'guidance') {
+          const g = await import('./guidance.ts')
+          if (method === 'GET') return send(res, 200, id ? await g.guidanceOf(ctx, id) : await g.guidanceList(ctx))
+          const input = await body(req) as Record<string, unknown>
+          const version = typeof input.version === 'number' ? input.version : undefined
+          if (id === 'assess' && method === 'POST') return send(res, 200, await g.assessGuidance(ctx, { id: str(input.path, 'path'), base: text(input.base), version, assessment: (input.assessment ?? {}) as import('./guidance.ts').Assessment, by: str(input.author, 'author'), run: text(input.run) }))
+          if (id === 'owner' && method === 'POST') {
+            const op = str(input.op, 'op')
+            if (op !== 'apply' && op !== 'set' && op !== 'withdraw' && op !== 'answer') throw new RequestError(400, 'op is apply, set, withdraw or answer')
+            return send(res, 200, await g.ownerGuidance(ctx, { id: str(input.path, 'path'), op, version, recipients: input.recipients, answer: text(input.answer), by: str(input.author, 'author') }))
+          }
+        }
+        // bd-to-wfnode p1: workflow node templates from braindumps (server/nodeProposals.ts).
+        if (wsId === 'nodes') {
+          const np = await import('./nodeProposals.ts')
+          if (method === 'GET') return send(res, 200, await np.nodeReadingOf(ctx, str(url.searchParams.get('path'), 'path')))
+          const input = await body(req) as Record<string, unknown>
+          if (id === 'propose' && method === 'POST') return send(res, 200, await np.proposeNodes(ctx, { id: str(input.path, 'path'), base: text(input.base), version: typeof input.version === 'number' ? input.version : undefined, input: (input.reading ?? {}) as import('./nodeProposals.ts').ProposalInput, by: str(input.author, 'author'), run: text(input.run) }))
+          if (id === 'decide' && method === 'POST') {
+            const op = str(input.op, 'op')
+            if (op !== 'adopt' && op !== 'decline') throw new RequestError(400, 'op is adopt or decline')
+            if (typeof input.n !== 'number') throw new RequestError(400, 'n is the item number')
+            return send(res, 200, await np.decideNode(ctx, { id: str(input.path, 'path'), n: input.n, op, by: str(input.author, 'author'), reading: text(input.reading) }))
+          }
+        }
+        // general_workflow p5: shared workflows and fragments from braindumps (server/workflowProposals.ts).
+        if (wsId === 'workflows') {
+          const wp = await import('./workflowProposals.ts')
+          if (method === 'GET' && id === 'draft') return send(res, 200, await wp.draftOf(ctx, { id: str(url.searchParams.get('path'), 'path'), n: Number(url.searchParams.get('n')), reading: url.searchParams.get('reading') || undefined }))
+          if (method === 'GET') return send(res, 200, await wp.workflowReadingOf(ctx, str(url.searchParams.get('path'), 'path')))
+          const input = await body(req) as Record<string, unknown>
+          if (id === 'propose' && method === 'POST') return send(res, 200, await wp.proposeWorkflows(ctx, { id: str(input.path, 'path'), base: text(input.base), version: typeof input.version === 'number' ? input.version : undefined, input: (input.reading ?? {}) as import('./workflowProposals.ts').ProposalInput, by: str(input.author, 'author'), run: text(input.run) }))
+          if (id === 'decide' && method === 'POST') {
+            const op = str(input.op, 'op')
+            if (op !== 'adopt' && op !== 'decline' && op !== 'record') throw new RequestError(400, 'op is adopt, decline or record')
+            if (typeof input.n !== 'number') throw new RequestError(400, 'n is the item number')
+            return send(res, 200, await wp.decideWorkflow(ctx, { id: str(input.path, 'path'), n: input.n, op, by: str(input.author, 'author'), reading: text(input.reading), commit: text(input.commit), ...(typeof input.revision === 'number' ? { revision: input.revision } : {}) }))
+          }
         }
         // user_catalog p6 ex1: tag proposals (outside Git until accepted).
         if (wsId === 'tag-proposals') {
@@ -941,6 +1240,18 @@ export function createHandler(config: ServiceConfig) {
           return send(res, 200, await m.putReview(ctx, { id, text: str(input.text, 'text'), author: str(input.author, 'author'), base: text(input.base), message: text(input.message) }))
         }
         if (wsId === 'why' && b && !file && method === 'GET') return send(res, 200, await m.why(ctx, b))
+        // bind_braindump_to_projects p1: PUT | DELETE api/catalog/bound/<project>/<braindump path> {note, author, base}.
+        // p2: PUT | DELETE api/catalog/bound-all/<braindump path> {note, author, base}: every project of the plan.
+        if (wsId === 'bound-all' && b && (method === 'PUT' || method === 'DELETE')) {
+          const input = await body(req) as Record<string, unknown>
+          const o = { project: null, braindump: parts.slice(3).join('/'), author: str(input.author, 'author'), base: text(input.base) }
+          return send(res, 200, method === 'PUT' ? await m.bindBraindump(ctx, { ...o, note: text(input.note) }) : await m.unbindBraindump(ctx, o))
+        }
+        if (wsId === 'bound' && b && parts.length > 4 && (method === 'PUT' || method === 'DELETE')) {
+          const input = await body(req) as Record<string, unknown>
+          const o = { project: b, braindump: parts.slice(4).join('/'), author: str(input.author, 'author'), base: text(input.base) }
+          return send(res, 200, method === 'PUT' ? await m.bindBraindump(ctx, { ...o, note: text(input.note) }) : await m.unbindBraindump(ctx, o))
+        }
         if (wsId === 'plans' && b && !file && method === 'GET') return send(res, 200, await m.plan(ctx, b))
         if (wsId === 'plans' && !b && method === 'PUT') {
           const input = await body(req) as Record<string, unknown>
@@ -962,10 +1273,34 @@ export function createHandler(config: ServiceConfig) {
         // github.com/<user>/mycatalog and request summoner/propose with it.
         if (wsId === 'style' && !b && method === 'POST') {
           const input = await body(req) as Record<string, unknown>
-          const r = await s.styleRequest(ctx, { user: str(input.user, 'user') })
+          const r = await s.styleRequest(ctx, { user: typeof input.user === 'string' ? input.user : undefined, source: typeof input.source === 'string' ? input.source : undefined, whole: input.whole === true })
           if (input.dryRun === true) return send(res, 200, r)
+          // bd-to-wfnode p3: a catalog of examples only asks the summoner nothing; its examples are adopted here.
+          if (r.summonerProblem) throw new RequestError(409, r.summonerProblem)
+          if (!r.projects.length || !r.workspace) return send(res, 200, { ...r, message: 'The catalog lists no projects: nothing is proposed. Adopt, adapt or skip its node examples here.' })
           const q = await needExec().request({ workspace: r.workspace, workflow: r.workflow, text: r.text, author: str(input.author, 'author'), receipt: `style-${r.user}-${r.commit.slice(0, 12)}-${Date.now()}`, via: 'browser' })
           return send(res, 201, { ...r, request: q, href: `#/ws/${encodeURIComponent(r.workspace)}/run/${encodeURIComponent(q.ref.workflow)}/${encodeURIComponent(q.ref.run)}` })
+        }
+        // general_workflow p5: one published shared workflow or fragment adopted (as shown, adapted in the editor, renamed) or skipped.
+        if (wsId === 'style' && b === 'workflow-example' && method === 'POST') {
+          const input = await body(req) as Record<string, unknown>
+          const { decideWorkflowExample } = await import('./workflowExamples.ts')
+          const op = input.op === 'skip' || input.op === 'adopt' || input.op === 'prepare' ? input.op : null
+          if (!op) throw new RequestError(400, 'op is adopt, prepare or skip')
+          return send(res, 200, await decideWorkflowExample(ctx, { source: str(input.source, 'source'), commit: str(input.commit, 'commit'), kind: input.kind === 'fragment' ? 'fragment' : 'workflow', id: str(input.id, 'id'), op,
+            ...(typeof input.as === 'string' && input.as ? { as: input.as } : {}), ...(typeof input.revise === 'number' ? { revise: input.revise } : {}),
+            ...(typeof input.text === 'string' && input.text ? { text: input.text } : {}), ...(input.whole === true ? { whole: true } : {}), by: str(input.author, 'author') }))
+        }
+        // bd-to-wfnode p3: one published node example adopted (as shown, adapted, renamed) or skipped here.
+        if (wsId === 'style' && b === 'example' && method === 'POST') {
+          const input = await body(req) as Record<string, unknown>
+          const { decideExample } = await import('./nodeExamples.ts')
+          const op = input.op === 'skip' ? 'skip' : input.op === 'adopt' ? 'adopt' : null
+          if (!op) throw new RequestError(400, 'op is adopt or skip')
+          return send(res, 200, await decideExample(ctx, { source: str(input.source, 'source'), commit: str(input.commit, 'commit'), template: str(input.template, 'template'), op,
+            ...(typeof input.as === 'string' && input.as ? { as: input.as } : {}), ...(typeof input.revise === 'number' ? { revise: input.revise } : {}),
+            ...(input.wording && typeof input.wording === 'object' ? { wording: input.wording as Record<string, string> } : {}),
+            ...(typeof input.braindump === 'string' && input.braindump ? { braindump: input.braindump } : {}), ...(input.whole === true ? { whole: true } : {}), by: str(input.author, 'author') }))
         }
         throw new RequestError(404, `no route for ${method} ${url.pathname}`)
       }
@@ -997,6 +1332,11 @@ export function createHandler(config: ServiceConfig) {
           const ws = config.gitea && reg.project ? await (await import('./published.ts')).publishedWorkspace(access, reg, { discovery: true }) : await workspace(reg.id)
           return send(res, 200, await contextMatrix(access, ws, q('workflow') ?? null))
         }
+        // workflow_oriented p2: what a run is given at its start, by source (?target=<project>[/<workflow>]).
+        if (wsId === 'weigh' && !b && method === 'GET') {
+          const access = { registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem }
+          return send(res, 200, await (await import('./contextWeigh.ts')).weigh(access, q('target')))
+        }
         // Blocks of one scope, or of every scope (?all=1).
         if (wsId === 'blocks' && !b && method === 'GET') {
           if (q('all')) return send(res, 200, { blocks: await store.all() })
@@ -1026,7 +1366,23 @@ export function createHandler(config: ServiceConfig) {
 
       // ---- the agdev dashboard and resources (p4) ----
       if (a === 'agdev') {
-        if (!wsId && method === 'GET') return send(res, 200, await dashboard(agdev))
+        if (!wsId && method === 'GET') {
+          const d = await dashboard(agdev)
+          // bette_gui p1: each project's default execution node and a summary of its services, so the list
+          // can show and group by node from one response.
+          if (config.exec) {
+            const m = await import('./services.ts')
+            const desired = await m.readDesired(area), workers = config.exec.workersState(), cfg = config.exec.workers()
+            const view = m.servicesView(area, desired, workers), recent = config.exec.recentWorkers()
+            for (const p of d.projects) {
+              const e = m.projectExecution(area, desired, cfg, workers, p.id, m.recentOf(recent, p.workspaces.map(w => w.id)))
+              p.execution = { node: e.node, from: e.from, known: e.known }
+              p.services = view.services.filter(s => s.project === p.id).map(s => ({ service: s.service, node: s.node, status: s.status, url: s.url }))
+            }
+            for (const w of d.workers ?? []) w.default = cfg.default === w.id
+          }
+          return send(res, 200, d)
+        }
         if (wsId === 'projects' && !b && method === 'POST') {
           const input = await body(req) as Record<string, unknown>
           const id = str(input.id, 'id')
@@ -1049,6 +1405,45 @@ export function createHandler(config: ServiceConfig) {
           const input = await body(req) as Record<string, unknown>
           if (input.create === true) return send(res, 201, await createSharedRepository(agdev, str(input.name, 'name'), category(input.category), typeof input.description === 'string' ? input.description : ''))
           return send(res, 200, await registerSharedRepository(agdev, str(input.owner, 'owner'), str(input.name, 'name'), category(input.category)))
+        }
+        throw new RequestError(404, `no route for ${method} ${url.pathname}`)
+      }
+
+      // ---- shared workflows and fragments (general_workflow p4, docs/shared-workflows.md *Over HTTP*) ----
+      if (a === 'shared') {
+        const sv = await import('./sharedService.ts')
+        const sctx = { registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem }
+        if (!wsId && method === 'GET') return send(res, 200, await sv.sharedListing(sctx, { fresh: url.searchParams.get('fresh') === '1' }))
+        // general_workflow p5: what finished runs did with the common flows (server/sharedUsage.ts).
+        if (wsId === 'usage' && method === 'GET') return send(res, 200, await (await import('./sharedUsage.ts')).sharedUsage(sctx, { since: url.searchParams.get('since') || undefined, project: url.searchParams.get('project') || undefined, fresh: url.searchParams.get('fresh') === '1' }))
+        if (wsId === 'promote' && !b && method === 'POST') {
+          const input = await body(req) as Record<string, unknown>
+          return send(res, 200, await sv.promoteFrom(sctx, str(input.workspace, 'workspace'), str(input.id, 'id'), typeof input.scope === 'string' ? input.scope : undefined))
+        }
+        if ((wsId === 'workflow' || wsId === 'fragment') && b) {
+          const kind = wsId
+          if (!file && method === 'GET') return send(res, 200, await sv.sharedOne(sctx, kind, b))
+          if (!file && method === 'PUT') {
+            const input = await body(req) as Record<string, unknown>
+            return send(res, 200, await sv.sharedPut(kind, b, { text: str(input.text, 'text'), by: str(input.by, 'by'), message: typeof input.message === 'string' ? input.message : undefined, expectRevision: typeof input.expectRevision === 'number' ? input.expectRevision : undefined }))
+          }
+          if (file === 'compare' && method === 'POST') {
+            const input = await body(req) as Record<string, unknown>
+            const text = typeof input.text === 'string' ? input.text : (await sv.sharedOne(sctx, kind, b)).text
+            return send(res, 200, await sv.sharedCompare(sctx, kind, b, text))
+          }
+          if (file === 'materialize' && kind === 'workflow' && method === 'GET') return send(res, 200, await sv.sharedMaterialize(sctx, b, str(url.searchParams.get('workspace'), 'workspace')))
+          if (file === 'runs' && method === 'GET') return send(res, 200, await sv.sharedRuns(sctx, kind, b))
+          // workflow_oriented p3 ex2: a person takes a marked one as theirs (a wish added; nothing else changes).
+          if (file === 'take' && method === 'POST') {
+            const input = await body(req) as Record<string, unknown>
+            return send(res, 200, await sv.takeShared(kind, b, { by: str(input.by, 'by'), ...(typeof input.words === 'string' ? { words: input.words } : {}) }))
+          }
+          // general_workflow p5: retire (the file removed, the id recorded as retired, one commit).
+          if (file === 'retire' && method === 'POST') {
+            const input = await body(req) as Record<string, unknown>
+            return send(res, 200, await sv.retireShared(sctx, kind, b, { by: str(input.by, 'by'), ...(typeof input.why === 'string' && input.why ? { why: input.why } : {}), dryRun: input.dryRun === true }))
+          }
         }
         throw new RequestError(404, `no route for ${method} ${url.pathname}`)
       }
@@ -1158,7 +1553,14 @@ export function createHandler(config: ServiceConfig) {
       // Runs (docs/runs.md): GET runs, GET runs/<wf>/<run>[?rev=], GET runs/<wf>/<run>/file?path=,
       // POST runs/<wf>/<run>/ops {op, …, by, expectSeq}.
       if (b === 'runs') {
-        if (!file && method === 'GET') return send(res, 200, await listRuns(ws, undefined, config.exec ? ref => config.exec!.runRows(ws.reg.id, ref).jobs : undefined))
+        // The newest VIEW_RUNS by last change; `x-wfe-runs-omitted` says how many older ones are left out
+        // (`?all=1` lists every run).
+        if (!file && method === 'GET') {
+          const facts = config.exec ? (ref: RunRef, rec: RunRecord) => hostFacts(config.exec!, ws.reg.id, ref, rec) : undefined
+          const { runs, omitted } = url.searchParams.get('all') === '1' ? { runs: await listRuns(ws, undefined, facts), omitted: 0 } : await listNewestRuns(ws, undefined, facts)
+          res.setHeader('x-wfe-runs-omitted', String(omitted))
+          return send(res, 200, runs)
+        }
         // A person's request: the run with their words, queued for the executor.
         if (!file && method === 'POST') {
           const input = await body(req) as Record<string, unknown>
@@ -1168,44 +1570,22 @@ export function createHandler(config: ServiceConfig) {
           const { attachRequests, citeRequests, ConversationStore } = await import('./conversations.ts')
           const wanted = attachRequests(input.challenges), cites = citeRequests(input.cites)
           const attachments = wanted.length || cites.length ? await (async () => { const cs = config.conversations ?? new ConversationStore({ area, exec: needExec() }); try { return await cs.pinnedFor(wanted, cites) } finally { if (!config.conversations) cs.close() } })() : []
-          const r = await needExec().request({ workspace: ws.reg.id, workflow: str(input.workflow, 'workflow'), text: str(input.text, 'the request text'), author: str(input.author, 'author'), receipt: str(input.receipt, 'receipt'), by: typeof input.by === 'string' ? input.by : undefined, via: 'browser', predecessor, ...(typeof input.node === 'string' && input.node ? { node: input.node } : {}), ...(attachments.length ? { attachments } : {}) })
+          // big_long_task p3, p4: an accepted manifest (<id>@v<N>) given with the request.
+          const manifest = typeof input.manifest === 'string' && input.manifest ? await (await import('./manifests.ts')).resolveManifest(await manifestCtx(), input.manifest) : undefined
+          // ultracheap_task p1 (docs/assignments.md): {task, profiles: {default?, projects?}} the task assigns.
+          const assignment = input.assignment ? (() => { try { return validAssignment({ ...(input.assignment as object), by: str(input.author, 'author'), at: new Date().toISOString() }) } catch (e) { throw new RequestError(400, (e as Error).message) } })() : undefined
+          // situation_aware_workflow p1 (docs/cycles.md): {task, n, claim, policy?} of a claimed cycle, with its pinned manifest.
+          const cycle = input.cycle ? await (async () => { if (!manifest) throw new RequestError(400, 'a cycle is requested with its pinned manifest (manifest: <id>@v<N>)'); const c = input.cycle as Record<string, unknown>; return (await import('./manifests.ts')).cycleFor(area, { task: c.task, n: c.n, claim: c.claim, policy: c.policy, by: str(input.author, 'author') }, manifest.ref) })() : undefined
+          // workflow_oriented p3: a person's request that names no workflow is a freework run whose consultation chooses.
+          const notChosen = input.workflow === undefined || input.workflow === null || input.workflow === ''
+          const r = await needExec().request({ workspace: ws.reg.id, workflow: notChosen ? 'freework' : str(input.workflow, 'workflow'), ...(notChosen ? { notChosen: true } : {}), text: str(input.text, 'the request text'), author: str(input.author, 'author'), receipt: str(input.receipt, 'receipt'), by: typeof input.by === 'string' ? input.by : undefined, via: 'browser', predecessor, ...(typeof input.node === 'string' && input.node ? { node: input.node } : {}), ...(attachments.length ? { attachments } : {}), ...(manifest ? { manifest } : {}), ...(assignment ? { assignment } : {}), ...(cycle ? { cycle } : {}) })
           return send(res, r.duplicate ? 200 : 201, { ok: true, ...r })
         }
         const ref: RunRef = { workflow: parts[4] ?? '', run: parts[5] ?? '' }
         const sub = parts[6]
-        if (!ref.workflow || !ref.run || (parts.length > 7 && sub !== 'checkpoints' && sub !== 'presentations' && sub !== 'delegations' && sub !== 'reviews' && sub !== 'storage' && sub !== 'branches')) throw new RequestError(404, 'not found')
+        if (!ref.workflow || !ref.run || (parts.length > 7 && sub !== 'checkpoints' && sub !== 'presentations' && sub !== 'delegations' && sub !== 'reviews')) throw new RequestError(404, 'not found')
         if (!sub && method === 'GET') return send(res, 200, await runResponse(ws, ref, { rev: url.searchParams.get('rev') || undefined }))
         if (sub === 'exec' && method === 'GET') return send(res, 200, await needExec().runView(ws.reg.id, ref))
-        // The working copy's lifecycle (improve_wfrun p2, docs/storage.md): the
-        // view; a dry run answers here; the operation itself can take minutes,
-        // so it is started apart and the view follows it.
-        if (sub === 'storage' && !parts[7] && method === 'GET') return send(res, 200, await (await import('./retention.ts')).storageView(needExec(), ws, ref))
-        if (sub === 'storage' && (parts[7] === 'retire' || parts[7] === 'restore') && method === 'POST') {
-          const input = await body(req) as Record<string, unknown>
-          const by = typeof input.by === 'string' ? input.by.trim() : ''
-          if (!by) throw new RequestError(400, 'by is required: the name of who asks')
-          const m = await import('./retention.ts')
-          if (input.dryRun === true) return send(res, 200, parts[7] === 'retire' ? await m.retireRun(needExec(), ws, ref, { by, dryRun: true }) : await m.restoreRun(needExec(), ws, ref, { by, dryRun: true }))
-          const cli = fileURLToPath(new URL('../cli/wfe.ts', import.meta.url))
-          const p = spawn(process.execPath, [cli, 'run', parts[7], runKey(ref), '--by', by, '--workspace', ws.reg.id], { detached: true, stdio: 'ignore', env: { ...process.env, WFE_REGISTRY: config.registryFile, WFE_AREA: area } })
-          p.on('error', () => null)
-          p.unref()
-          return send(res, 202, { ok: true, started: parts[7] })
-        }
-        // Run branch cleanup (improve_wfrun p3, docs/storage.md): the same answer as wfe branches.
-        if (sub === 'branches') {
-          const m = await import('./branchCleanup.ts')
-          const c = await m.cleanupContext(needExec())
-          if (!parts[7] && method === 'GET') return send(res, 200, { ...await m.assess(c, ws, ref), limits: m.STORAGE_LIMITS, record: await m.readCleanupRecord(ws, ref) })
-          if ((parts[7] === 'delete' || parts[7] === 'recreate') && method === 'POST') {
-            const input = await body(req) as Record<string, unknown>
-            const by = typeof input.by === 'string' ? input.by.trim() : ''
-            if (!by) throw new RequestError(400, 'by is required: the name of who asks')
-            if (parts[7] === 'recreate') return send(res, 200, await m.recreateBranches(c, ws, ref, { by, dryRun: input.dryRun === true }))
-            if (!Array.isArray(input.refs)) throw new RequestError(400, 'refs is required: the exact repository, ref and oid the preview showed')
-            return send(res, 200, (await m.deleteSelection(c, async () => ws, [{ workspace: ws.reg.id, ref: runKey(ref), refs: input.refs as never }], { by, dryRun: input.dryRun === true }))[0])
-          }
-        }
         // What each attempt was prepared with and the next attempt now (p13, docs/context.md).
         if (sub === 'context' && method === 'GET') return send(res, 200, await (await import('./contextView.ts')).runContextView(needExec(), ws, ref))
         // A full check of an input set's or output's bytes, on a person's
@@ -1386,7 +1766,7 @@ export function createHandler(config: ServiceConfig) {
           // domain operations (target resolution, worker and process checks:
           // wfe delegate, wfe run assign|session), never as a bare record
           // (project_migration p8).
-          const offered = OPS.filter(o => o !== 'run.create' && !o.startsWith('attempt.') && !o.startsWith('presentation.') && !o.startsWith('input.') && !o.startsWith('output.') && !o.startsWith('delegation.') && !o.startsWith('review.') && !(['run.adjust', 'run.integrate', 'run.relocate', 'run.recover', 'run.assign', 'session.retire'] as string[]).includes(o))
+          const offered = OPS.filter(o => o !== 'run.create' && !o.startsWith('attempt.') && !o.startsWith('presentation.') && !o.startsWith('input.') && !o.startsWith('output.') && !o.startsWith('delegation.') && !o.startsWith('review.') && !(['run.adjust', 'run.integrate', 'run.relocate', 'run.recover', 'run.assign', 'session.retire', 'run.look-over'] as string[]).includes(o))
           if (!(offered as readonly string[]).includes(input.op as string)) throw new RequestError(400, `op must be one of ${offered.join(', ')} (attempts and presentation facts are the execution host's)`)
           const by = typeof input.by === 'string' ? input.by : ''
           if (!by.trim()) throw new RequestError(400, 'by is required: the name of who records this')
@@ -1401,15 +1781,24 @@ export function createHandler(config: ServiceConfig) {
           if (x && op.op === 'run.stop') { const rec = await x.stop(ws, ref, by, reason, 'browser'); return send(res, 200, { ok: true, seq: rec.seq, record: rec }) }
           if (x && op.op === 'run.cancel') { const { record: rec, cleanup } = await x.cancel(ws, ref, by, reason, 'browser'); return send(res, 200, { ok: true, seq: rec.seq, record: rec, cleanup }) }
           if (x && op.op === 'run.resume') { const r = await x.resume(ws, ref, by, reason, 'browser', typeof op.receipt === 'string' ? op.receipt : undefined, typeof op.profile === 'string' && op.profile.trim() ? { profile: op.profile.trim() } : {}); return send(res, 200, { ok: true, seq: r.record.seq, record: r.record, job: r.job }) }
-          const r = await runOp(ws, ref, op as unknown as OpInput, { by, via: 'browser', expectSeq, advice })
+          // workflow_oriented p3 ex1: a choice's hand-back question is the service's on every route, as
+          // `wfe run choice` composes it; a question supplied here is refused.
+          if (op.op === 'run.choice') {
+            if (op.question !== undefined) throw new RequestError(400, 'a choice carries no question of its own: the service composes the hand-back question (what the other workflow serves, the reasons, the node reached, the guides given, what changed). Post {op: run.choice, mode, target: {project, workflow}, because} or use wfe run choice', { code: 'choice-question' })
+            const t = op.target as { project?: unknown; workflow?: unknown } | undefined
+            const { choiceOp } = await import('./handBack.ts')
+            const composed = await choiceOp({ registryFile: config.registryFile, area, gitea: config.gitea }, ws, ref, { mode: op.mode === 'other' ? 'other' : 'here', target: t ? `${String(t.project ?? '')}/${String(t.workflow ?? '')}` : undefined, because: typeof op.because === 'string' ? op.because : '' })
+            for (const k of Object.keys(op)) if (!['op', 'attempt', 'receipt', 'operator'].includes(k)) delete (op as Record<string, unknown>)[k]
+            Object.assign(op, composed)
+          }
+          const r = await runOp(ws, ref, op as unknown as OpInput, { by, via: 'browser', expectSeq, advice }).catch(e => { x?.refused(typeof op.attempt === 'string' ? op.attempt : undefined, op, e); throw e })
           const extra: Record<string, unknown> = { duplicate: r.duplicate ?? false }
           // The host that executes the run (executor.host); executor.name is
           // the agent identity since p6 and differs from it when a workflow
           // names its agent (project_migration p1: browser answers waited for
           // reconcile, browser decisions were never published).
           if (x && hostOf(r.record.executor) === x.executor) {
-            if (op.op === 'question.answer') extra.job = await x.afterAnswer(ws, ref, String(op.question)) // persisted first, then queued
-            if (op.op === 'instruction.receive') { const id = Object.keys(r.record.instructions ?? {}).at(-1); if (id) extra.job = await x.afterInstruction(ws, ref, id) }
+            if (op.op === 'question.answer' || op.op === 'instruction.receive') extra.job = (await x.continue(ws, ref)).job // persisted first, then queued
             if (op.op === 'run.decide' && !r.duplicate) extra.checkpoint = await x.afterDecision(ws, ref, String(op.decision)).catch(e => ({ state: 'failed', error: (e as Error).message }))
           }
           return send(res, 200, { ok: true, seq: r.record.seq, record: r.record, ...extra })
@@ -1440,6 +1829,23 @@ export function createHandler(config: ServiceConfig) {
         const ctx: import('./access.ts').AccessContext = { registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem }
         const r = await (await import('./workspaceSync.ts')).syncWorkspace(ctx, ws, { dryRun: input.dryRun === true })
         return send(res, r.ok ? 200 : 409, r)
+      }
+      // general_workflow p4: a project's shared workflows, its own copy of one, and its references.
+      if (b === 'shared-workflows' || b === 'shared-references') {
+        const sv = await import('./sharedService.ts')
+        const sctx = { registryFile: config.registryFile, area, gitea: config.gitea, giteaProblem: config.giteaProblem }
+        if (b === 'shared-workflows' && !file && method === 'GET') return send(res, 200, await sv.projectShared(sctx, ws))
+        if (b === 'shared-workflows' && file && action === 'copy' && method === 'POST') {
+          const input = await body(req) as Record<string, unknown>
+          return send(res, 200, await sv.copyToProject(sctx, ws, file, { as: str(input.as, 'as'), name: typeof input.name === 'string' && input.name.trim() ? input.name.trim() : undefined, by: str(input.by, 'by') }))
+        }
+        if (b === 'shared-references' && file && method === 'GET') return send(res, 200, await sv.referenceFacts(sctx, ws, file))
+        if (b === 'shared-references' && file && (method === 'PUT' || method === 'DELETE')) {
+          const input = await body(req) as Record<string, unknown>
+          const r = await sv.putReference(sctx, ws, file, { ...(method === 'DELETE' ? { remove: true } : { reference: (isObj(input.reference) ? input.reference : {}) as never }), by: str(input.by, 'by'), dryRun: input.dryRun === true })
+          return send(res, 200, r)
+        }
+        throw new RequestError(404, `no route for ${method} ${url.pathname}`)
       }
       if (b === 'workflows' && !file) {
         if (method === 'GET') return send(res, 200, (await ws.workflowSummaries()).list)

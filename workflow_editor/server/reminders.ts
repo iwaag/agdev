@@ -111,8 +111,9 @@ export async function workSignals(ws: Workspace, record: RunRecord, explained: [
 // the caller continues (--yes) or is WFE itself (no advice).
 // Several boundaries of one operation (a post that reports and completes its
 // node) give one response, with the delegated results' reminders (fix6).
-export async function adviseOrRefuse(ws: Workspace, advice: Advice | undefined, b: Boundary | Boundary[], f: { record: RunRecord; after: RunRecord; graph: RunGraph; authored: Pick<Workflow, 'nodes'> | undefined; catalog: RunCatalog }): Promise<void> {
-  if (!advice || advice.yes) return
+// doer p1: with --yes the reminders are still evaluated and returned (what was passed, recorded on the entry).
+export async function adviseOrRefuse(ws: Workspace, advice: Advice | undefined, b: Boundary | Boundary[], f: { record: RunRecord; after: RunRecord; graph: RunGraph; authored: Pick<Workflow, 'nodes'> | undefined; catalog: RunCatalog }): Promise<Reminder[]> {
+  if (!advice) return []
   const bs = [b].flat()
   const now = new Date().toISOString()
   const paths = advice.delegatedOnly || bs.every(x => x.kind === 'present') ? null : await changedPaths(ws, f.after)
@@ -123,7 +124,7 @@ export async function adviseOrRefuse(ws: Workspace, advice: Advice | undefined, 
   if (!advice.delegatedOnly) for (const x of bs) for (const r of evaluate(x, { ...f, signals, changedByNode, extra: advice.extra })) put(r)
   const completesRun = bs.some(x => x.kind === 'complete') && endsWork(f.record, f.after)
   if (advice.assess && (bs.some(x => x.kind === 'report') || completesRun) && Object.keys(f.after.delegations ?? {}).length) for (const r of await advice.assess(f.after)) put(r)
-  if (!reminders.length) return
+  if (!reminders.length || advice.yes) return reminders
   const what = advice.what ?? bs.map(describe).join(' and ')
   throw new RequestError(409, reminderText(reminders, what), { code: 'reminder', boundaries: bs.map(x => x.kind), reminders })
 }

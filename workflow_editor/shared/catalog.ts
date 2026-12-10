@@ -48,7 +48,8 @@ export const OLD_LAYOUT_PROBLEM = 'an old layout (mind.yaml, catalog.yaml, brain
 
 // The one rule for braindumps: any braindump.md under braindumps/episodes/, at
 // any depth, is a braindump. Its folder path below braindumps/episodes/ is its
-// identity; a review.md beside it is its review. Every other file there is the
+// identity; a review.md beside it is its review; a file its metadata.yaml lists
+// under `attachments` is its attachment. Every other file there is the
 // owner's and is not read. Moving a folder makes a different braindump.
 export const SEGMENT_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,63}$/
 export const MAX_BRAINDUMP_DEPTH = 8
@@ -73,7 +74,6 @@ export const METADATA_FILE = 'metadata.yaml'
 export const METADATA_SCHEMA = 'ag.braindump-metadata.v1'
 export const metadataPath = (id: string) => `${EPISODES_DIR}/${id}/${METADATA_FILE}`
 export const RECOMMENDED_TAG = 'mybraindump'
-export const EXAMPLE_TAGS = [RECOMMENDED_TAG, 'style', 'desire', 'bounty', 'public', 'private'] as const
 export const MAX_TAGS = 32
 export const MAX_TAG_LENGTH = 64
 // One tag as written: trimmed, a leading # dropped. null with a reason when it cannot be stored.
@@ -97,6 +97,58 @@ export function normalizeTags(raw: readonly string[]): { tags: string[]; problem
   return { tags, problems }
 }
 export const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+// attach_to_braindump p1: files a braindump holds beside its text. metadata.yaml
+// `attachments` lists sibling filenames (`attachments: [sketch.png, notes.txt]`);
+// a listed file is the braindump's and moves, archives and is removed with it.
+// Every other file of the folder stays the owner's. Each nested braindump lists
+// its own. The bytes are stored as they are, so Gitea and a checkout read them too.
+export const RESERVED_FILES = [BRAINDUMP_FILE, REVIEW_FILE, METADATA_FILE, 'README.md', '.gitkeep'] as const
+export const MAX_ATTACHMENTS = 64
+export const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
+export const MAX_ATTACHMENT_NAME_BYTES = 200
+export const attachmentPath = (id: string, name: string) => `${EPISODES_DIR}/${id}/${name}`
+// One filename as written: NFC (a macOS name typed in Japanese compares equal), trimmed.
+export const normalizeAttachmentName = (raw: string) => String(raw).normalize('NFC').trim()
+// Why a filename cannot be an attachment, or null. A single filename: no path
+// component, not hidden, no control character, not a file the catalog reads itself.
+export function attachmentNameProblem(name: string): string | null {
+  if (!name) return 'an empty filename'
+  if (name !== name.normalize('NFC') || name !== name.trim()) return `"${name}" is not written as one trimmed NFC filename`
+  if (/[/\\]/.test(name)) return `"${name}" holds a path separator: give one filename`
+  if (name === '.' || name === '..' || name.startsWith('.')) return `"${name}" is a hidden or relative name`
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(name)) return `"${name}" holds a control character`
+  if (new TextEncoder().encode(name).length > MAX_ATTACHMENT_NAME_BYTES) return `"${name.slice(0, 20)}…" is longer than ${MAX_ATTACHMENT_NAME_BYTES} bytes`
+  if (RESERVED_FILES.some(r => r.toLowerCase() === name.toLowerCase())) return `"${name}" is a file the catalog keeps itself`
+  return null
+}
+export const sameAttachment = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+export type AttachmentKind = 'image' | 'audio' | 'video' | 'text' | 'other'
+const KIND_BY_EXT: Record<string, AttachmentKind> = {
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', avif: 'image', svg: 'image',
+  mp3: 'audio', wav: 'audio', ogg: 'audio', oga: 'audio', m4a: 'audio', flac: 'audio', aac: 'audio', opus: 'audio',
+  mp4: 'video', webm: 'video', mov: 'video', m4v: 'video',
+  txt: 'text', md: 'text', markdown: 'text', csv: 'text', log: 'text', json: 'text', yaml: 'text', yml: 'text', toml: 'text',
+}
+export const attachmentKind = (name: string): AttachmentKind => KIND_BY_EXT[/\.([^.]+)$/.exec(name)?.[1]?.toLowerCase() ?? ''] ?? 'other'
+// A standard relative Markdown link to an attachment beside braindump.md. The
+// label escapes \ [ ]; the target percent-encodes everything but unreserved
+// characters, so spaces, parentheses and Japanese names survive any renderer.
+export const attachmentHref = (name: string) => `./${encodeURIComponent(name).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`
+export const attachmentLink = (name: string, label = name) => `[${label.replace(/[\\[\]]/g, c => `\\${c}`)}](${attachmentHref(name)})`
+// The attachment names a text links to by a relative link to its own folder (./name or name).
+export function linkedAttachments(text: string, names: readonly string[]): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(/\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g)) {
+    let t = m[1].replace(/[#?].*$/, '').replace(/^\.\//, '')
+    if (!t || t.includes('/') || /^[a-z][a-z0-9+.-]*:/i.test(t)) continue
+    try { t = decodeURIComponent(t) } catch { /* as written */ }
+    const n = names.find(x => x === t.normalize('NFC'))
+    if (n && !out.includes(n)) out.push(n)
+  }
+  return out
+}
 
 // user_catalog p6 ex2: tags written in the text. A token #name — at the start
 // of a line or after white space, beginning with a letter of any script, then
@@ -160,13 +212,23 @@ export const ROLES = {
   'conversation-archive': { kind: 'project', what: 'holds archived conversations' },
   'conversation-page': { kind: 'project', what: 'serves the conversation page (/hangout/)' },
   'dialogue-renderer': { kind: 'project', what: 'renders character dialogue lines' },
+  // purify_agdev p2: the browser UI of WFE (page and embed), deployed apart from the core and served at /wfe/.
+  'editor-page': { kind: 'project', what: 'serves the workflow editor page and its embeddable graph (/wfe/)' },
+  // aggressive_modularization p1: the project's service `workbench` is the page; the core only links to it (docs/summon.md).
+  'workbench-page': { kind: 'project', what: 'serves the page where a person works in the tools of every project' },
+  // doer p1: the project whose methods/ the core reads (docs/execution-methods.md).
+  'execution-methods': { kind: 'project', what: 'declares execution methods: how attempts carry a run through its nodes' },
 } as const satisfies Record<string, { kind: 'workflow' | 'project'; what: string }>
 export type RoleName = keyof typeof ROLES
 export const ROLE_NAMES = Object.keys(ROLES) as RoleName[]
 
 // adopted: already present in the installation, described after the fact;
-// summoned: to be obtained from `source` at `commit` (apply, phase 2).
-export const ENTRY_STATES = ['adopted', 'summoned'] as const
+// summoned: to be obtained from `source` at `commit` (apply, phase 2);
+// created (cluster_building p1): made here (wfe summon create), never fetched;
+// `source` is this installation's root repository, `commit` its first commit.
+// shared (shared_remote p1): used in place on another installation's Gitea on the LAN (`source`), at least at
+// `commit` of its default branch; registered with that origin, never copied here.
+export const ENTRY_STATES = ['adopted', 'summoned', 'created', 'shared'] as const
 export type EntryState = typeof ENTRY_STATES[number]
 
 export interface CatalogDoc { schema: string; owner: string; title: string }
@@ -179,14 +241,49 @@ export interface SummonEntry {
   roles: Record<string, string | true>
   state: string
   note?: string
+  // bind_braindump_to_projects p1: braindumps the owner set on this project in this
+  // installation, each with a note in the owner's words. `because` says why the
+  // project is here; `bound` says what its agents are to follow. Each is given
+  // whole to every run and authoring session of the project (server/context.ts).
+  bound?: BoundItem[]
 }
+// braindump: the shape of a `because` item (cluster: prefix included). note: free text, may be empty.
+export interface BoundItem { braindump: string; note: string }
+export const MAX_BOUND_NOTE = 1000
 export interface Summonplan {
   schema: string
   name: string
   intent: string
+  // With a cluster catalog (cluster_building p1): the cluster catalog's URL; `grounds`
+  // is then that catalog's commit the plan was written against.
+  cluster?: string
   grounds: string
+  // bind_braindump_to_projects p2: braindumps the owner bound to every project of the plan.
+  // An entry's own binding of the same braindump replaces it for that project (boundFor).
+  bound?: BoundItem[]
   entries: SummonEntry[]
 }
+// What one project of the plan is given by bindings: its entry's own, then each plan-wide
+// binding whose braindump the entry does not bind itself. One item per braindump. A project
+// outside the plan is given nothing.
+export interface EffectiveBound extends BoundItem { from: 'entry' | 'plan' }
+export function boundFor(plan: Pick<Summonplan, 'bound' | 'entries'> | null | undefined, project: string): EffectiveBound[] {
+  const e = plan?.entries.find(x => x.project === project)
+  if (!plan || !e) return []
+  const out: EffectiveBound[] = []
+  const seen = new Set<string>()
+  for (const [list, from] of [[e.bound ?? [], 'entry'], [plan.bound ?? [], 'plan']] as const) for (const x of list) {
+    if (seen.has(x.braindump)) continue
+    seen.add(x.braindump)
+    out.push({ ...x, from })
+  }
+  return out
+}
+
+// cluster_building p1: a ground in the cluster's catalog (the parent's, read by a
+// child): cluster:braindumps/episodes/<path>/braindump.md.
+export const CLUSTER_PREFIX = 'cluster:'
+export const clusterPathOf = (because: string): string | null => because.startsWith(CLUSTER_PREFIX) ? because.slice(CLUSTER_PREFIX.length) : null
 
 // `roles`: the core roles the project can fill, in a plan entry's shape (a summoner copies it into a plan).
 export interface SharedProject { project: string; source: string; commit?: string; description: string; because: string[]; roles: Record<string, string | true> }
@@ -253,18 +350,35 @@ export function summonplanFromData(raw: unknown): { plan: Summonplan; issues: Sh
   plan.name = text(r, 'name', '$', issues)
   plan.intent = text(r, 'intent', '$', issues)
   plan.grounds = text(r, 'grounds', '$', issues)
+  if (r.cluster !== undefined && r.cluster !== null) plan.cluster = text(r, 'cluster', '$', issues)
+  const planBound = boundFrom(r, '$', issues)
+  if (planBound) plan.bound = planBound
   const entries = r.entries === undefined || r.entries === null ? [] : Array.isArray(r.entries) ? r.entries : (issues.push({ path: '$.entries', message: 'expected a sequence' }), [])
   entries.forEach((e, i) => {
     const p = `$.entries[${i}]`
     if (!isRecord(e)) { issues.push({ path: p, message: 'expected a mapping' }); return }
     const roles = rolesFrom(e, p, issues)
+    const bound = boundFrom(e, p, issues)
     plan.entries.push({
       project: text(e, 'project', p, issues), source: text(e, 'source', p, issues), commit: text(e, 'commit', p, issues),
       because: texts(e, 'because', p, issues), roles, state: text(e, 'state', p, issues),
       ...(e.note !== undefined && e.note !== null ? { note: text(e, 'note', p, issues) } : {}),
+      ...(bound ? { bound } : {}),
     })
   })
   return { plan, issues }
+}
+
+function boundFrom(e: Record<string, unknown>, p: string, issues: ShapeIssue[]): BoundItem[] | null {
+  if (e.bound === undefined || e.bound === null) return null
+  if (!Array.isArray(e.bound)) { issues.push({ path: `${p}.bound`, message: 'expected a sequence of {braindump, note}' }); return null }
+  const out: BoundItem[] = []
+  e.bound.forEach((x, k) => {
+    const at = `${p}.bound[${k}]`
+    if (!isRecord(x)) { issues.push({ path: at, message: 'expected a mapping {braindump, note}' }); return }
+    out.push({ braindump: text(x, 'braindump', at, issues), note: text(x, 'note', at, issues) })
+  })
+  return out
 }
 
 function rolesFrom(e: Record<string, unknown>, p: string, issues: ShapeIssue[]): Record<string, string | true> {
@@ -302,7 +416,10 @@ const err = (code: string, message: string, field?: string): Issue => ({ severit
 const warn = (code: string, message: string, field?: string): Issue => ({ severity: 'warning', code, message, ...(field ? { field } : {}) })
 
 // What the repository offers to resolve references against.
-export interface CatalogRefs { braindumps?: string[] /* paths present, e.g. braindumps/episodes/x/braindump.md */ }
+// cluster: paths present in the cluster's catalog (cluster_building p1); null: this
+// installation reads no cluster catalog, so a cluster: ground is refused; absent: not checked.
+// clusterUrl: the cluster catalog this installation reads (a plan naming another is warned).
+export interface CatalogRefs { braindumps?: string[] /* paths present, e.g. braindumps/episodes/x/braindump.md */; cluster?: string[] | null; clusterUrl?: string }
 
 export function validateMycatalog(m: CatalogDoc): Issue[] {
   const issues: Issue[] = []
@@ -312,16 +429,26 @@ export function validateMycatalog(m: CatalogDoc): Issue[] {
   return issues
 }
 
+export const sameGitUrl = (a: string, b: string) => { const n = (u: string) => u.trim().replace(/\/\/[^@/]+@/, '//').replace(/\/+$/, '').replace(/\.git$/, ''); return n(a) === n(b) }
+
 // A source is any Git URL: http(s), ssh, git, scp-like or a local path.
 const looksLikeGitUrl = (s: string) => /^(https?|ssh|git|file):\/\/\S+$/.test(s) || /^[\w.-]+@[\w.-]+:\S+$/.test(s) || /^\/\S+$/.test(s)
 
-function becauseIssues(because: string[], at: string, ctx: CatalogRefs): Issue[] {
+// key: the list checked, `because` or `bound` (the same item shape; the codes are <key>-path, …).
+function becauseIssues(because: string[], at: string, ctx: CatalogRefs, key: 'because' | 'bound' = 'because'): Issue[] {
   const issues: Issue[] = []
   because.forEach(b => {
-    if (braindumpIdOfPath(b) === null) issues.push(err('because-path', `${at}: because "${b}" is not ${EPISODES_DIR}/<path>/${BRAINDUMP_FILE}.`, 'because'))
-    else if (ctx.braindumps && !ctx.braindumps.includes(b)) issues.push(err('because-missing', `${at}: because "${b}" does not exist in the catalog.`, 'because'))
+    const cp = clusterPathOf(b)
+    if (cp !== null) {
+      if (braindumpIdOfPath(cp) === null) issues.push(err(`${key}-path`, `${at}: ${key} "${b}" is not ${CLUSTER_PREFIX}${EPISODES_DIR}/<path>/${BRAINDUMP_FILE}.`, key))
+      else if (ctx.cluster === null) issues.push(err(`${key}-cluster`, `${at}: ${key} "${b}" names the cluster's catalog, and this installation reads none (wfe catalog cluster use <url>).`, key))
+      else if (ctx.cluster && !ctx.cluster.includes(cp)) issues.push(err(`${key}-missing`, `${at}: ${key} "${b}" does not exist in the cluster's catalog.`, key))
+      return
+    }
+    if (braindumpIdOfPath(b) === null) issues.push(err(`${key}-path`, `${at}: ${key} "${b}" is not ${EPISODES_DIR}/<path>/${BRAINDUMP_FILE}.`, key))
+    else if (ctx.braindumps && !ctx.braindumps.includes(b)) issues.push(err(`${key}-missing`, `${at}: ${key} "${b}" does not exist in the catalog.`, key))
   })
-  if (new Set(because).size !== because.length) issues.push(warn('because-duplicate', `${at}: because lists a braindump twice.`, 'because'))
+  if (new Set(because).size !== because.length) issues.push(warn('because-duplicate', `${at}: because lists a braindump twice.`, key))
   return issues
 }
 
@@ -331,8 +458,15 @@ export function validateSummonplan(p: Summonplan, ctx: CatalogRefs = {}, fileNam
   if (!PLAN_NAME_PATTERN.test(p.name)) issues.push(err('name-invalid', `name "${p.name}" must match ${PLAN_NAME_PATTERN.source}.`, 'name'))
   else if (fileName && fileName !== p.name) issues.push(err('name-file', `name "${p.name}" differs from its file name "${fileName}".`, 'name'))
   if (!p.intent.trim()) issues.push(warn('intent-missing', 'intent is empty.', 'intent'))
+  const clusterGrounds = (p.bound ?? []).some(x => clusterPathOf(x.braindump) !== null) || p.entries.some(e => [...e.because, ...(e.bound ?? []).map(x => x.braindump)].some(b => clusterPathOf(b) !== null))
+  if (clusterGrounds && !p.cluster?.trim()) issues.push(err('cluster-missing', `a because or a bound names the cluster's catalog (${CLUSTER_PREFIX}…): the plan says which with cluster: <url>, and grounds is that catalog's commit.`, 'cluster'))
+  else if (p.cluster && ctx.clusterUrl !== undefined && !sameGitUrl(p.cluster, ctx.clusterUrl)) issues.push(warn('cluster-other', `cluster "${p.cluster}" is not the cluster catalog this installation reads (${ctx.clusterUrl || 'none'}).`, 'cluster'))
   if (!p.grounds) issues.push(warn('grounds-missing', 'grounds (the catalog commit the plan was written against) is missing.', 'grounds'))
   else if (!COMMIT_PATTERN.test(p.grounds)) issues.push(err('grounds-shape', `grounds "${p.grounds}" is not a full commit id.`, 'grounds'))
+  if (p.bound) {
+    issues.push(...becauseIssues(p.bound.map(x => x.braindump), 'the plan', ctx, 'bound'))
+    for (const x of p.bound) if (x.note.length > MAX_BOUND_NOTE) issues.push(err('bound-note', `the plan: the note of bound "${x.braindump}" is longer than ${MAX_BOUND_NOTE} characters.`, 'bound'))
+  }
   const seen = new Set<string>()
   const filled = new Map<string, string>()
   p.entries.forEach((e, i) => {
@@ -347,6 +481,10 @@ export function validateSummonplan(p: Summonplan, ctx: CatalogRefs = {}, fileNam
     if (!e.commit) issues.push((e.state === 'adopted' ? warn : err)('commit-missing', `${at}: commit is missing; ${e.state === 'adopted' ? 'an adopted entry still says which revision was described' : 'apply needs an exact revision'}.`, 'commit'))
     else if (!COMMIT_PATTERN.test(e.commit)) issues.push(err('commit-shape', `${at}: commit "${e.commit}" is not a full commit id.`, 'commit'))
     issues.push(...becauseIssues(e.because, at, ctx))
+    if (e.bound) {
+      issues.push(...becauseIssues(e.bound.map(x => x.braindump), at, ctx, 'bound'))
+      for (const x of e.bound) if (x.note.length > MAX_BOUND_NOTE) issues.push(err('bound-note', `${at}: the note of bound "${x.braindump}" is longer than ${MAX_BOUND_NOTE} characters.`, 'bound'))
+    }
     issues.push(...roleIssues(e.roles, at))
     for (const role of Object.keys(e.roles)) {
       if (!(role in ROLES)) continue

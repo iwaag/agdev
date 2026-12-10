@@ -13,11 +13,15 @@ Cloud storage, resource discovery, credential distribution and general
 service orchestration are not part of p7: the only serving kind is a local
 HTTP server for a bundle of files.
 
+A presentation is one frozen revision of one run's result and ends at review
+or cleanup. A program that must stay available afterwards, at the project's
+current state, is a project service ([services.md](services.md)).
+
 ## Where things live
 
 | Fact | Authority |
 | --- | --- |
-| The presented files, frozen | `devdocs/runs/<wf>/<run>/presentations/<p>/` (`content/…`, `review.md`, `manifest.json`) — written once by the file layer, published with the run |
+| The presented files, frozen | `devdocs/runs/<wf>/<run>/presentations/<p>/` (`content/…`, `review.md`, `manifest.json`) — written once by the file layer, published with the run as its record mode allows (under `documents`: `review.md` and `manifest.json`) |
 | The presentation's identity, revision, review document, originating node, lifecycle facts | `run.json` → `presentations.<p>` and the history entries that changed it |
 | The question that asked about it and the decision bound to it | `run.json` → `questions.<q>.presentation`, `decisions[].confirmation.presentation` |
 | Serving instances: process, port, bind address, owner token, start signature, log | `<area>/.local/present/present.sqlite` (this host; ignored) |
@@ -193,10 +197,13 @@ stopped by its cleanup node.
 `usages`: which review round uses which instance, `started` by it or
 `reused` (already serving), and while it is `active`. A round's cleanup
 keeps an instance another active round uses, or one kept on request; `wfe
-present status` names the rounds. Bundles live in the run's copy, which is
-never deleted by WFE (storage.md *Lifetime*), so a referenced bundle stays
-readable after the child's integration; a missing or altered one is a
-visible start failure of the round, never replaced.
+present status` names the rounds. Bundles live in the run's envelope, which
+the discard pass deletes after its keep; an available presentation keeps its
+run from being discarded (storage.md *Lifetime*). A missing or altered bundle
+is a visible start failure of the round, never replaced. Under the record mode
+`documents` (controllable_run p4) only `review.md` and `manifest.json` of a
+presentation are committed; `content/` goes with the envelope, and a result to
+keep after review is published to a shared area by the run.
 
 ## Confirmation bound to a presentation
 

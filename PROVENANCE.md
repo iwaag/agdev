@@ -25,14 +25,15 @@ time from GitHub.
 
 | Source | Why |
 | --- | --- |
-| The earlier site front, `agentroom`, a Slack integration | No screen of the core; `/hangout/` and `/wfe/` are served by `install/web`. |
+| The browser UI of WFE (page, embed, Vite build) | No longer part of the core: the page is the separate project `agdevgui` (role `editor-page`). `install/web` serves whatever project fills the role, and answers 503 naming it until one does. |
+| The earlier site front, `agentroom`, a Slack integration | No screen of the core. |
 | agobserver's retired chat-channel conversation monitor and its watch listener | Only the workflow monitor and watchdog run. |
 | Retired or optional tools | A notifier for ComfyUI is added only where an installation has ComfyUI. |
 | Cluster inventory and host-management tooling | Cluster management is a managed project, not part of an installation. |
 | Every run store, conversation, incident and credential | State of one installation; an installation starts from `install/` and exact source revisions. |
 | Development episode notes and run records, the showcase page | History written for one installation; no outside reader needs it. |
 
-Projects an installation develops (warden, ponderer, aghangout, …) are separate repositories with
+Projects an installation develops (warden, ponderer, aghangout, agdevgui, …) are separate repositories with
 their own development; they are summoned from a summonplan, not part of this tree.
 
 The core refers to one project by URL and exact commit, not by content: the summoner, in

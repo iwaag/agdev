@@ -40,8 +40,11 @@ by the retired Zulip route (`route` unset) that is still open is closed as
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
+import tomllib
+from pathlib import Path
 from typing import Any, Callable
 
 from . import wfclassify as wc
@@ -50,10 +53,15 @@ from . import wfclassify as wc
 WORK_OPS = ("node.progress", "node.complete", "question.ask", "node.wait", "artifact.attach", "node.fail", "presentation.register")
 
 #: The recovery workflow is configuration only (`[recovery] workflow`, rendered from the recovery role, summoner p2).
+#: Node types an agent performs (workflow_editor shared/model.ts); talk, workflow__talk and review are a person's.
+AGENT_NODE_TYPES = ("study", "do", "delegate")
+#: How a rule's action ends badly (its agreement's review): continued and interrupted again, held, or left to a person.
+BAD_RULE_OUTCOMES = ("interrupted-again", "held", "manual", "handed-off", "stuck", "no-action")
+
 DEFAULTS = {"ack_timeout": 1800.0, "max_assignments": 2, "verify_timeout": 3600.0, "requester": "Observer"}
 
 
-def request_text(inc, f: wc.Finding, n: int) -> str:
+def request_text(inc, f: wc.Finding, n: int, seen: str | None = None) -> str:
     ev = f.evidence or {}
     attempts = ev.get("attempts") or {}
     last = attempts.get("last") or {}
@@ -76,6 +84,7 @@ def request_text(inc, f: wc.Finding, n: int) -> str:
         *session_lines(ev, ref, ws),
         f"- running nodes: {ev.get('active')}; ready: {ev.get('ready')}; earlier recoveries: {len(ev.get('recoveries') or [])}",
         *cause_lines(ev),
+        *([seen] if seen else []),
         *delegation_lines(ev),
         f"- unpublished checkpoints / integration: {json.dumps(ev.get('publication'))} / {json.dumps(ev.get('integration'))}",
         "",
@@ -105,6 +114,30 @@ def cause_lines(ev: dict) -> list[str]:
     if len(ends) > 1:
         out.append("- recent attempt ends: " + "; ".join(f"`{e.get('attempt')}` {e.get('outcome')}{_cause_suffix(e)}{', recovered' if e.get('recovered') else ''}" for e in ends))
     return out
+
+
+def seen_line(db, inc, f: wc.Finding) -> str | None:
+    """How often this cause was seen before, for this workflow and anywhere, and how those incidents ended
+    (controllable_run p3): one query on the incidents table, no counter of its own."""
+    ev = f.evidence or {}
+    code = ((ev.get("hold") or {}).get("cause") or {}).get("code")
+    if not code:
+        return None
+    workflow = str(inc["ref"]).split("/")[0]
+    rows = db.execute("SELECT workspace, ref, outcome FROM incidents WHERE id != ? AND state = 'closed' AND json_extract(evidence, '$.hold.cause.code') = ?",
+                      (inc["id"], code)).fetchall()
+    def ends(rs) -> str:
+        c: dict[str, int] = {}
+        for r in rs:
+            c[r["outcome"] or "open"] = c.get(r["outcome"] or "open", 0) + 1
+        return ", ".join(f"{k} {v}" for k, v in sorted(c.items(), key=lambda kv: -kv[1]))
+    here = [r for r in rows if r["workspace"] == inc["workspace"] and str(r["ref"]).split("/")[0] == workflow]
+    same = [r for r in here if r["ref"] == inc["ref"]]
+    parts = [f"`{code}` seen before in {len(rows)} closed incident{'s' if len(rows) != 1 else ''} ({ends(rows) or 'none'})"]
+    parts.append(f"{len(here)} of them in {inc['workspace']} {workflow} ({ends(here) or 'none'})")
+    if same:
+        parts.append(f"{len(same)} on this run ({ends(same)})")
+    return "- seen before (Observer's incidents): " + "; ".join(parts) + ". agent/incidents.md says what has resolved it."
 
 
 def delegation_lines(ev: dict) -> list[str]:
@@ -179,10 +212,12 @@ class Recoverer:
         iid, n = inc["id"], int(a["n"])
         key, receipt = self.receipt_of(iid, n)
         about = f"incident {iid} assignment {n}" + (f" (after {self.receipt_of(iid, n - 1)[1]})" if n > 1 else "")
+        # fixes/run-status-gaps: the run it is about, so that run reads "Recovering" while this one is open.
         argv = [*m.s.wfe, "submit", "--json", "--requester", str(self.cfg["requester"]), "--workflow", self.workflow, "--key", key, "--text-file", "-", "--about", about,
+                "--subject", f"{inc['workspace']}:{inc['ref']}",
                 *(["--workspace", str(self.cfg["workspace"])] if self.cfg.get("workspace") else [])]
         try:
-            proc = subprocess.run(argv, input=request_text(inc, f, n), capture_output=True, text=True, timeout=180)
+            proc = subprocess.run(argv, input=request_text(inc, f, n, _seen(m, inc, f)), capture_output=True, text=True, timeout=180)
             out = json.loads(proc.stdout or "{}") if proc.stdout.strip().startswith("{") else {}
             error = None if proc.returncode == 0 and out.get("ok") else (out.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")[:400]
         except Exception as e:  # noqa: BLE001 - a WFE that cannot be reached leaves it pending
@@ -231,11 +266,15 @@ class Recoverer:
                 continue  # the record still has the attempt open: the executor ends it first (then interrupted/unknown)
             rows = m.store.assignments(inc["id"])
             if not rows:
+                if self.continue_by_rule(m, inc, f, now):
+                    continue
                 self.assign(m, inc, f, 1, now)
                 continue
             a = rows[-1]
             if a["closed"] is not None:
                 continue
+            if a["route"] == "rule":
+                continue  # continued by an agreed rule: verification decides, as for an agent's recovery
             if a["route"] != "wfe":
                 # Journaled by the retired Zulip route: nothing reads that post any more.
                 self.next_or_escalate(m, inc, f, a, now, "its request was a Zulip post, a route retired in cluster_teamwork p5", "retired-route")
@@ -256,6 +295,157 @@ class Recoverer:
             self.next_or_escalate(m, inc, f, a, now, f"the recovery run {rr['identity']['workflow']}/{rr['identity']['run']} ended ({rr.get('situation')}) without continuing the run", "no-action", handoff=rr)
         elif now - float(a["acknowledged"] or a["submitted"]) > float(self.cfg["verify_timeout"]):
             self.next_or_escalate(m, inc, f, a, now, f"the recovery run took it up {self.cfg['verify_timeout']:.0f} s ago and has not acted", "stuck")
+
+    # ---- agreed automation (controllable_run p3 ex1) ------------------------------------------
+
+    def automation(self) -> dict[str, Any]:
+        """The agreed automations in force: `automation.toml` beside Observer's settings (not rendered by the
+        installer, so an agreement's setting survives an activation). Read at every look: deleting an
+        entry switches it off for the next incident."""
+        path = self.cfg.get("automation_file")
+        if not path or not Path(str(path)).exists():
+            return {}
+        try:
+            return tomllib.loads(Path(str(path)).read_text())
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            self.log(f"automation: {path} not read ({e}); no rule acts")
+            return {}
+
+    def continue_by_rule(self, m, inc, f: wc.Finding, now: float) -> bool:
+        """`left_ready` (agreement auto-left-ready-continue, pj-warden devdocs/automation/): a first-time
+        `left-ready` interruption whose ready nodes are all an agent's is continued by `run.recover` with a
+        fixed reason, recorded as the rule's, instead of a recovery request. Anything outside the agreed
+        condition returns False and goes to the recovery agent as before."""
+        rule = self.automation().get("left_ready") or {}
+        agreement = str(rule.get("agreement") or "")
+        if not agreement or inc["family"] != "attempt":
+            return False
+        if self._rule_off(m, agreement, rule):
+            return False
+        ws, ref = inc["workspace"], inc["ref"]
+        blocked, ready, done = self._left_ready_blocks(m, inc, f)
+        if blocked:
+            if ((f.evidence or {}).get("hold") or {}).get("cause", {}).get("code") == "left-ready":
+                m.store.event(inc["id"], "rule-not-applied", {"agreement": agreement, "why": blocked})
+                self.log(f"incident {inc['id']}: rule {agreement} not applied ({blocked}); a recovery agent is asked")
+            return False
+        last = ((f.evidence or {}).get("attempts") or {}).get("last") or {}
+        reason = (f"Continued by rule {agreement} (agreed by a person, warden devdocs/automation/{agreement}.md): the previous attempt "
+                  f"completed {done} and exited cleanly; start {', '.join(ready)}. Do not redo completed nodes or repost anything.")
+        receipt = f"rule:{agreement}:{inc['id']}"
+        with m.store.tx():
+            if m.store.db.execute("SELECT 1 FROM assignments WHERE incident = ? AND n = 1", (inc["id"],)).fetchone():
+                return True
+            m.store.db.execute("INSERT INTO assignments (incident, n, recipient, journaled, outbox, state, route, receipt) VALUES (?, 1, ?, ?, NULL, 'requested', 'rule', ?)",
+                               (inc["id"], f"rule:{agreement}", now, receipt))
+            m.store.event(inc["id"], "assigned", {"n": 1, "recipient": f"rule:{agreement}", "route": "rule", "receipt": receipt})
+        argv = [*m.s.wfe, "run", "recover", ref, "--workspace", ws, "--incident", inc["id"], "--attempt", str(f.episode or last.get("id")),
+                "--reason", reason, "--by", "observer-rule", "--json"]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+            out = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
+            error = None if proc.returncode == 0 else (out.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")[:400]
+        except Exception as e:  # noqa: BLE001 - not continued: the agent is asked
+            out, error = {}, f"wfe run recover could not run: {e}"[:400]
+        row = m.store.db.execute("SELECT * FROM assignments WHERE incident = ? AND n = 1", (inc["id"],)).fetchone()
+        if error is not None:
+            m.store.db.execute("UPDATE assignments SET closed = ?, outcome = 'rule-refused', note = ? WHERE id = ?", (now, error, row["id"]))
+            m.store.event(inc["id"], "assignment-closed", {"n": 1, "outcome": "rule-refused", "why": error})
+            self.log(f"incident {inc['id']}: rule {agreement} could not continue it ({error}); a recovery agent is asked")
+            self.assign(m, inc, f, 2, now)
+            return True
+        seq = out.get("seq")  # the record's sequence after the operation; verification records run.recover's own
+        actor = {"by": "rule", "agreement": agreement, "recorded_by": "observer-rule"}
+        m.store.db.execute("UPDATE assignments SET submitted = ?, acknowledged = ?, acknowledged_by = ?, actor = ?, state = 'performed' WHERE id = ?",
+                           (now, now, f"rule:{agreement}", json.dumps(actor), row["id"]))
+        m.store.event(inc["id"], "performed", {"n": 1, "seq": seq, "by": "rule", "agreement": agreement})
+        m.store.update(inc["id"], state="recovering")
+        m.note(inc["id"], f"Continued by rule `{agreement}` (no recovery run): `run.recover` at seq {seq}, starting {', '.join(ready)}.", "rule-1")
+        self.log(f"incident {inc['id']}: continued by rule {agreement} ({ws} {ref}, ready {', '.join(ready)})")
+        return True
+
+    def _left_ready_blocks(self, m, inc, f: wc.Finding) -> tuple[str | None, list[str], str]:
+        """Why the agreed condition does not hold (None when it does), the ready nodes, and the node the attempt
+        completed last."""
+        ev = f.evidence or {}
+        done = "its last node"
+        hold = ev.get("hold") or {}
+        cause = (hold.get("cause") or {}).get("code")
+        if cause != "left-ready":
+            return f"cause {cause or 'none'}, not left-ready", [], done
+        if hold.get("kind") != "interrupted" or hold.get("human") or hold.get("handoff"):
+            return "the hold is not an executor's interruption", [], done
+        if ev.get("active"):
+            return f"nodes are running: {ev.get('active')}", [], done
+        att = ev.get("attempts") or {}
+        if att.get("open") or ((att.get("last") or {}).get("id") and (att.get("last") or {}).get("id") != f.episode):
+            return "the interrupted attempt is not the run's latest", [], done
+        proc = ev.get("process") or {}
+        if proc.get("exit") not in (0, None) or proc.get("signal"):
+            return f"the attempt did not exit cleanly (exit {proc.get('exit')}, signal {proc.get('signal')})", [], done
+        if ev.get("recoveries"):
+            return "the run has an earlier recovery", [], done
+        if any(e.get("recovered") for e in att.get("ends") or []):
+            return "the run has an earlier recovery", [], done
+        earlier = m.store.db.execute("SELECT count(*) FROM incidents WHERE workspace = ? AND ref = ? AND id != ? AND json_extract(evidence, '$.hold.cause.code') = 'left-ready'",
+                                     (inc["workspace"], inc["ref"], inc["id"])).fetchone()[0]
+        if earlier:
+            return "not the first left-ready interruption of this run", [], done
+        pub, integ = ev.get("publication") or {}, ev.get("integration") or {}
+        if pub.get("failed") or pub.get("pending") or integ.get("failed") or integ.get("refused"):
+            return "an unpublished checkpoint or a failed integration", [], done
+        ready = [str(n) for n in ev.get("ready") or []]
+        if not ready:
+            return "no node is ready", [], done
+        try:
+            shown = subprocess.run([*m.s.wfe, "run", "show", inc["ref"], "--workspace", inc["workspace"], "--history", "--json"], capture_output=True, text=True, timeout=120)
+            rec = (json.loads(shown.stdout) or {}).get("record") or {}
+        except Exception as e:  # noqa: BLE001
+            return f"the run's record could not be read ({e})", ready, done
+        if any((q or {}).get("state") == "open" for q in (rec.get("questions") or {}).values()) if isinstance(rec.get("questions"), dict) else any((q or {}).get("state") == "open" for q in rec.get("questions") or []):
+            return "a question of the run is open", ready, done
+        agent_names = {"autolab", "WFE", str((rec.get("executor") or {}).get("name") or "")}
+        upto = int(ev.get("seq") or 0) or None
+        for h in rec.get("history") or []:
+            if upto is not None and int(h.get("seq") or 0) > upto:
+                break  # what came after the incident is not its condition (a live look has none yet)
+            if h.get("op") == "node.complete" and h.get("node"):
+                done = str(h["node"])
+            if h.get("op") in ("run.resume", "run.recover") and str(h.get("by")) not in agent_names:
+                return f"the run was resumed or recovered before ({h.get('op')} by {h.get('by')})", ready, done
+            if h.get("op") == "run.assign" and h.get("via") != "coordination":
+                return f"a person placed the run ({h.get('by')})", ready, done
+        if (rec.get("executor") or {}).get("placed") == "request":
+            return "the request named the run's execution node", ready, done
+        for node in ready:
+            try:
+                text = subprocess.run([*m.s.wfe, "run", "node", inc["ref"], node, "--workspace", inc["workspace"]], capture_output=True, text=True, timeout=60).stdout
+            except Exception as e:  # noqa: BLE001
+                return f"the kind of node {node} could not be read ({e})", ready, done
+            kind = re.search(r"^# Node \S+ \(([a-z_]+)\)", text, re.M)
+            if not kind:
+                return f"the kind of node {node} could not be read", ready, done
+            if kind.group(1) not in AGENT_NODE_TYPES:
+                return f"ready node {node} is a person's ({kind.group(1)})", ready, done
+        return None, ready, done
+
+    def _rule_off(self, m, agreement: str, rule: dict) -> bool:
+        """The agreement's review: `bad_limit` automatic actions that ended badly switch the rule off and tell the
+        owners once; `review_after` actions tell them a review is due (the rule goes on)."""
+        rows = m.store.db.execute("SELECT a.outcome AS a_out, i.outcome AS i_out, i.escalated FROM assignments a JOIN incidents i ON i.id = a.incident WHERE a.recipient = ?",
+                                  (f"rule:{agreement}",)).fetchall()
+        bad = [r for r in rows if r["a_out"] in BAD_RULE_OUTCOMES or r["i_out"] in BAD_RULE_OUTCOMES or r["escalated"]]
+        limit, review = int(rule.get("bad_limit") or 3), int(rule.get("review_after") or 30)
+        if len(bad) >= limit:
+            if not m.store.db.execute("SELECT 1 FROM events WHERE kind = 'rule-off' AND detail LIKE ?", (f'%"{agreement}"%',)).fetchone():
+                m.store.event(None, "rule-off", {"agreement": agreement, "bad": len(bad), "actions": len(rows)})
+                m.tell_owners(f"rule-{agreement}", f"Observer: the agreed rule `{agreement}` ended badly {len(bad)} times in {len(rows)} actions, its stated limit. It is switched off: every incident goes to the recovery agent again, and the agreement's discussion reopens (warden discuss-automation). Delete or renew its entry in automation.toml.", "rule-off")
+                self.log(f"automation: rule {agreement} switched off ({len(bad)} bad endings)")
+            return True
+        if len(rows) >= review and not m.store.db.execute("SELECT 1 FROM events WHERE kind = 'rule-review' AND detail LIKE ?", (f'%"{agreement}"%',)).fetchone():
+            m.store.event(None, "rule-review", {"agreement": agreement, "actions": len(rows), "bad": len(bad)})
+            m.tell_owners(f"rule-{agreement}", f"Observer: the agreed rule `{agreement}` has acted {len(rows)} times ({len(bad)} ended badly). Its agreement asks for a review now (rerun its evidence; warden discuss-automation).", "rule-review")
+        return False
 
     def _recovery_run_by_uid(self, doc: dict, uid: str | None) -> dict | None:
         return next((r for r in doc.get("runs") or [] if r["identity"].get("uid") == uid), None) if uid else None
@@ -293,7 +483,10 @@ class Recoverer:
                     m.store.db.execute("UPDATE assignments SET acknowledged = ?, acknowledged_by = ? WHERE id = ?", (now, rr["identity"]["uid"], a["id"]))
                     m.store.event(inc["id"], "acknowledged", {"n": a["n"], "run": rr["identity"]["uid"], "late": True})
         for a in rows:
-            if a["performed_seq"] is None and a["closed"] is None:
+            if a["performed_seq"] is None and a["closed"] is None and a["route"] == "rule":
+                # an agreed rule's action: its actor (the rule and the agreement) stays as recorded
+                m.store.db.execute("UPDATE assignments SET performed_seq = ? WHERE id = ?", (rc["seq"], a["id"]))
+            elif a["performed_seq"] is None and a["closed"] is None:
                 agent = rc.get("agent") or {}
                 m.store.db.execute("UPDATE assignments SET performed_seq = ?, actor = ?, state = 'performed' WHERE id = ?",
                                    (rc["seq"], json.dumps({"by": rc.get("by"), **agent}), a["id"]))
@@ -322,6 +515,13 @@ class Recoverer:
 
     def _close_assignments(self, m, inc, now: float, outcome: str) -> None:
         m.store.db.execute("UPDATE assignments SET closed = ?, outcome = ? WHERE incident = ? AND closed IS NULL", (now, outcome, inc["id"]))
+
+
+def _seen(m, inc, f: wc.Finding) -> str | None:
+    try:
+        return seen_line(m.store.db, inc, f)
+    except Exception:  # noqa: BLE001 - the request goes out without the line
+        return None
 
 
 def rc_time(rc: dict) -> float | None:

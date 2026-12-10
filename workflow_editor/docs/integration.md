@@ -30,6 +30,16 @@ original values; it is no longer consulted as an acceptance index. Multiple
 requests share an unfinished integration, preserving its durable progress.
 Actual integrated commits, rather than decisions, establish what was delivered.
 
+## project.yaml must read (fixes/run_selflock)
+
+A result that changes the root `project.yaml` is pushed only when the file reads as a project
+at the result's commit. Otherwise the root's step ends as `attention` with the parser's message and nothing
+reaches the target: later runs, the registry and the project's services all read that file on the default
+branch. The repair is made on the run branch (a correction or a recovery of the run); integration is then
+retried. A `project.yaml` the result leaves unchanged is not judged. Earlier, the brief of a run's next
+attempt says when its copy's `project.yaml` cannot be read; the run itself keeps running, since its
+attempts are prepared from the project at its base ([context.md](context.md)).
+
 ## Workflows an integration adds or changes (improve_wfrun p2)
 
 Creating a workflow and it being able to run are separate results. When an integration reaches a

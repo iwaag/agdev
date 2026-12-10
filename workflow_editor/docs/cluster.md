@@ -12,6 +12,9 @@ installation may ask is its own `peers.json` `request`; whether the other runs
 it is that installation's `accept`, and its acceptance of a request is its own
 decision, told on the delegation.
 
+The directory lists installations, not workers: a worker belongs to its coordinator and is
+not advertised ([nodes.md](../../docs/nodes.md)).
+
 ## Advertising: `<area>/cluster.json`
 
 ```json
@@ -41,6 +44,83 @@ decision, told on the delegation.
   `cluster.json` changes) and served from that cache with an `ETag` (`304` on
   `If-None-Match`). Nothing is fetched per read.
 
+### The installation's projects (cluster_building p2)
+
+The advertisement lists what the installation has, from its plan — nothing is listed by hand:
+
+```json
+"projects": [
+  { "id": "example", "name": "…", "intent": "…", "state": "created",
+    "repository": "http://child.example:3000/owner/pj-example.git", "head": "<main commit>",
+    "because": ["cluster:braindumps/episodes/pj-example/braindump.md"],
+    "cluster": "http://parent.example:3000/developer/mycatalog.git",
+    "workflows": [{ "id": "freework", "name": "Free work" }], "problem": null }
+]
+```
+
+- One per plan entry (its `state`, `because`; `cluster` the plan's cluster catalog when a ground
+  names it), then each registered project outside the plan with `state: none`. Name and intent from
+  the published `project.yaml`, `head` its published root commit, `workflows` those that take
+  requests. No run names, request text or paths.
+- Rebuilt when the plan, `catalog.json`, the registry or `peers.json` changes (the service's 60 s
+  cluster pass compares their signature), besides the 10-minute TTL. A project made with `wfe summon
+  create` is advertised within a minute, and in a collector's directory at its next collection.
+- The protocol name stays `cluster/1`; an older release advertises no `projects`.
+- A collector keeps each member's projects with the entry: a stale entry keeps them, marked stale
+  with its fetch time; nothing is erased when a member is off.
+- `wfe cluster directory` lists them per installation, `wfe cluster show <instance>` one
+  installation with its pages, offers and projects; `GET api/cluster/projects` serves them with the
+  pages a person needs (dashboard, `/hangout/` conversations, Catalog page), and the **Cluster view**
+  (`#/cluster`) draws them in *Projects in the cluster*.
+- On the installation whose catalog the cluster reads, the Catalog page, `wfe catalog braindump
+  show`, `wfe catalog why` and `wfe catalog disclosure` read the projects made from its braindumps
+  elsewhere ([mycatalog.md](mycatalog.md), *The cluster's catalog*).
+- The defaults `acceptCreated` / `requestOffered` ([peers.md](peers.md), *Two stated defaults*) read
+  the same lists.
+
+### What the installation is for: `about` (cluster_building p3)
+
+`"about": "the GPU workstation (Quadro RTX 8000); local model evaluation and generation belong here"`
+— a few lines of free text, at most 800 characters, line breaks kept. It is the **owner's
+statement**, not a measurement: measured hardware and service facts stay cagent's (the cluster
+summary in the system context, `consult`). It is advertised (`about`, `null` when none; an older
+release has no field), kept in the directory with the entry, printed by `wfe cluster directory` and
+`wfe cluster show <instance>`, and shown on each installation's card in the Cluster view.
+
+Set with `wfe cluster about --set <text> | --file <f> | --clear` (no option prints it), or on the
+Cluster view: this installation's card has **Edit** (`POST api/cluster/about {about}`, which writes
+`cluster.json` and rebuilds the advertisement at once). Another installation's `about` is edited on
+its own Cluster view (its card links it).
+
+### Making a project on another installation (cluster_building p3)
+
+One procedure, the same whoever asks:
+
+1. **The child offers `summoner/create`** by listing it in its `cluster.json` `offers` (with
+   `purpose` and `input` in the owner's words: what it makes, that the wish needs a braindump of the
+   cluster's catalog) and accepting it for the parent explicitly (`wfe peer set <parent> --accept
+   summoner/create`). The parent lists it in `request` (`wfe peer set <child> --request
+   summoner/create`). Set once, at set-up; neither default of [peers.md](peers.md) covers it (the
+   summoner is `summoned`).
+2. **Where**: the parent's ponderer reads the braindump, the person's words, the directory (each
+   installation's `about`, freshness, activity) and the cluster summary, and takes as candidates
+   this installation and each one where `wfe cluster resolve summoner/create --instance <id>` is
+   `ready`. A named installation or machine wins; then what only one installation has; else here.
+   It says where and why in the room and goes on (ponderer's `agent/conduct.md`).
+3. **The request** is a delegation to `summoner/create` on the child (a delegate node with
+   `instance:`): the person's words, the braindump as
+   `cluster:braindumps/episodes/<path>/braindump.md` with the catalog commit the parent read, and on
+   whose behalf. Nothing is attached: the child's summoner reads the text from its own clone of the
+   cluster's catalog (`wfe catalog cluster show`). Its question, if any, comes back on the delegation.
+4. **The result** is the new project's plan entry on the child (`created`, grounded in the cluster's
+   catalog) and how to ask it. The parent records nothing in its own plan; it sees the project in
+   the directory once the child advertises it (within a minute).
+5. **Work in it** is a delegation to `<id>/freework` on the child, after `wfe cluster resolve
+   <id>/freework --instance <child> --wait 300` is `ready` (the child's `acceptCreated` and the
+   parent's `requestOffered` cover it).
+
+Told directly on the child's own conversation page (p1), the same summoner makes the same record.
+
 ## Collecting: `"directory": {"collect": true}`
 
 Members are this installation's peers with an `endpoint` in `peers.json`.
@@ -67,6 +147,7 @@ Then, on demand only (no polling):
 | --- | --- |
 | `wfe cluster offers [<words>]` | offers in the directory, filtered; refreshed when the copy is older than 10 min |
 | `wfe cluster show <instance>/<project>/<workflow>` | one offer |
+| `wfe cluster show <instance>` | one installation: pages, offers, projects |
 | `wfe cluster directory [--refresh]` | entries with freshness and activity (on a collector: collected now with `--refresh`) |
 | `wfe cluster resolve <project>/<workflow> [--instance <id>]` | where to ask, below |
 | `wfe cluster advertisement [--rebuild]` | what this installation advertises |
@@ -88,6 +169,9 @@ When the directory cannot be reached, the cached copy is used and labelled
 
 States: `ready` (all four), `unconfirmed`, `unregistered`, `not-connected`,
 `not-permitted`, `unavailable`, `not-offered`, `ambiguous`. Exit 0 only for `ready`.
+`--wait <seconds>` (cluster_building p3) resolves again every 15 s until `ready` or the time is up,
+collecting (or refreshing) the directory first each time: what a requester runs right after a
+project was made on another installation, instead of trying and failing.
 For an unknown or unconnected peer it prints the configuration steps on both
 sides (`wfe peer set … --endpoint … --request|--accept …`, `wfe peer
 credential issue|install`): a first connection is a configuration decision of

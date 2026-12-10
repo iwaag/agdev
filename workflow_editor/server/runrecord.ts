@@ -20,6 +20,9 @@ import { dirname, join, relative } from 'node:path'
 import { runFolder, type RunRef } from '../shared/run.ts'
 import { git, gitOk } from './git.ts'
 import { readTextOrNull } from './files.ts'
+import { committedUnder, recordModeOfRun, SUMMARY_FILE, summarizeRun } from '../shared/runSummary.ts'
+import type { RunState } from '../shared/run.ts'
+import { declaredRecordMode, type RecordMode } from '../shared/model.ts'
 
 export const RECORD = 'record'
 export const RECORD_STAGING = 'record.staging'
@@ -105,7 +108,7 @@ export async function linkRecord(tree: string, ref: RunRef, owner: string): Prom
 }
 
 
-interface Entry { path: string; mode: string; abs?: string; link?: string }
+interface Entry { path: string; mode: string; abs?: string; link?: string; text?: string }
 async function recordEntries(dir: string): Promise<Entry[]> {
   const out: Entry[] = []
   const go = async (d: string, rel: string) => {
@@ -120,12 +123,43 @@ async function recordEntries(dir: string): Promise<Entry[]> {
   return out
 }
 
+// controllable_run p4: the installation's default record mode (docs/storage.md *What a run
+// commits*), <area>/record.json {"repository": "documents"}. Absent: all. A file that names no
+// mode refuses run creation until it is fixed, as execution.json does.
+export const RECORD_DEFAULT_FILE = 'record.json'
+export async function loadRecordDefault(area: string | null | undefined): Promise<{ mode: RecordMode | null; file: boolean; problem?: string }> {
+  if (!area) return { mode: null, file: false }
+  const text = await readTextOrNull(join(area, RECORD_DEFAULT_FILE)).catch(() => null)
+  if (text === null) return { mode: null, file: false }
+  try {
+    const mode = declaredRecordMode({ record: JSON.parse(text) as { repository?: string } })
+    return mode ? { mode, file: true } : { mode: null, file: true, problem: `${RECORD_DEFAULT_FILE} names no record mode (expected {"repository": "all" | "documents" | "none"})` }
+  } catch (e) { return { mode: null, file: true, problem: `${RECORD_DEFAULT_FILE} is not valid JSON (${(e as Error).message})` } }
+}
+
+async function readRunJson(recordFolder: string): Promise<RunState | null> {
+  const text = await readTextOrNull(join(recordFolder, 'run.json'))
+  try { return text ? JSON.parse(text) as RunState : null } catch { return null }
+}
+// The run's declaration, read from its live record ('all' when it cannot be read).
+export async function recordModeAt(recordFolder: string) {
+  const r = await readRunJson(recordFolder)
+  return r ? recordModeOfRun(r) : 'all'
+}
+
 // Stages the durable folder as the repository's snapshot of it, in the index
 // `env` names (the repository's own by default). The project's ignore rules
 // apply as they did to a folder in the tree: Git refuses paths beyond a link,
 // so they are asked of a sibling name; what is already tracked stays tracked.
+// controllable_run p1: the run's declaration (definition.record, frozen at
+// creation) decides what is staged at all: `all` the folder, `documents` its
+// prose and a summary.json written from the live record now, `none` nothing.
+// What the declaration excludes is removed from the index if a branch had it.
 export async function stageRecord(repo: string, folder: string, recordFolder: string, env: Record<string, string> = {}): Promise<void> {
-  const entries = await recordEntries(recordFolder)
+  const live = await readRunJson(recordFolder)
+  const mode = live ? recordModeOfRun(live) : 'all'
+  const entries = (await recordEntries(recordFolder)).filter(e => committedUnder(mode, e.path, live))
+  if (mode === 'documents' && live) entries.push({ path: SUMMARY_FILE, mode: '100644', text: `${JSON.stringify(summarizeRun(live), null, 2)}\n` })
   const tracked = new Set((await git(repo, ['ls-files', '-z', '--', `${folder}/`], { env })).stdout.split('\0').filter(Boolean))
   const probe = `${dirname(folder)}/.wfe-record-probe`
   const asked = entries.filter(e => !tracked.has(`${folder}/${e.path}`)).map(e => `${probe}/${e.path}`)
@@ -140,6 +174,7 @@ export async function stageRecord(repo: string, folder: string, recordFolder: st
   const hashes = files.length ? (await must(repo, ['hash-object', '-w', '--no-filters', '--stdin-paths'], `${files.map(e => e.abs).join('\n')}\n`, env)).trim().split('\n') : []
   const lines: string[] = []
   files.forEach((e, i) => lines.push(`${e.mode} ${hashes[i]}\t${folder}/${e.path}`))
+  for (const e of kept.filter(x => x.text !== undefined)) lines.push(`${e.mode} ${(await must(repo, ['hash-object', '-w', '--no-filters', '--stdin'], e.text!, env)).trim()}\t${folder}/${e.path}`)
   for (const e of kept.filter(x => x.link !== undefined)) lines.push(`120000 ${(await must(repo, ['hash-object', '-w', '--no-filters', '--stdin'], e.link!, env)).trim()}\t${folder}/${e.path}`)
   const present = new Set(kept.map(e => `${folder}/${e.path}`))
   for (const t of tracked) if (!present.has(t)) lines.push(`0 ${'0'.repeat(40)}\t${t}`)

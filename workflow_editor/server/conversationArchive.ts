@@ -97,7 +97,13 @@ export class ConversationArchive {
   }
 
   // The archive project's repository: its workspace's origin.
-  async origin(): Promise<{ url: string; web: string | null; destination: string } | { disabled: string }> {
+  // Asked once per listing, not once per conversation (smoother_wfe p2: a Git process each); kept 5 s.
+  private originHeld: { at: number; value: Promise<{ url: string; web: string | null; destination: string } | { disabled: string }> } | null = null
+  origin(): Promise<{ url: string; web: string | null; destination: string } | { disabled: string }> {
+    if (!this.originHeld || Date.now() - this.originHeld.at > 5_000) this.originHeld = { at: Date.now(), value: this.originNow() }
+    return this.originHeld.value
+  }
+  private async originNow(): Promise<{ url: string; web: string | null; destination: string } | { disabled: string }> {
     const cfg = this.ds.config()
     if ('disabled' in cfg) return cfg
     if (!cfg.archive) return { disabled: 'the conversation-archive role is not filled here: conversations are not archived (wfe summon status; docs/summon.md)' }

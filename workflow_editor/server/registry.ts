@@ -18,7 +18,7 @@ import type { Diagnostic } from '../shared/api.ts'
 import { ID_PATTERN } from '../shared/model.ts'
 import { assertNotProtected, assertNotRetired, loadBoundary, retiredById, retiredByName, retiredByUrl } from './boundary.ts'
 import { atomicWrite, readTextOrNull } from './files.ts'
-import { git } from './git.ts'
+import { git, headFromFiles } from './git.ts'
 import { withLock } from './lock.ts'
 import { parseProject } from './yamlDoc.ts'
 import { layoutOf, sourceRootOf, SOURCE_DIR } from './layout.ts'
@@ -33,11 +33,22 @@ export type RepoCategory = 'root' | 'devdocs' | 'study' | 'wedo' | 'catalog' | '
 export const REPO_CATEGORIES: RepoCategory[] = ['root', 'devdocs', 'study', 'wedo', 'catalog', 'other']
 // A Gitea repository, identified by its Gitea id; owner/name are as registered.
 // upstream (summoner p2, docs/summon.md): where an acquired repository came from and at which commit.
-export interface Upstream { url: string; commit: string; at?: string }
-export interface RepoEntry { key: string; gitea: { id: number; owner: string; name: string }; category: RepoCategory; description: string; registered: string; upstream?: Upstream }
+// follow (update_from_parent p1): the repository is a followed copy of its home (url): its main moves to the home's
+// `branch` (default main) by itself, and an integration into main goes to the home first (docs/summon.md *Follow*).
+// merge (update_from_parent p2): a followed copy with its own history (a system project's run records): the home's
+// head is merged into the local main when the merge is clean, instead of fast-forward only.
+export interface Upstream { url: string; commit: string; at?: string; follow?: boolean; branch?: string; merge?: boolean }
+// origin (shared_remote p1, server/remotes.ts): the repository lives on another Gitea on the LAN (its
+// scheme://host:port), used in place as a shared remote. Absent: this installation's own Gitea. Its key then
+// carries the host, since Gitea ids and owner/name pairs of two servers can coincide.
+export interface RepoEntry { key: string; gitea: { id: number; owner: string; name: string; origin?: string }; category: RepoCategory; description: string; registered: string; upstream?: Upstream }
 export interface ProjectEntry { id: string; root: string; registered: string } // root: a RepoEntry key
 export interface Registry { approver: string; workspaces: Registration[]; projects: ProjectEntry[]; repositories: RepoEntry[]; exists: boolean }
-export const repoKey = (giteaId: number) => `gitea:${giteaId}`
+export const repoKey = (giteaId: number, origin?: string) => origin ? `gitea:${giteaId}@${origin.replace(/^[a-z+]+:\/\//, '').replace(/\/+$/, '')}` : `gitea:${giteaId}`
+// The key of a raw registry item.
+const rawKey = (x: Record<string, unknown>) => { const g = x.gitea as { id: number; origin?: unknown }; return repoKey(g.id, typeof g.origin === 'string' && g.origin ? g.origin : undefined) }
+// The registered repository of owner/name on a server (undefined origin: this Gitea).
+export const findRepo = (repositories: RepoEntry[], owner: string, name: string, origin?: string) => repositories.find(r => r.gitea.owner === owner && r.gitea.name === name && (r.gitea.origin ?? '') === (origin ?? ''))
 // The workspace an existing record means: by its current id, else by a name it had.
 export const recordedWorkspace = (workspaces: Registration[], id: string) => workspaces.find(w => w.id === id) ?? workspaces.find(w => w.formerly?.includes(id))
 export const holdsProject = (w: Registration, project: string) => w.project === project || !!w.formerly?.includes(project)
@@ -85,8 +96,9 @@ export async function loadRegistry(file: string): Promise<Registry> {
     if (!isObj(r) || !g || typeof g.id !== 'number' || typeof g.owner !== 'string' || typeof g.name !== 'string' || !REPO_CATEGORIES.includes(r.category as RepoCategory)) {
       throw new RegistryError(`registry ${file}: repositories[${i}] needs gitea {id, owner, name} and a category (${REPO_CATEGORIES.join(', ')}). Fix the file; nothing was changed.`)
     }
-    const up = isObj(r.upstream) && typeof r.upstream.url === 'string' && typeof r.upstream.commit === 'string' ? { url: r.upstream.url, commit: r.upstream.commit, ...(typeof r.upstream.at === 'string' ? { at: r.upstream.at } : {}) } : undefined
-    return { key: repoKey(g.id), gitea: { id: g.id, owner: g.owner, name: g.name }, category: r.category as RepoCategory, description: typeof r.description === 'string' ? r.description : '', registered: typeof r.registered === 'string' ? r.registered : '', ...(up ? { upstream: up } : {}) }
+    const up = isObj(r.upstream) && typeof r.upstream.url === 'string' && typeof r.upstream.commit === 'string' ? { url: r.upstream.url, commit: r.upstream.commit, ...(typeof r.upstream.at === 'string' ? { at: r.upstream.at } : {}), ...(r.upstream.follow === true ? { follow: true } : {}), ...(r.upstream.merge === true ? { merge: true } : {}), ...(typeof r.upstream.branch === 'string' && r.upstream.branch ? { branch: r.upstream.branch } : {}) } : undefined
+    const origin = typeof g.origin === 'string' && g.origin ? g.origin : undefined
+    return { key: repoKey(g.id, origin), gitea: { id: g.id, owner: g.owner, name: g.name, ...(origin ? { origin } : {}) }, category: r.category as RepoCategory, description: typeof r.description === 'string' ? r.description : '', registered: typeof r.registered === 'string' ? r.registered : '', ...(up ? { upstream: up } : {}) }
   })
   const projects = ((raw.projects ?? []) as unknown[]).map((p, i): ProjectEntry => {
     if (!isObj(p) || typeof p.id !== 'string' || !ID_PATTERN.test(p.id) || typeof p.root !== 'string') throw new RegistryError(`registry ${file}: projects[${i}] needs an "id" and its "root" repository key. Fix the file; nothing was changed.`)
@@ -119,17 +131,18 @@ export async function updateRegistry<T>(file: string, change: (raw: Record<strin
 
 // Records a Gitea repository by its id. Registering the same id again keeps
 // the entry (and reports it); a different category is refused, not changed.
-export async function registerRepository(file: string, repo: { id: number; owner: string; name: string; description?: string }, category: RepoCategory, now = new Date()): Promise<{ status: 'registered' | 'already-registered'; entry: RepoEntry }> {
+export async function registerRepository(file: string, repo: { id: number; owner: string; name: string; description?: string }, category: RepoCategory, now = new Date(), origin?: string): Promise<{ status: 'registered' | 'already-registered'; entry: RepoEntry }> {
   const boundary = await loadBoundary(file)
-  assertNotRetired(retiredById(boundary, repo.id) ?? retiredByName(boundary, repo.owner, repo.name), `Registering ${repo.owner}/${repo.name}`)
+  // The retired list names this Gitea's repositories.
+  if (!origin) assertNotRetired(retiredById(boundary, repo.id) ?? retiredByName(boundary, repo.owner, repo.name), `Registering ${repo.owner}/${repo.name}`)
   return updateRegistry(file, (raw, current) => {
-    const key = repoKey(repo.id)
+    const key = repoKey(repo.id, origin)
     const found = current.repositories.find(r => r.key === key)
     if (found) {
       if (found.category !== category) throw new RegistryError(`${repo.owner}/${repo.name} is already registered as ${found.category}, not ${category}`)
       return { status: 'already-registered' as const, entry: found }
     }
-    const entry: RepoEntry = { key, gitea: { id: repo.id, owner: repo.owner, name: repo.name }, category, description: repo.description ?? '', registered: now.toISOString() }
+    const entry: RepoEntry = { key, gitea: { id: repo.id, owner: repo.owner, name: repo.name, ...(origin ? { origin } : {}) }, category, description: repo.description ?? '', registered: now.toISOString() }
     const { key: _k, ...stored } = entry
     raw.repositories = [...((raw.repositories as unknown[] | undefined) ?? []), stored]
     return { status: 'registered' as const, entry }
@@ -139,12 +152,30 @@ export async function registerRepository(file: string, repo: { id: number; owner
 // Records where an acquired repository came from (summoner p2). Unchanged when equal.
 export async function recordUpstream(file: string, key: string, upstream: Upstream): Promise<boolean> {
   return updateRegistry(file, raw => {
-    const r = ((raw.repositories as Record<string, unknown>[] | undefined) ?? []).find(x => repoKey((x.gitea as { id: number }).id) === key)
+    const r = ((raw.repositories as Record<string, unknown>[] | undefined) ?? []).find(x => rawKey(x) === key)
     if (!r) throw new RegistryError(`${key} is not a registered repository`)
     const cur = r.upstream as Upstream | undefined
     if (cur && cur.url === upstream.url && cur.commit === upstream.commit) return false
-    r.upstream = { url: upstream.url, commit: upstream.commit, at: upstream.at ?? new Date().toISOString() }
+    // Following is kept across a new commit from the same home (update_from_parent p1).
+    const keep = cur && cur.url === upstream.url ? { ...(cur.follow ? { follow: true } : {}), ...(cur.branch ? { branch: cur.branch } : {}), ...(cur.merge ? { merge: true } : {}) } : {}
+    r.upstream = { url: upstream.url, commit: upstream.commit, at: upstream.at ?? new Date().toISOString(), ...keep }
     return true
+  })
+}
+
+// Turns following on or off for a registered repository (update_from_parent p1). On: `url` (and `commit`, the
+// local head) name the home when the repository has no upstream yet, or another one.
+export async function setFollow(file: string, key: string, o: { follow: boolean; url?: string; commit?: string; branch?: string; merge?: boolean }): Promise<Upstream> {
+  return updateRegistry(file, raw => {
+    const r = ((raw.repositories as Record<string, unknown>[] | undefined) ?? []).find(x => rawKey(x) === key)
+    if (!r) throw new RegistryError(`${key} is not a registered repository`)
+    const cur = (isObj(r.upstream) ? r.upstream : null) as Upstream | null
+    const url = o.url ?? cur?.url
+    if (!url) throw new RegistryError(`${key} has no upstream: name its home (--from <git url>)`)
+    const next: Upstream = { url, commit: (o.url && o.url !== cur?.url ? o.commit : cur?.commit) ?? o.commit ?? '', at: cur?.at ?? new Date().toISOString() }
+    if (o.follow) { next.follow = true; const b = o.branch ?? cur?.branch; if (b && b !== 'main') next.branch = b; if (o.merge ?? cur?.merge) next.merge = true }
+    r.upstream = next
+    return next
   })
 }
 
@@ -165,6 +196,19 @@ export async function registerProject(file: string, id: string, root: string, no
   })
 }
 
+// Moves a registered project to another registered root repository (shared_remote p1: a project converted to
+// a shared remote). The former root stays registered (its history stays readable); workspaces are unchanged.
+export async function rebindProject(file: string, id: string, root: string): Promise<{ status: 'rebound' | 'unchanged'; from: string }> {
+  return updateRegistry(file, (raw, current) => {
+    const found = current.projects.find(p => p.id === id)
+    if (!found) throw new RegistryError(`project "${id}" is not registered`)
+    if (found.root === root) return { status: 'unchanged' as const, from: root }
+    if (!current.repositories.some(r => r.key === root)) throw new RegistryError(`${root} is not a registered repository`)
+    for (const p of (raw.projects as Record<string, unknown>[])) if (p.id === id) p.root = root
+    return { status: 'rebound' as const, from: found.root }
+  })
+}
+
 // Removes a project from the catalog: the project, every workspace
 // registered for it, and its root repository entry when no other project
 // uses it as root. Only the registry changes: workspace folders, Gitea
@@ -179,7 +223,7 @@ export async function unregisterProject(file: string, id: string): Promise<{ pro
     const repositories = keepRoot ? [] : current.repositories.filter(r => r.key === project.root)
     raw.projects = ((raw.projects as Record<string, unknown>[] | undefined) ?? []).filter(p => p.id !== id)
     raw.workspaces = ((raw.workspaces as Record<string, unknown>[] | undefined) ?? []).filter(w => w.project !== id)
-    if (!keepRoot) raw.repositories = ((raw.repositories as Record<string, unknown>[] | undefined) ?? []).filter(r => repoKey((r.gitea as { id: number }).id) !== project.root)
+    if (!keepRoot) raw.repositories = ((raw.repositories as Record<string, unknown>[] | undefined) ?? []).filter(r => rawKey(r) !== project.root)
     return { project, workspaces, repositories }
   })
 }
@@ -190,26 +234,43 @@ export async function unregisterProject(file: string, id: string): Promise<{ pro
 export async function available(reg: Registration): Promise<boolean> {
   const l = await layoutOf(reg.path)
   if (l.kind !== 'envelope' || l.problem) return false
-  return (await git(sourceRootOf(reg.path), ['rev-parse', '--show-toplevel'])).code === 0
+  return !!(await headFromFiles(sourceRootOf(reg.path))) || (await git(sourceRootOf(reg.path), ['rev-parse', '--show-toplevel'])).code === 0
+}
+
+// project.yaml's id and name by its text: parsing it again for every observation was a tenth of a second per dashboard.
+const projectNames = new Map<string, { projectId?: string; projectName?: string; reason?: string }>()
+function projectNameOf(text: string): { projectId?: string; projectName?: string; reason?: string } {
+  let hit = projectNames.get(text)
+  if (!hit) {
+    const parsed = parseProject(text)
+    hit = parsed.ok ? { projectId: parsed.model.id, projectName: parsed.model.name } : { reason: `project.yaml: ${parsed.problem.message}` }
+    if (projectNames.size > 500) projectNames.clear()
+    projectNames.set(text, hit)
+  }
+  return hit
 }
 
 export async function observe(reg: Registration): Promise<Observation> {
   const l = await layoutOf(reg.path)
   if (l.kind !== 'envelope' || l.problem) return { available: false, gitRoot: false, reason: l.problem ?? `not a workspace (${l.kind})` }
   const src = sourceRootOf(reg.path)
-  const top = await git(src, ['rev-parse', '--show-toplevel'])
-  if (top.code !== 0) return { available: false, gitRoot: false, reason: `${SOURCE_DIR}/ is not a Git repository` }
-  const head = await git(src, ['rev-parse', 'HEAD'])
-  const branch = await git(src, ['symbolic-ref', '-q', '--short', 'HEAD'])
-  const obs: Observation = {
-    available: true, gitRoot: true,
-    head: head.code === 0 ? head.stdout.trim() : undefined,
-    branch: branch.code === 0 ? branch.stdout.trim() : null,
+  // The checkout's own files answer when they can (smoother_wfe p2); Git is asked for anything else.
+  const fast = await headFromFiles(src)
+  let obs: Observation
+  if (fast) obs = { available: true, gitRoot: true, head: fast.head, branch: fast.branch }
+  else {
+    const top = await git(src, ['rev-parse', '--show-toplevel'])
+    if (top.code !== 0) return { available: false, gitRoot: false, reason: `${SOURCE_DIR}/ is not a Git repository` }
+    const head = await git(src, ['rev-parse', 'HEAD'])
+    const branch = await git(src, ['symbolic-ref', '-q', '--short', 'HEAD'])
+    obs = {
+      available: true, gitRoot: true,
+      head: head.code === 0 ? head.stdout.trim() : undefined,
+      branch: branch.code === 0 ? branch.stdout.trim() : null,
+    }
   }
   try {
-    const parsed = parseProject(await readFile(join(src, 'project.yaml'), 'utf8'))
-    if (parsed.ok) { obs.projectId = parsed.model.id; obs.projectName = parsed.model.name }
-    else obs.reason = `project.yaml: ${parsed.problem.message}`
+    Object.assign(obs, projectNameOf(await readFile(join(src, 'project.yaml'), 'utf8')))
   } catch {
     obs.reason = 'no project.yaml'
   }

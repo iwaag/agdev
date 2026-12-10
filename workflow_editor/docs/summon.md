@@ -45,8 +45,39 @@ For an entry with `state: summoned`:
    fast-forwarded if it is on `main` and clean. Otherwise apply reports that
    it was left as it is.
 
-`state: adopted` entries are never fetched. Apply only uses their registered
+`state: adopted` and `state: created` entries are never fetched. Apply only uses their registered
 project and workspace for the role wiring.
+
+### A project made here: `state: created` (cluster_building p1)
+
+`wfe summon create <id> --name <n> --intent <t> [--goal …] [--because <ground>]… --author <who>
+[--note <text>] [--role <role>[=<workflow>]]…` makes a project that exists nowhere yet: the grounds given are checked
+first (each present in this catalog or the cluster's), then `wfe create` into the
+project root on this Gitea (registered, workspace, `freework`), then the entry is appended to this
+installation's plan and put:
+
+```yaml
+  - project: <id>
+    source: http://<this gitea>/<owner>/pj-<id>.git   # its root repository here
+    commit: <its first commit>
+    because: [cluster:braindumps/episodes/<path>/braindump.md]
+    state: created
+    roles: {execution-methods: true}                  # with --role (doer p1)
+```
+
+`--subrepo <study|wedo|path>[=<description>]` (repeatable) makes sub-repositories with the project:
+each its own repository on this Gitea with a README, added as a submodule (`../<name>.git`) in the
+first commit and registered. `study` is `study/study-<id>` (category study), `wedo` is
+`wedo/wedo-<id>` (category wedo); another path is category other, named by its last segment.
+
+A refused plan put leaves the project made and says so; `wfe summon create <id> --entry-only
+[--because …] --author …` writes the entry later. The entry stays `created` here whatever happens to
+the repository later. A project may be made before any braindump says why (a whim, a braindump
+written afterwards): without `--because` the entry is `because: []`, shown as "no ground", and
+`--note` keeps whose wish it was and where it was said; a braindump is linked to it later like to any
+project (the Catalog page's links, or the plan). Another installation that takes the project summons it (`summoned` from this
+source), and a publication changes nothing in this plan. The summoner's workflow `create` is the
+way a person or an agent asks for it.
 
 Repeating apply for a satisfied entry does nothing. Every step looks at what is
 there.
@@ -65,6 +96,151 @@ A source URL is fetched with no credential unless one of these applies:
 The value is never written into a URL, a remote, the mirror's configuration or a
 record.
 
+The same entry is what a followed copy pushes to its home with (*Follow*).
+
+## Follow: a copy whose truth is its home (update_from_parent p1)
+
+A knowledge repository (`wedo-*`, `study-*`) shared by several installations of one owner has one **home**: the
+installation whose Gitea holds the truth (today agdev-A for `wedo-orchestrate`, `wedo-argue`, `study-argue`).
+Another installation holds a **followed copy**: same name, same owner (`developer`), registered as usual, with
+`upstream: {url, commit, follow: true, branch?}` in its registry entry.
+
+```sh
+wfe summon follow developer/wedo-argue                      # its upstream is its home
+wfe summon follow developer/wedo-orchestrate --from http://<parent>:3000/developer/wedo-orchestrate.git
+wfe summon follow                                           # the listing: home, local head, home head, last check, unreachable since
+wfe summon follow --now [<repository>]                      # check now
+wfe summon follow <repository> --off
+```
+
+**Parent → child.** Following is acquisition aimed at the home's branch head (`main` unless `--branch`): the
+branch is fetched into the mirror, the local `main` fast-forwarded, `upstream.commit` recorded. It runs on the
+service's timer (every 5 minutes, one fetch per followed repository), before a run copy of a project that records
+the repository as a submodule, before and after an integration into the home, and on `--now`. What each check saw
+is kept in `<area>/.local/summon/follow.json`.
+
+**Child → parent: the home rule.** An integration into a followed copy's `main` goes to the home: follow first,
+combine with the home's head as integration always does, push to the home with the credential the inventory has
+for its origin (below), follow again. A home that moved meanwhile is combined with again (three tries in all). Run
+branches, checkpoints and the consuming project's own `main` stay on the local Gitea. So a followed copy never
+diverges and there is nothing to publish, acquire by hand or merge.
+
+**Pins stay per consumer.** A project's submodule pin moves only by its own commit (an ordinary pin move);
+following moves the repository, never a consumer.
+
+**Pinned repositories are brought** (update_from_parent p3). A followed project root (a registered project's root
+repository, either mode) brings what its `main` pins: at each check that leaves it at a known commit (`equal`,
+`moved`, `merged`, `ahead`), every submodule whose URL resolves beside the home's (`../<name>.git`) and that is not
+registered here is acquired from the home at the pinned commit and registered (as `wfe summon acquire`), and followed
+when it is a `study/` or `wedo/` submodule. One already registered is left as it is, followed or not. The check's
+result and the listing name what was brought ("brought …: acquired developer/wedo-orchestrate (wedo/wedo-orchestrate,
+create at 47af391130), now followed: …"); a refusal is said there and tried again at the next check. So a knowledge
+repository the parent adds to a shared project reaches the child with the pin, without a hand registration.
+
+**Divergence** (a local `main` that is not an ancestor of the home's head, e.g. from a push around WFE) is reported
+in the listing and as an owner alert (`follow-diverged`, when the service has an alert route), never repaired:
+bring the commits to the home, then follow again.
+
+**Home unreachable.** The copy is read as it is; the listing says *unreachable since*. An integration that needs
+the home stays queued with "waiting for the home" and continues by itself (tried every two minutes); nothing is
+committed to the local `main` meanwhile.
+
+The credential to write the home is the owner's own token on the home's Gitea, with ordinary write scope, as an
+inventory entry (`agdev-child` `[child] home_token` places it on a child; see *Reading a source that needs a
+credential*). On Linux it is kept where the core account can read it (`data/state/gitea/`), not in the root-only
+`config/secrets/`.
+
+### Follow with merge: a system project with its own history (update_from_parent p2)
+
+A system project shared by two installations (`pj-ponderer`, `pj-signaller`, `pj-curator`, `pj-warden`,
+`pj-aghangout` on agdev-B) cannot be a fast-forward copy: each installation keeps its own run records in it. It
+is followed **with merge**: `upstream.merge: true`.
+
+```sh
+wfe summon follow developer/pj-ponderer --from http://<parent>:3000/developer/pj-ponderer.git --merge
+wfe summon follow developer/pj-ponderer --ff-only           # back to fast-forward only
+wfe summon follow developer/pj-ponderer --give              # this installation's main goes to the home once
+```
+
+- **Each check** (the same timer, `--now`): a local `main` behind the home's head is fast-forwarded; one that
+  already holds it is left (`ahead`); when both have commits the home's head is merged without a checkout
+  (`git merge-tree --write-tree` in the mirror, a merge commit `agdev follow` with both parents, pushed to the
+  local `main` without force) — status `merged`.
+- **Conflicts** change nothing: status `conflict`, the paths in the listing, one owner alert per pair of heads
+  (`follow-conflict`; a recovery alert when it follows again). Resolve by hand on this installation's `main`
+  (merge the home's branch there); the next check continues. Run ids carry the installation (docs/runs.md), so
+  run records never conflict; what can is a definition changed on both, or a file both write (curator's
+  `boast/expo/index.json` when both hold an expo between two checks).
+- **Integrations stay local**: the home rule above applies only to fast-forward copies. The installation's own
+  runs integrate into its own `main`, as for any project.
+- **Give** (`--give`) is the one way back, by an act: follow, combine the local `main` with the home's head
+  (refused with the conflicting paths), push the result to the home's branch with the inventory's credential, follow
+  again. The home moving meanwhile is combined again (three tries).
+  It carries this installation's whole history, its run records included. Old `run-NNN` records that collided
+  before p2 were resolved on the child in its own favour (the last hand merge), so a give of such a project
+  (ponderer, curator, warden on agdev-B) would put the child's version of those records at the head of the home's
+  `main`. Give those only after looking at what differs; aghangout and signaller have no such records.
+- **After a move or a merge** the project's workspace is brought forward by the conservative sync (clean and only
+  behind; otherwise left, with the reason, shown in the listing). Its services need nothing: they follow the
+  committed `main` (docs/services.md).
+
+## Shared remote: one repository for several installations (shared_remote p1)
+
+Installations of one owner on a LAN can develop a project from **one** repository instead of each holding a copy.
+The project is used in place on the Gitea that holds it (today agdev-A's); every installation keeps its own
+workspace, run copies, execution state, WFE and run ids (`run-<slug>-NNN`). A plan entry says so with
+`state: shared`:
+
+```yaml
+  - project: signaller
+    source: http://<parent>:3000/developer/pj-signaller.git   # the shared repository
+    commit: <a commit of its default branch>                      # at least this
+    state: shared
+```
+
+or by hand, without a plan: `wfe summon acquire <source> <commit> --shared --project <id> [--dry-run]`.
+
+- **Checked.** The source is fetched into the mirror with the inventory's credential for its origin (as any
+  source, *Reading a source that needs a credential*). The commit must exist and lie on the repository's default
+  branch; the root's `project.yaml` at it must name the project. Each submodule must resolve beside its parent on
+  the same server (`../<name>.git`) and have the commit its parent pins. Nothing is pushed anywhere.
+- **Registered with its origin.** The root and its submodules are registered as repositories with
+  `gitea.origin` (`http://host:port`) and keys `gitea:<id>@<host:port>`: the ids and owner/name pairs of two
+  servers can coincide, and a same-named repository on this Gitea (a former copy) stays a separate entry. The
+  project is bound to the shared root. A project already registered with another root is **converted**: rebound to
+  the shared root; its former root stays registered with its history (readable as `gitea:<id>`), and stops
+  following (*Follow*) if it did.
+- **Workspace.** None: obtained by cloning from the shared remote. One already here: **retargeted**: `origin` (and,
+  through `git submodule sync`, its submodules) set to the shared URL, fetched, and `main` fast-forwarded only when
+  it is clean and only behind. Local commits and uncommitted changes are kept and said.
+- **Repeating** it (apply, acquire) changes nothing. `wfe summon status` compares the plan's commit with the shared
+  `main` (`applied`, `ahead` when it contains it).
+
+**Using it.** Every Git operation of the project goes to the server the registry names: published reads (the
+access cache keeps one bare repository per server and id), the run copy (`copy.json` records each repository's
+URL), checkpoints, integration (into the shared default branch, with the journal, the submodule-first order and the
+conflict handling as before), the workspace sync, run-branch cleanup, workflow publication from the editor and the
+services' checkouts. The service's Git environment carries one header per origin the registry names, with the
+inventory's token for that origin (`server/remotes.ts`); a credential never enters a URL, a remote or a record. An
+unreachable remote is named in the failing step (integration: `failed`, retried at the same target; publication
+and checkout as before). The project page and `wfe projects` show the shared remote's URL and branch.
+
+**Not followed.** A shared repository is the truth itself: `wfe summon follow` refuses it, the follow timer and
+`--give` never touch it. Projects developed independently keep their acquisition (`summoned`, `adopted`,
+`created`).
+
+**Run names.** Run ids carry the installation's slug, and so must an explicit run name (`wfe run create --name`)
+in a shared project: `run-<slug>-…`, else refused, so a run branch, its records and its cleanup always name the
+installation that made it.
+
+**Records.** What a run commits follows its record mode (storage.md). A shared project should declare it in its
+`project.yaml` (`record.repository`), so every installation commits the same; detailed records stay in the
+producing installation's run envelope for their lifetime and open in that installation's WFE.
+
+**Reversing** a conversion: pause new runs of the project, note what reached the shared `main` since, then bind
+the project back to its former root by hand (the former entry is still registered) and set the workspace's origin
+back; commits made on the shared repository meanwhile are brought by a merge.
+
 ## Roles
 
 `<area>/roles.json` is the one record of who fills which role here. Apply
@@ -80,7 +256,10 @@ writes it from the plan (adopted and summoned entries alike):
     "facilitation": { "project": "ponderer", "workspace": "ponderer", "workflow": "conduct" },
     "conversation-archive": { "project": "ponderer", "workspace": "ponderer" },
     "conversation-page":    { "project": "aghangout", "workspace": "aghangout" },
-    "dialogue-renderer":    { "project": "aghangout", "workspace": "aghangout" }
+    "dialogue-renderer":    { "project": "aghangout", "workspace": "aghangout" },
+    "editor-page":          { "project": "agdevgui", "workspace": "agdevgui" },
+    "workbench-page":       { "project": "ourway", "workspace": "ourway" },
+    "execution-methods":    { "project": "doer", "workspace": "doer" }
   }
 }
 ```
@@ -92,7 +271,7 @@ Apply derives only the keys the roles own, and keeps every other key:
 
 | Role | Derived key |
 | --- | --- |
-| `coordination` | `workers.json` `coordination` `{worker, lane, workspace, workflow}`. `worker` and `lane` are kept when present, else the default worker and `coordination`. |
+| `coordination` | `workers.json` `coordination` `{worker, lane, workspace, workflow}`. `worker` and `lane` are kept when present, else the default worker and `coordination`; other keys (`admit`) are kept. |
 | `facilitation` | `conversations.json` `facilitator` `{workspace, workflow}` |
 | `conversation-archive` | `conversations.json` `archive` `{workspace}` |
 | `dialogue-renderer` | `conversations.json` `dialogue.renderer` (the contract's path below). The other `dialogue` keys are kept. |
@@ -123,12 +302,37 @@ kept exactly as it is.
 | `conversation-archive` | a checkout WFE may write the archive into (`conversations/`, `discussions/`) |
 | `conversation-page` | `scripts/deploy.sh`: builds the page from the checkout's `HEAD` and installs it under `$AGDEV_DEPLOY_DIR`, with `$AGDEV_DEPLOY_DIR/current/` being what `/hangout/` serves |
 | `dialogue-renderer` | the same `scripts/deploy.sh`, leaving the renderer at `$AGDEV_DEPLOY_DIR/renderer-current/renderer/render.ts` (`node <it> <command>`, `ag.dialogue-renderer.v1`) |
+| `editor-page` | `scripts/deploy.sh`, run with its own `$AGDEV_DEPLOY_DIR` (`<area>/editor-page`): builds the editor page and its embed from the checkout's `HEAD` (a complete release of the same commit is reused), installs it as `$AGDEV_DEPLOY_DIR/releases/<commit>/` (`index.html`, its assets, `embed/graph.js`, `RELEASE.json`) and moves `$AGDEV_DEPLOY_DIR/current` to it last, atomically. `current/` is what `/wfe/` serves. |
+| `workbench-page` | a project service with the id `workbench` and a `port` ([services.md](services.md)), whose page shows a project at `<its address>#/<project id>` |
+| `execution-methods` | `methods/<id>/method.yaml` (`ag.execution-method.v1`) on its default branch, one folder per method, each read when a run that names it is created ([execution-methods.md](execution-methods.md)) |
 
-`AGDEV_DEPLOY_DIR` is `<area>/hangout`, which the web origin mounts. Apply runs
-the deployment as the service's account in the workspace's checkout,
-after the workspace is obtained or moved, and when `<area>/hangout/current` is
-missing. The deployment runs once per apply, even when one project fills both
-roles. Its last output line is reported.
+The `workbench-page` role (aggressive_modularization p1) has no deployment and derives no key: the page
+is the project's own service, run by the cluster like any other. The core only links to it: *Workbench* in
+the links of its top-level pages, and *Open in the workbench* beside a project's services on the project's
+page (`<address>#/<project id>`), both from the address that service reports (`GET api/site`,
+`workbench`). The core reads nothing from the page and gives it nothing but its public HTTP API; what the
+page asks of other projects is the holder's own standard, not the core's.
+
+`AGDEV_DEPLOY_DIR` is `<area>/hangout` for `conversation-page` and `dialogue-renderer`, and
+`<area>/editor-page` for `editor-page`; the web origin mounts both folders read-only (the folder, not
+its pointer, so a switch of the pointer on the host is served at once). Apply runs the deployment as the
+service's account in the workspace's checkout, once per folder and project per apply (one project filling
+both hangout roles deploys once), when:
+
+- the workspace was obtained or moved;
+- a pointer of the role (`current`, `renderer-current`) is missing (first assignment, a deployment lost);
+- the role's holder changed since the last apply (a change of provider);
+- the last deployment of that folder by the same project failed (`wfe summon apply` retries it).
+
+Its last output line is reported. A failure is reported with what the folder still serves
+(`current` is moved only by a complete deployment), and recorded in
+`<area>/.local/summon/deployments.json`, so the next apply tries again. A role removed from the plan
+has its pointer removed (the page stops being served); `releases/` stays for recovery. A repeat apply
+with nothing of this deploys nothing. `wfe summon status` shows, per deployed role, what its pointer
+serves and how the folder's last deployment ended.
+
+A project's own release work moves its pointer too (for example agdevgui's `scripts/deploy.sh activate
+<commit>` for a switch or a rollback): the core never builds the page.
 
 ### Conversation participants
 
@@ -147,6 +351,9 @@ The core assumes roles are filled. When one is not:
 | `recovery` | The observer opens the incident and alerts the owner. No recovery request is made. |
 | `coordination` | One attempt per lane, as before coordination existed. |
 | `facilitation`, `conversation-archive`, `conversation-page`, `dialogue-renderer` | The feature that needs the role says which role is not filled. |
+| `editor-page` | `/wfe/` answers 503 naming the role and `wfe summon status`; the API (`/wfe/api/…`), the local views, the CLI and the service run as usual. A run link opens nothing until a holder deploys; the CLI does everything the page does. |
+| `workbench-page` | No link to a workbench is shown; the same while the holder's service `workbench` is not running. Nothing else changes. |
+| `execution-methods` | Only `builtin` exists. A workflow that names another method is refused at creation (`method-role`); the *Execution* page and `wfe methods` say the role is not filled. Nothing else changes. |
 
 ## The journal
 
@@ -170,6 +377,7 @@ into the mirror for that, never the source) and gives one indicator:
 | `ahead` | `main` contains the plan's commit and local work after it (run records, local changes). Normal after use. |
 | `differs` | `main` is behind (apply moves it), diverged (apply refuses), or not comparable; the detail says which |
 | `adopted` | adopted entry, registered with a workspace, roles as planned |
+| `created` | made here (`wfe summon create`), registered with a workspace, roles as planned; the detail names `main` against its first commit |
 | `absent` | not on this Gitea, not registered, or no workspace |
 | `unwired` | the roles in effect (`roles.json`) are not the planned ones |
 
@@ -212,9 +420,11 @@ with the core.
 | `wfe summon apply [<plan>] [--dry-run] [--yes]` | `POST api/summon/apply {plan?, dryRun?}` | default plan: `catalog.json` `plan`. The CLI always shows the dry run first; without `--yes` it asks, and without a terminal it does not apply. |
 | `wfe summon status [<plan>]` | `GET api/summon` | as above |
 | `wfe summon acquire <source> <commit> [--name] [--project --register] [--dry-run]` | | one repository and its submodules, without a plan |
-| `wfe summon style <github user> --author <who> [--dry-run]` | `POST api/summon/style {user, author, dryRun?}` | reads `projects.yaml` of `github.com/<user>/mycatalog` and requests `summoner/propose` with it ([mycatalog.md](mycatalog.md#importing-a-development-style)) |
+| `wfe summon style <github user> \| --from <git url> --author <who> [--dry-run]` | `POST api/summon/style {user \| source, author, dryRun?}` | reads `projects.yaml` and `node-examples/` of `github.com/<user>/mycatalog` (or the URL) at one commit; requests `summoner/propose` with the projects ([mycatalog.md](mycatalog.md#importing-a-development-style)) |
+| `wfe summon example <github user> \| --from <git url> <template> --at <commit> [--as] [--revise] [--wording] [--braindump] [--skip] --author <who>` | `POST api/summon/style/example {source, commit, template, op, as?, revise?, wording?, braindump?, author}` | adopts (or skips) one published node example into this installation's catalog ([node-catalog.md](node-catalog.md#examples-from-another-catalog-bd-to-wfnode-p3)) |
+| `wfe summon workflow-example <github user> \| --from <git url> <id> --at <commit> [--kind fragment] [--as] [--revise] [--text <file>] [--skip] --author <who>` | `POST api/summon/style/workflow-example {source, commit, kind, id, op: adopt\|prepare\|skip, as?, revise?, text?, author}` | adopts (or skips) one published shared workflow or fragment, with what it requires ([shared-workflows.md](shared-workflows.md#importing-someones-workflows-p5)) |
 
 The Catalog page shows the indicator as a chip in the Entry column of "Projects and
 why they are here", with the detail, upstream and roles in its tooltip.
 `/hangout/` answers 503 naming the conversation-page role while nothing is
-deployed.
+deployed, `/wfe/` the editor-page role.
