@@ -138,10 +138,15 @@ projects fill them. From the CLI: write what this machine is for in the system c
 
 ```sh
 $W context set system <block> --base new --by <you> < what-this-machine-is-for.md
-$W request propose --workspace summoner --author <you> --request my-wish.md
-$W run show <run>              # the proposal and its question; answer with $W run answer …, as it says
-$W summon status               # after you agree: the roles and what each deployed page serves
+$W request propose --workspace summoner --author <you> --request /tmp/my-wish.md   # prints the run: propose/run-…
+$W run show <run> --workspace summoner      # after a few minutes: "Waiting · Your answer", question q1
+$W run answer <run> q1 --answer agree --by <you> --workspace summoner   # or 'change …', 'decline'
+$W summon status               # once the run is completed: the roles and what each deployed page serves
 ```
+
+Put the files where the core account can read them (`/tmp`): it cannot read your home folder. `<you>` is the
+installation's person (`[owner] person`, else `[owner] name`). `run show` shortens the question; the whole
+proposal is `proposal.md` in the run's folder.
 
 Once the plan's `editor-page` holder is applied, the WFE page is `http://<public_host>:8082/wfe/` and
 everything below can be done there as well (*Context overview*, project **summoner** → *Request a run*).
