@@ -204,6 +204,9 @@ HEARTBEAT_SECONDS = 15.0
 # failure_farming p3 (docs/workers.md *Agent login*): how often the executor checks the agent's login on its host;
 # also at start and at once after an attempt it ran ended with a non-zero exit. The result travels with the heartbeat.
 LOGIN_CHECK_SECONDS = 600
+# While the last check failed it is repeated this often instead (agguild p3): a person who logs in, the first
+# time on a new installation or again after a lapse, has their node take work within this, not within ten minutes.
+LOGIN_RECHECK_SECONDS = 30
 LOGIN_DUE = threading.Event()
 LOGIN_DUE.set()
 # Project services (fixes/project-services): the node's pass. A first clone
@@ -967,7 +970,8 @@ class Executor:
         # Every HEARTBEAT_SECONDS, or at once when the detail changed (p3); the load
         # sample changes every time and is not a reason. A failed send stays due.
         beat = time.monotonic()
-        if LOGIN_DUE.is_set() or time.monotonic() - self.login_checked >= LOGIN_CHECK_SECONDS:
+        login_every = LOGIN_RECHECK_SECONDS if self.login is not None and not self.login["ok"] else LOGIN_CHECK_SECONDS
+        if LOGIN_DUE.is_set() or time.monotonic() - self.login_checked >= login_every:
             LOGIN_DUE.clear()
             self.login_checked = time.monotonic()
             login = self.claude_login()

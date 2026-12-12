@@ -235,8 +235,8 @@ Claude Code (`claude`): a profile or default whose backend is `claude_code / …
   - It turns true only when a passing check made **after `since`** arrives.
   - A node with no entry is healthy.
 - **The worker's check.** The executor (`wfexec`) runs `claude auth status`, as `agdevctl host_checks` does at
-  install. It runs the check at start, every 10 minutes, and at once after an attempt it ran ended with a non-zero
-  exit. The check passes when the output says `loggedIn` and its `loginExpiresAt` (if any) has not passed. The result
+  install. It runs the check at start, every 10 minutes, every 30 seconds while the last check failed (so a
+  login made on the host is seen at once), and at once after an attempt it ran ended with a non-zero exit. The check passes when the output says `loggedIn` and its `loginExpiresAt` (if any) has not passed. The result
   (`{ok, at, detail}`) travels with the next heartbeat as `facts.agentLogin.claude`, on the local and the remote
   path alike. A worker on an older release sends nothing: the coordinator still marks the loss from an `auth` end,
   but only a check clears it (workers follow the coordinator's release by themselves).
