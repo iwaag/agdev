@@ -5,7 +5,7 @@
 
 Writes <out>/agdev.bundle and <out>/manifest.json. Projects are not bundled: an installation
 summons them from a summonplan (`agdevctl bootstrap-projects --plan <file>`,
-workflow_editor/docs/summon.md).
+core/docs/summon.md).
 """
 import argparse
 import json

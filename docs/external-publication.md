@@ -71,7 +71,7 @@ why = "the name of a pack made for it; nothing else of the project"
 
 [[tree]]                                   # a directory: every file under it, minus exclusions
 public = ""                                # where it goes in the public tree ("" = the root)
-from = "source:workflow_editor"            # source:<dir> | overlay:<dir>; "source:" = the whole repository
+from = "source:core"                       # source:<dir> | overlay:<dir>; "source:" = the whole repository
 exclude = ["**/*.local.*"]                 # globs relative to `from`; a glob matching a directory drops it
 because = "project"                        # why it is public (every source: or workspace: selection)
 
@@ -139,9 +139,9 @@ whatever the contract says. A run's media is published as the project's own asse
 `[[run]]` needs an adopted `runs` rule `suggest-publish` that applies to the project, and a `runs`
 rule `never-publish` refuses it (code `rule`); a selection below `devdocs/episodes/` needs an
 `episodes` rule in the same way; a `workflows` rule `never-publish` refuses a selection below
-`devdocs/workflows/` (`workflow_editor/docs/mycatalog.md`, *Rules on run records*). A `[[local]]`
+`devdocs/workflows/` (`core/docs/mycatalog.md`, *Rules on run records*). A `[[local]]`
 path is left out of every `[[tree]]`, and a `[[file]]` or `[[run]]` at or below it is refused.
-`agdev-external-publish runs` (or `wfe catalog disclosure runs <project>`) lists the runs not yet
+`agdev-external-publish runs` (or `agdev core catalog disclosure runs <project>`) lists the runs not yet
 judged: the criterion, the files each run changed outside its folder (the commits whose message
 names it), the sizes of its request and report and the private ids in them. A run folder unchanged
 since `[runs] judged`, with neither a `[[run]]` nor a `[[local]]`, is not listed again, until a
@@ -165,7 +165,7 @@ resolved against the parent's internal remote; its own contract is read at that 
 - **Traversal** is recursive: a declared submodule is prepared before its parent. The public
   `.gitmodules` is generated with each child's public destination, and the public gitlink is the
   child's *public* commit for that source commit, never a locally checked-out HEAD. A child published
-  under the same host and owner as its parent gets `../<name>.git`: Git and `wfe summon` resolve it
+  under the same host and owner as its parent gets `../<name>.git`: Git and `agdev core summon` resolve it
   beside wherever the parent came from, and summon accepts only that form. A repository first
   published with absolute URLs keeps them publicly until that line is edited there (an update
   applies only the change between two candidates, and both now say `../<name>.git`).
@@ -296,7 +296,7 @@ the proposal and its sentence). The tool finds the installation's area through `
 folder of `$WFE_REGISTRY`, or `<root>/data/area` beside the installed tool, reads `catalog.json`
 there, `rules.yaml` at `HEAD` of the service's clone and the open proposals; an installation
 without a catalog, or a catalog without such a rule, is not affected. The publisher reads the same
-facts with `wfe catalog disclosure` and declines in `scope`; a `publish` rule authorizes a new
+facts with `agdev core catalog disclosure` and declines in `scope`; a `publish` rule authorizes a new
 repository, a `default-licence` rule its licence.
 
 **A private name is a forbidden word the installation supplies (improve_publish p1).** On the same
@@ -316,7 +316,7 @@ form: the rules whose source braindump the same candidate selects, that are not 
 a project (such a rule names what is private) and not `share: never` (the default licence always
 is); `source.commit` is dropped (an internal commit), `adopted.by` becomes the destination's
 account. Nothing says that rules were left out. It takes no `[[file.edit]]` (code `contract`): no
-agent edits it, so it cannot be stale. `wfe catalog publication status` prints which rules are
+agent edits it, so it cannot be stale. `agdev core catalog publication status` prints which rules are
 public and why the others are not.
 
 **A braindump's attachments follow its tag rules (attach_to_braindump p1).** In a catalog, a
@@ -341,7 +341,7 @@ record why). Adding a `[[node]]` is a scope change (group *node examples*) even 
 public; a new revision of an answered one is not (read the delta). A `[[local]]` at `node-examples/<id>.json`
 keeps it out. `facts` gives each example's public text, the file as last published and whether it is new,
 changed or unchanged; the Catalog page shows them under *Node examples*. Importing them is
-`wfe summon style` (`workflow_editor/docs/mycatalog.md`, *Importing a development style*).
+`agdev core summon style` (`core/docs/mycatalog.md`, *Importing a development style*).
 
 **Shared workflows and fragments are published the same way (general_workflow p5).** The internal
 `workflows/` is never selected itself: a `[[tree]]` or `[[file]]` that selects it, or writes below
@@ -361,8 +361,8 @@ change; the Catalog page shows them under *Workflow examples*, and the page *Sha
 marks the rows *published rN* (or *published r2 · now r3*) with a section *Published* on the item's page.
 
 **The catalog as a target.** The publisher's target `mycatalog` is the owner's catalog, published
-from the folder `wfe catalog publication status` names; its owning agent is the summoner (workflow
-`catalog-publication-edit`), which writes the catalog through `wfe catalog`. Omni or a person no
+from the folder `agdev core catalog publication status` names; its owning agent is the summoner (workflow
+`catalog-publication-edit`), which writes the catalog through `agdev core catalog`. Omni or a person no
 longer publishes the catalog by hand.
 
 ## Seeing and changing it from the Catalog page (improve_publish p3)
@@ -370,7 +370,7 @@ longer publishes the catalog by hand.
 The Catalog page's **Public** section has one row per published (or to be published) project and the
 catalog itself. Opening a row reads the project with `facts` once (the service caches it until the source,
 the journal, the holds or the catalog change; *Fetch and read again* in Detail fetches the source first). It
-reads the source's integrated `main` as last fetched, not the workspace checkout. CLI: `wfe catalog publication
+reads the source's integrated `main` as last fetched, not the workspace checkout. CLI: `agdev core catalog publication
 facts <project> [--runs]`; API: `GET api/catalog/publication/facts/<project>[?runs=1]`.
 
 **What it shows, kept apart.** Per repository and grouped as run records, workflows, code and other files
@@ -457,7 +457,7 @@ device; a failed send keeps what was typed on the page.
 
 Each is an edited derivative with its own history. A public commit's message names the internal
 commit it was made from, and the target workspace's journal records the pair. `projects.yaml` in
-`mycatalog` is where a summoner finds the role projects (`workflow_editor/docs/mycatalog.md`), and it
+`mycatalog` is where a summoner finds the role projects (`core/docs/mycatalog.md`), and it
 names their public commits. An installation that already has a project (an `adopted` plan entry)
 keeps its internal one; nothing compares the two histories.
 
@@ -470,9 +470,9 @@ plan revision (fast-forward).
 **The catalog's file list.** In `mycatalog`, `publication/github.toml` chooses what is public per
 braindump and per challenge: one `[[tree]]` for each folder (`braindumps/episodes/<path>`,
 `challenges/<id>`), with `exclude` globs for evidence files that should stay internal. Everything not
-listed is internal. `wfe catalog publication status` shows what the list selects and the last public
+listed is internal. `agdev core catalog publication status` shows what the list selects and the last public
 commit; `build` shows the candidate and the forbidden-word result before anything is pushed
-(`workflow_editor/docs/mycatalog.md`, "The published part").
+(`core/docs/mycatalog.md`, "The published part").
 
 ## Not covered
 

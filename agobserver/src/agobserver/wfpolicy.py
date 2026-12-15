@@ -39,6 +39,9 @@ FAMILY = "policy"
 DECIDED = ("approved", "complete", "changes-requested")
 OPEN_ROUND = ("awaiting", "starting", "reviewing", "start-failed")
 P3_SINCE = "2026-12-10T00:00:00Z"  # obligations are recorded by WFE from here (core with delivery.require)
+#: ensure_notification p1: from here a one-off routine review is skipped unless the person reserved it, and every
+#: prepared round records its assignment (why the person decides).
+ASSIGN_SINCE = "2026-12-14T15:00:00Z"
 AGENTISH = re.compile(r"agent\b|agent$|^omni|^(wfe|cli|executor|signaller|ponderer|warden|curator|summoner|recovery|coordination|observer|system|autolab)$", re.I)
 
 DEFAULTS = {"initial_days": 30, "overlap_seconds": 3600, "per_pass": 300, "finished_every": 300, "requests_max_age": 30}
@@ -115,6 +118,10 @@ def judge_wait(item: dict, rec: dict, parents: list[dict] | None = None) -> dict
     if kind not in ("review", "question"):
         return {**base, "verdict": "expected", "why": "a signaller decision is the person's by its own rule", "expected": None}
     if not cyc:
+        if kind == "review":
+            v = _one_off_review(item, rec)
+            if v:
+                return {**base, **v, "expected": None}
         if not task:
             return {**base, "verdict": "expected", "why": "one-off work (no cycle context, no task attribution): its review or question is the person's", "expected": None}
         return {**base, "verdict": "undetermined", "expected": None,
@@ -178,6 +185,22 @@ def judge_wait(item: dict, rec: dict, parents: list[dict] | None = None) -> dict
 
 # ---- the one-off case --------------------------------------------------------------------------
 
+def _one_off_review(item: dict, rec: dict) -> dict | None:
+    """ensure_notification p1: a one-off review row against the recorded facts. An unnecessary person wait is a round on
+    a routine-review node prepared after ASSIGN_SINCE although nothing reserved it; a round with an assignment says why it
+    is the person's. None: no finding either way (the generic one-off rule applies)."""
+    rid = str(item.get("id") or "").rsplit("/", 1)[-1]
+    rnd = (rec.get("reviews") or {}).get(rid) or {}
+    a = rnd.get("assignment") or {}
+    if a.get("party") == "person":
+        return {"verdict": "expected", "why": f"the round's assignment: {a.get('basis')} — {a.get('reason')}"}
+    node = (item.get("work") or {}).get("node") or rnd.get("node")
+    n = _graph_nodes(rec).get(node) or {}
+    prepared = str((rnd.get("prepared") or {}).get("at") or "")
+    if _routine(n) and not (rec.get("reserved") or {}) and prepared >= ASSIGN_SINCE:
+        return {"verdict": "confirmed", "why": f"one-off work waits on the person's routine review {rid} on {node} although the person reserved no review of it: the worker's check and its requester decide (ensure_notification p1)"}
+    return None
+
 def obligation_of(rec: dict) -> tuple[dict | None, str]:
     """The run's review obligation and how it is known: recorded (delivery.require), from a routine-review node in its
     frozen graph, or none (with why)."""
@@ -189,6 +212,9 @@ def obligation_of(rec: dict) -> tuple[dict | None, str]:
     d = rec.get("definition") or {}
     for label, g in [("r1", d.get("effective"))] + [(rv.get("revision"), rv.get("effective")) for rv in d.get("revisions") or []]:
         for nid, n in ((g or {}).get("nodes") or {}).items():
+            disp = (((rec.get("nodes") or {}).get(nid) or {}).get("disposition") or {})
+            if _routine(n) and disp.get("outcome") == "skipped":
+                return None, f"WFE skipped the routine review {nid}: {disp.get('reason')}"
             if _routine(n):
                 return {"id": "graph", "basis": "workflow" if label == "r1" else "planning", "source": {"revision": label, "node": nid},
                         "reason": f"the run's graph ({label}) has the routine review {nid}: one-off work"}, "graph"
@@ -273,17 +299,6 @@ CREATE TABLE IF NOT EXISTS review_links (review TEXT NOT NULL, run TEXT NOT NULL
   reviewer TEXT, by TEXT, synthetic INTEGER NOT NULL DEFAULT 0, seen REAL NOT NULL, PRIMARY KEY (review, run, presentation));
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-
-
-def default_api(wfe: list[str]) -> str:
-    """The WFE service the launcher is pinned to (its WFE_PORT), on this host."""
-    try:
-        m = re.search(r'WFE_PORT="?(\d+)', Path(wfe[0]).read_text())
-        if m:
-            return f"http://127.0.0.1:{m.group(1)}"
-    except (OSError, IndexError):
-        pass
-    return "http://127.0.0.1:8098"
 
 
 class PolicyWatch:
@@ -456,7 +471,7 @@ class PolicyWatch:
         m.note(iid, f"**policy-mismatch ({kind})** — {ws} {ref} (`{uid}`)\n\n{v['why']}", "opened")
 
     def submit(self, m, inc, n: int, now: float) -> None:
-        """Journal, then submit to the recovery role's workflow through WFE (`wfe submit`, receipt per incident and n)."""
+        """Journal, then submit to the recovery role's workflow through WFE (`agdev core submit`, receipt per incident and n)."""
         rec_cfg = m.s.recovery or {}
         workflow = rec_cfg.get("workflow")
         if not workflow:
@@ -484,7 +499,7 @@ class PolicyWatch:
             res = json.loads(proc.stdout or "{}") if proc.stdout.strip().startswith("{") else {}
             error = None if proc.returncode == 0 and res.get("ok") else (res.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")[:400]
         except Exception as e:  # noqa: BLE001 - retried next look
-            res, error = {}, f"wfe submit could not run: {e}"[:400]
+            res, error = {}, f"agdev core submit could not run: {e}"[:400]
         if error is None:
             db.execute("UPDATE assignments SET submitted = ?, run = ?, submit_error = NULL, acknowledged = coalesce(acknowledged, ?), acknowledged_by = coalesce(acknowledged_by, ?), state = 'acknowledged' WHERE id = ?",
                        (now, res.get("uid"), now, res.get("uid"), a["id"]))
@@ -600,13 +615,13 @@ def request_text(inc) -> str:
              "Observed:", f"```json\n{json.dumps(obs, ensure_ascii=False, indent=1, default=str)[:2500]}\n```"]
     if inc["kind"] == "cycle-wait":
         lines += ["", "This is a **cycle-wait**: read `agent/incidents.md` *Review policy: an ordinary cycle waits on the person* before acting.",
-                  f"Reread now, immediately before any action: `wfe run show {ref} --workspace {ws} --history`, the cycle's own run (`input.cycle.via` or the task's open cycle run), "
+                  f"Reread now, immediately before any action: `agdev core run show {ref} --workspace {ws} --history`, the cycle's own run (`input.cycle.via` or the task's open cycle run), "
                   "the person's requests (`curl -s http://127.0.0.1:8098/api/person/requests?maxAge=0`) and signaller's task. A later answer, a correction or an owner's pause changes what is right.",
                   "Resolved when the affected work actually progresses (the node goes on) without the person's routine feedback, or the person decided anyway; "
                   "a legitimate round, a person-only operation and a paused task stay as they are."]
     else:
         lines += ["", "This is a **missing-review**: read `agent/incidents.md` *Review policy: a one-off result without its review* before acting.",
-                  f"Reread now: `wfe run show {ref} --workspace {ws} --history` (obligations, presentations, reviews) and the person's requests. "
+                  f"Reread now: `agdev core run show {ref} --workspace {ws} --history` (obligations, presentations, reviews) and the person's requests. "
                   "Unreviewed result revisions: " + ", ".join(f"{u.get('presentation')} \"{u.get('title')}\" revision {str(u.get('revision'))[:19]}" for u in ev.get("uncovered") or []) + ".",
                   "Resolved in two stages: **review offered** (a round naming that exact revision is open for the person and listed in aghangout's あなたの対応待ち), then **person decided** (approved or changes requested). "
                   "Never prepare a second round for the same revision, and never decide it for the person."]

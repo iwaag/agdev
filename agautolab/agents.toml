@@ -135,14 +135,14 @@ model = "openai/gpt-6-luna"
 
 # Performs one attempt of a workflow run requested through agdev
 # (workflow_editor p4, `agautolab.wfexec`): in the project's workspace, with
-# `wfe run` for its records. Its guide is agent/guides/wfrun/guide.md.
+# `agdev core run` for its records. Its guide is agent/guides/wfrun/guide.md.
 [roles.wfrun]
 profile = "sonnet"
 requires = []
 allowed_tools = [
     "Read", "Write", "Edit", "Glob", "Grep", "TodoWrite", "BashOutput", "KillShell",
     "WebFetch", "WebSearch", "NotebookEdit",
-    "Bash(wfe:*)", "Bash(agdev-update:*)",
+    "Bash(agdev:*)", "Bash(agdev-update:*)",
     "Bash(git:*)", "Bash(uv:*)", "Bash(uvx:*)", "Bash(curl:*)", "Bash(wget:*)",
     "Bash(node:*)", "Bash(npm:*)", "Bash(npx:*)", "Bash(python3:*)", "Bash(pip:*)",
     "Bash(jq:*)",

@@ -564,7 +564,7 @@ _PRIVATE: dict | None = None
 
 def private_projects() -> dict[str, list[str]]:
     """The projects this installation's catalog keeps private, each with why (the same reading as
-    `wfe catalog disclosure`: an adopted project rule never-publish at HEAD of the service's clone, or such a
+    `agdev core catalog disclosure`: an adopted project rule never-publish at HEAD of the service's clone, or such a
     proposal not declined). {} on an installation without a catalog. A content rule for one project
     (improve_publish p2) is not a project rule."""
     global _PRIVATE
@@ -691,7 +691,7 @@ def disclosure_refusal(ctx: "Ctx") -> None:
     found = private_projects().get(project, [])
     if found:
         raise Refusal.coded("rule", f"project {project} is kept private by the owner's words: {'; '.join(found)}. "
-                                    "Nothing of it is published by this tool (wfe catalog disclosure)")
+                                    "Nothing of it is published by this tool (agdev core catalog disclosure)")
 
 
 def selected_sources(repo: Path, rev: str, contract: dict) -> tuple[list[str], set[str]]:
@@ -831,7 +831,7 @@ def rule_refusals(repo: Path, rev: str, contract: dict) -> None:
                                     f"#{rule['tag']}, which is never published (rule {rule.get('id')}, adopted from "
                                     f"{source.get('braindump')}@{str(source.get('commit'))[:7]}: "
                                     f"\"{source.get('sentence')}\"). Take it out of the contract, or change the "
-                                    "tag or the rule (wfe catalog publication check)")
+                                    "tag or the rule (agdev core catalog publication check)")
             # user_catalog p8: a because of the public projects.yaml that names it by its path
             if "projects.yaml" in selected and (folder + "braindump.md").encode() in \
                     git(repo, "cat-file", "blob", f"{rev}:projects.yaml", check=False):
@@ -880,7 +880,7 @@ def node_entries(contract: dict) -> list[dict]:
 
 
 def node_content_problems(c: dict) -> list[str]:
-    """The shared template validation (workflow_editor/shared/nodeCatalog.ts contentProblems), as far as a portable
+    """The shared template validation (core/shared/nodeCatalog.ts contentProblems), as far as a portable
     example needs it."""
     import re
     out = []
@@ -1182,7 +1182,7 @@ def workflow_example(repo: Path, rev: str, contract: dict, kind: str, entry: dic
            "definition": {"schema": SHARED_SCHEMA, **body}}
     yaml = import_yaml()
     head = (f"# A {'fragment' if kind == 'fragment' else 'shared workflow'} published as an example "
-            f"({WORKFLOW_EXAMPLE_SCHEMA}; agdev workflow_editor/docs/shared-workflows.md, Published examples).\n")
+            f"({WORKFLOW_EXAMPLE_SCHEMA}; agdev core/docs/shared-workflows.md, Published examples).\n")
     class Dumper(yaml.SafeDumper):
         pass
 

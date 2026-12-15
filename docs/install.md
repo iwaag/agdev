@@ -32,7 +32,7 @@ macOS: see [macOS](#macos-launchd); the tools are the user's own and `[tools]` n
 | Workspaces (projects), with their run copies and records | the project root: `[projects] root`, default `<root>/projects/`; may be another volume | core account |
 | Source checkout the operator installs from (optional) | `<root>/source/`: never what runs | the operator |
 | Service logs (macOS) | `<root>/logs/<service>.log` | the user |
-| Releases and the `wfe` launcher | `<root>/data/area/service/`, `bin/` | build account, not group-writable: a run does not edit what runs by accident |
+| Releases and the `agdev`, `agdev core` launchers | `<root>/data/area/service/`, `bin/` | build account, not group-writable: a run does not edit what runs by accident |
 | Executor and WFE state, Gitea credential | `<root>/data/state/{agautolab,gitea,system}/` (0700) | core account |
 | Observer state | `<root>/data/state/agobserver/` (0700) | monitor account |
 | Alert spool and its destination credential | `<root>/data/state/alerts/` (2770) | monitor account |
@@ -40,15 +40,15 @@ macOS: see [macOS](#macos-launchd); the tools are the user's own and `[tools]` n
 | Update requests, outcomes, clock status | `<root>/data/lifecycle/` | root; core group writes `requests/` and `status/` |
 | Model harness login and caches | the core account's home; survives releases and restarts | core account |
 | Source bundles (the core's) | `<root>/bundles/`; a removal keeps them | root |
-| Who fills the core's roles, from the applied summonplan | `<root>/data/area/roles.json` (`wfe summon status`); the catalog (`<owner>/mycatalog`) on Gitea holds the plan | core account |
+| Who fills the core's roles, from the applied summonplan | `<root>/data/area/roles.json` (`agdev core summon status`); the catalog (`<owner>/mycatalog`) on Gitea holds the plan | core account |
 | Mirrors of summoned sources, the apply journal | `<root>/data/area/.local/summon/` | core account |
 | Pages the web origin serves: role releases, local views | `<root>/data/area/{hangout,editor-page,local-views}/` | core account |
 | Gitea data | Docker volumes named `agdev-<slug>_*`, listed by `agdevctl inventory`; none for an attached service | Docker |
 
-Accounts. WFE, the executor and its agents share one account, because the `wfe` CLI that
+Accounts. WFE, the executor and its agents share one account, because the `agdev core` CLI that
 agents run writes the same stores and Git copies as the service; separating them would
 need broad permissions and protect nothing. Observer and the watchdog have their own: they
-reach the area through the core group (`wfe observe` opens the WAL stores) and keep their state and
+reach the area through the core group (`agdev core observe` opens the WAL stores) and keep their state and
 credential private, so an agent cannot edit the monitor's records. The build account owns
 releases and has no secrets. None of the three is in `docker`, `sudo` or `adm`; `init` refuses
 one that is. Docker administration belongs to `agdevctl` and the lifecycle service, which run as root.
@@ -128,7 +128,7 @@ $A bootstrap-projects --dry-run && $A bootstrap-projects      # the summoner arr
 ```
 
 The core starts headless: it has no browser page of its own (purify_agdev p2). The CLI is
-`W="sudo -u agdev-exec /srv/agdev/data/area/bin/wfe"`; the API answers at
+`W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"`; the API answers at
 `http://<public_host>:8082/wfe/api/` (and on the service port, `/api/`). Gitea is
 `http://<public_host>:8080/` (the owner's password is in `/srv/agdev/config/secrets/gitea_owner_password`).
 `/wfe/` answers 503 naming the `editor-page` role and `/hangout/` the `conversation-page` role until
@@ -183,7 +183,7 @@ sudo -u <core account> -H env PATH=<claude bin>:<node bin>:/usr/bin:/bin claude 
 ```
 
 The stack works without this, but no agent can run. Finally, the projects arrive from a
-summonplan ([workflow_editor/docs/summon.md](../workflow_editor/docs/summon.md)). A new
+summonplan ([core/docs/summon.md](../core/docs/summon.md)). A new
 installation starts with the **summoner**, the one project the core refers to
 (`install/bootstrap/summonplan.yaml`: its public URL and exact commit):
 
@@ -197,21 +197,21 @@ and start developing", and request the summoner's `propose` workflow with it, in
 (project **summoner** → *Request a run* → `propose`, once an editor page is deployed) or:
 
 ```sh
-wfe request propose --workspace summoner --author <you> --request <file>
+agdev core request propose --workspace summoner --author <you> --request <file>
 ```
 
 To import the development style of a GitHub user who publishes `<user>/mycatalog`, naming the
 user is enough: *Import a development style* on the Catalog page, or
 
 ```sh
-wfe summon style <user> --dry-run           # the catalog it would propose from
-wfe summon style <user> --author <you>      # requests summoner/propose with that wish
+agdev core summon style <user> --dry-run           # the catalog it would propose from
+agdev core summon style <user> --author <you>      # requests summoner/propose with that wish
 ```
 
 The run reads your braindumps, the installation's plan and the catalogs your wish points at
 (`<user>/mycatalog`, `projects.yaml`; it knows `iwaag/mycatalog`), proposes a revised plan
 with the reasons for each project, and asks you. When you agree, it adds your wish to your catalog
-as a braindump, writes the plan and runs `wfe summon apply`. The observer takes the recovery role
+as a braindump, writes the plan and runs `agdev core summon apply`. The observer takes the recovery role
 from `area/roles.json` at its next look; nothing needs a restart.
 
 With a plan of your own instead:
@@ -221,8 +221,8 @@ $A bootstrap-projects --plan <summonplan.yaml> --dry-run   # what would arrive a
 $A bootstrap-projects --plan <summonplan.yaml>
 ```
 
-It creates or attaches the catalog (`wfe catalog init`), writes the plan there as
-`summonplans/<name>.yaml` and names it in `catalog.json`, then runs `wfe summon apply`: each
+It creates or attaches the catalog (`agdev core catalog init`), writes the plan there as
+`summonplans/<name>.yaml` and names it in `catalog.json`, then runs `agdev core summon apply`: each
 `summoned` entry is acquired from its source into this Gitea at its commit (with history
 and submodules), registered and obtained; the roles are recorded in `area/roles.json`, the
 keys they own in `workers.json`, `conversations.json` and `submitters.json` follow, the
@@ -234,7 +234,7 @@ core's reference above; repeating it continues an interrupted apply. A source th
 Until a plan fills them, the roles are absent: no recovery (the Observer tells the owner),
 one attempt per lane (no coordination), and conversations and the conversation page say
 which role is not filled. No installation stays there: recovery and coordination are part
-of normal operation. `wfe summon status` shows who fills what.
+of normal operation. `agdev core summon status` shows who fills what.
 
 ## Operation
 
@@ -249,7 +249,7 @@ The web origin (`install/web/nginx.conf.template`) is the one address people use
 | Request | Served from |
 | --- | --- |
 | `/wfe/api/…` | the native WFE's `/api/…` through the container's host gateway (`agdev-core`): query strings, `Host`, `x-wfe-route: agdev`, unbuffered event streams, a 1 h read timeout and 100 MB uploads. The service port answers `/api/…` directly too. |
-| `/wfe/`, its assets, `/wfe/RELEASE.json` | `area/editor-page/current/`: the release of the project filling the `editor-page` role (workflow_editor [docs/summon.md](../workflow_editor/docs/summon.md#roles)). Links are hash routes (`/wfe/#/ws/…`). Nothing deployed: 503 naming the role and `wfe summon status`; the API and the local views still answer. |
+| `/wfe/`, its assets, `/wfe/RELEASE.json` | `area/editor-page/current/`: the release of the project filling the `editor-page` role (core [docs/summon.md](../core/docs/summon.md#roles)). Links are hash routes (`/wfe/#/ws/…`). Nothing deployed: 503 naming the role and `agdev core summon status`; the API and the local views still answer. |
 | `/wfe/embed/graph.js` | the same release's embed module (`text/javascript`, `Cache-Control: no-cache`); a missing file is an error, never the page |
 | `/wfe/local-views/<view>/…` | `area/local-views/<view>/`: this installation's own static pages, deployed by their owner (agdev-a: the catalog map, from its catalog's `views/catalog-map/`); a missing file is a 404 |
 | `/hangout/` | `area/hangout/current/` (the `conversation-page` role) |
@@ -259,8 +259,37 @@ switch on the host (a new `current` link) is served at once. `area-init` and eve
 Compose resources (setup, activation, a lifecycle update) create them with the core account as owner.
 
 The executor unit has `KillMode=process`: restarting it leaves running agents alone and the
-next executor adopts them (`wfe exec adopt`). `stop` on the executor therefore does not stop agents;
+next executor adopts them (`agdev core exec adopt`). `stop` on the executor therefore does not stop agents;
 a run's stop does, and `remove` kills whatever is left in the unit.
+
+The executor's and Observer's settings (`data/state/agautolab/wfexec.toml`,
+`data/state/agobserver/workflow.toml`) are written by `agdevctl` (`services-config`, setup, adoption),
+not by an activation. Since agdev_core_redesign p4 they name `wfe = ["<area>/bin/agdev", "core"]`
+and say where to look explicitly: the executor's `exec_store` (`<area>/.local/exec/exec.sqlite`)
+and the Observer's `[policy] api` (`http://127.0.0.1:<wfe port>`); a worker's `wfexec.toml` names
+`worker_area` (its root). Upgrade order: activate a release that reads these keys, then
+`agdevctl services-config --restart` at an idle point (workers: their next switch, or
+`worker-host agents --input <worker.toml>` from the selected release). Since p6 a file without the keys is not read through a launcher any more: the executor claims on
+every pass and the Observer's policy watch stays off, each saying in its start log which `agdevctl`
+command writes the setting.
+
+Administration (agdev_core_redesign p5) calls the installed `<area>/bin/agdev core …` by path, never
+`bin/wfe` and never PATH: lifecycle health (`agdev core version --json` as the core account,
+`agdev core observe --json` as the monitor account; `health.cli` and `health.agdev` are that one
+answer), bootstrap (`catalog init`, `catalog plan put|use`, `summon apply`), adoption (`workspace
+relocate`), the release script's `healthy`, `status` and authoring (`agdev core setup`),
+`agdev-child` (parent and guest) and `agdev-remote` (`agdev core gitea git -- push …`, the `agdev` beside
+it in `bin/`, else plain git). A failing `agdev core` call is reported as such; nothing retries
+through another command. Since p6 no `bin/wfe` is written; an installer-written one is removed on the next activation (A) or
+`worker-host agents` (a worker); a file the installer did not write is left alone.
+
+Recovery. With the service down, the installed tools still work without the core:
+`config/install/agdevctl --config config/instance.toml status`, `logs`, `start|stop <service>`,
+`services-config --restart` (rewrites the executor's and Observer's settings from the inputs) and
+`scripts/wfe-release.sh status <area>` (`data/lifecycle/release-script.sh`). To go back to an earlier
+working release, request it through the lifecycle like any other (`data/area/bin/agdev-update
+request <full sha> --reason …`); a P4 or later release reads the same settings, so none need
+rewriting.
 
 `remove --confirm-instance <id> [--keep-evidence <folder>] [--purge-accounts]` disables and deletes
 the units, then the containers, networks, volumes and `config`, `data`, `logs` of this
@@ -273,12 +302,12 @@ above; it generates a new instance id. Only `main` of each repository survives i
 ## Where projects go
 
 `[projects] root` (default `<root>/projects`) is where WFE creates and obtains workspaces
-(`area/placement.json`, `workflow_editor/docs/placement.md`). Under the root it is created;
+(`area/placement.json`, `core/docs/placement.md`). Under the root it is created;
 elsewhere, for example another volume, it must already exist and is never created, so an
 unmounted volume is refused rather than replaced by an empty folder. A marker file names the
 area that owns it; another installation's root is a collision. Change it with
 `agdevctl placement` after editing the input: what exists stays where it is until
-`wfe workspace relocate` moves it (a verified copy; the source is kept). Runs live inside
+`agdev core workspace relocate` moves it (a verified copy; the source is kept). Runs live inside
 their workspace and move with it. Workspaces need not share a volume.
 
 ## macOS (launchd)
@@ -434,8 +463,12 @@ replaceable runtime, performs it. It refuses a request for another instance id, 
    is built or switched. It then builds and checks that release under the build account, at low priority,
    with no Docker access and no area environment. A failure changes nothing in use and is recorded.
 2. `draining`: holds `area/.local/exec/drain`, so the executor starts no new attempt (and the
-   coordinator answers remote workers' claims with nothing), and waits for all open attempts of any
-   run of this installation, on every worker.
+   coordinator answers remote workers' claims with nothing), and waits for the open attempts on the
+   coordinator's local worker and on the workers the request names (`agdev-update request … --wait-for
+   <worker>`). An attempt on another remote worker keeps running and is listed under `deferred`: that
+   worker follows the new release by itself once its own work is done (`worker-host follow`), and its
+   reports reach the restarted service. (Before ensure_notification p1 every worker's attempts held the
+   switch, so one long remote attempt stopped all new work on the installation; the owner chose this.)
 3. `stopping`: copies the execution store, records its integrity and whether the store
    code changed between the releases; stops watchdog, Observer, executor, WFE; switches
    the release, CLI, installed lifecycle tool, Compose resources and units together.
@@ -458,7 +491,7 @@ development host repairs with `agdevctl` (or `agdev-remote repair`), or by deplo
 ## Workers
 
 A worker lends this installation (its coordinator) processes, disk and hardware
-([nodes.md](nodes.md), [workers.md](../workflow_editor/docs/workers.md)). It is not an installation: one
+([nodes.md](nodes.md), [workers.md](../core/docs/workers.md)). It is not an installation: one
 root under the worker host's own user, releases built from the coordinator's source, and one service
 running the executor, and a timer that follows the coordinator's release: on Linux a systemd user unit and
 timer, on macOS two LaunchAgents ([below](#a-mac-as-a-worker-host)). The host
@@ -473,7 +506,19 @@ agdevctl --config <instance.toml> worker add <id> --label "<what people read>"  
 agdevctl --config <instance.toml> worker list                                    # state and release of each worker
 agdevctl --config <instance.toml> worker join <id>                               # the join file again (existing tokens)
 agdevctl --config <instance.toml> worker remove <id>                             # refused while it holds an attempt
+agdevctl --config <instance.toml> worker rotate-gitea <id> [--source-host <name>] # a new Gitea token; the old one revoked
 ```
+
+`rotate-gitea` replaces the worker's Gitea token only (the coordinator token stays, so the worker keeps
+reporting) and writes a new join file; the worker applies it with `worker-host install --join`.
+`--source-host` (also on `join`; `""` clears it) records in `workers.json` the host name by which that
+worker reaches the source and Gitea, e.g. the coordinator's DNS name for a worker on another network
+that cannot resolve its mDNS name.
+
+A failed follow is reported as a stage (`coordinator`, `fetch`, `resolve`, `build`, `switch`), the
+error's class and the exit status, never the error's text: a git command carries the Gitea token in its
+arguments. The coordinator rebuilds the record from those fields when the heartbeat arrives and again
+for every view, so an older worker's raw reason is neither stored nor shown.
 
 `add` writes `<area>/workers/<id>.join.json` (mode 0600: the worker's two tokens, the coordinator's URL,
 its source and active release). On the worker host, as its user, put `agdevctl` (from the coordinator's
@@ -524,15 +569,15 @@ installed worker (in its JSON, `checks`) and exits non-zero when one fails.
 
 The root holds `service/releases/<commit>/` with `service/current`, as an installation's `service/`
 does, but a worker's release (`WFE_RELEASE_KIND=worker` of `scripts/wfe-release.sh`) is
-`workflow_editor` with its runtime dependencies (no web build) and `system/agautolab` (no Observer).
+`core` with its runtime dependencies (no web build) and `system/agautolab` (no Observer).
 Beside it: `worker.json`, `worker.token`, `gitea.json`, `gitea.token`, `shares.json`, `wfexec.toml`,
-`bin/wfe` (the coordinator's client), `bin/agdevctl` (the current release's), `copies/`, `overlays/`,
+`bin/agdev` (the coordinator's client: `agdev core <command>`), `bin/agdevctl` (the current release's), `copies/`, `overlays/`,
 `state/agautolab/agents.local.toml` (the release's `system/agautolab/.local`) and `.local/` (logs, the
 worker's bookkeeping, the source mirror, `install.json`). The unit has `KillMode=process`.
 
 An update builds the named release beside the current one, then switches once no attempt of the
 worker is **live**: from then on the worker claims nothing new (`drain` in
-`.local/worker/update.json`, which its `wfe exec claim` reads), so arriving work cannot postpone the
+`.local/worker/update.json`, which its `agdev core exec claim` reads), so arriving work cannot postpone the
 switch. Live is an agent process that still runs, a claimed attempt still being prepared, or a claim
 in flight. An attempt whose process has ended and that still owes its end report, its checkpoint or
 an upload does not hold the switch: it stays in the worker's bookkeeping and the new release's
@@ -623,23 +668,23 @@ GUI session exists. A first `install` sees the coordinator and Gitea as on Linux
 ## Managing a child installation over the agdev link
 
 An installation can be the operational parent of another and update it without shell access to it
-(contract and recovery: `workflow_editor/docs/management.md`).
+(contract and recovery: `core/docs/management.md`).
 
 1. **Prerequisites (operator, once per host):** both installations installed and healthy, each reaching the
    other's web origin (`http://<public_host>:<web port>/wfe/api`); the child's `[source]` names the repository
    the parent publishes to, readable without the parent's credentials.
-2. **Peers** (as the core account; `wfe peer set` creates `peers.json` when there is none). On the child:
-   `wfe peer set <parent id> --label <name> --endpoint <parent's WFE API> --parentage parent --grant
-   observe,update --accept <project>/<workflow>…`. On the parent: `wfe peer set <child id> --label <name>
+2. **Peers** (as the core account; `agdev core peer set` creates `peers.json` when there is none). On the child:
+   `agdev core peer set <parent id> --label <name> --endpoint <parent's WFE API> --parentage parent --grant
+   observe,update --accept <project>/<workflow>…`. On the parent: `agdev core peer set <child id> --label <name>
    --endpoint <child's WFE API> --parentage child --manage observe,update --request <project>/<workflow>…`.
 3. **Credentials:** each receiver issues two to the other, a work credential and a management one
-   (`wfe peer credential issue <holder> --scope work|manage --out <file>`); the file is carried to the holder
-   by an operational route and installed there (`wfe peer credential install <issuer> --from <file>`), then
+   (`agdev core peer credential issue <holder> --scope work|manage --out <file>`); the file is carried to the holder
+   by an operational route and installed there (`agdev core peer credential install <issuer> --from <file>`), then
    removed. Four files in all; tokens are never printed.
-   Then `wfe peer hello` and `wfe peer check` on both until `mutual` on both. Repeating changes nothing.
-4. **Observe:** `wfe manage status <child>` on the parent: *FRESH* (sample and receipt times), *STALE* or *unknown*.
+   Then `agdev core peer hello` and `agdev core peer check` on both until `mutual` on both. Repeating changes nothing.
+4. **Observe:** `agdev core manage status <child>` on the parent: *FRESH* (sample and receipt times), *STALE* or *unknown*.
 5. **Update:** publish the exact commit to `main` of the child's source, then on the parent
-   `wfe manage update <child> <full hash> --reason TEXT --by WHO`; follow it with `wfe manage show <op>` until
+   `agdev core manage update <child> <full hash> --reason TEXT --by WHO`; follow it with `agdev core manage show <op>` until
    `completed, verified` (or `failed …`, `refused …`). An operation without news is *unknown*, never failed;
    it is asked about again by itself.
 6. **Recovery** of an unresponsive child is the operator's, on its host (`agdevctl status`, the update record in
@@ -650,8 +695,8 @@ peer_updates = false` refuses peer requests.
 
 **A child's catalog.** A child is **standalone** by default (double_layer_network p5, [nodes.md](nodes.md#two-forms-of-a-second-installation-double_layer_network-p5)):
 `agdev-child` and `agdevctl bootstrap-projects` give it its own catalog and plan and make it no member; what it
-needs of the parent's catalog it imports (`wfe catalog braindump import --from <parent catalog URL> <path>…`,
-`wfe summon style --from <URL> --whole --dry-run` then `wfe summon example|workflow-example --whole …`).
+needs of the parent's catalog it imports (`agdev core catalog braindump import --from <parent catalog URL> <path>…`,
+`agdev core summon style --from <URL> --whole --dry-run` then `agdev core summon example|workflow-example --whole …`).
 `agdev-child`'s `import` phase does it from a list in the child's inputs (double_layer_network p6):
 
 ```toml
@@ -675,18 +720,18 @@ templates = "all"            # or a list of template ids
 workflows = ["freework", "make-workflow", "expo"]   # shared workflows; "fragment:<id>" for a fragment alone
 braindumps = ["expo"]        # each with every braindump below it (below = false for the path alone)
 follow = ["wedo-*", "study-*"]   # the child's repositories (by name) whose upstream is this Gitea become followed
-                             # copies of it (wfe summon follow; update_from_parent p1)
+                             # copies of it (agdev core summon follow; update_from_parent p1)
 
-[[import.projects]]          # support projects: entries of the child's plan, applied (wfe summon apply)
+[[import.projects]]          # support projects: entries of the child's plan, applied (agdev core summon apply)
 project = "warden"
 source = "http://<parent>:3000/<owner>/pj-warden.git"
 commit = "<full hash>"
 roles = { recovery = "recover", coordination = "coordinate" }
-follow = "merge"             # the project's root merges this installation's main by itself (wfe summon follow
+follow = "merge"             # the project's root merges this installation's main by itself (agdev core summon follow
                              # --merge; update_from_parent p2)
 ```
 
-The order is p5's: the child's seeded node templates into its catalog (`wfe nodes import`), the templates (a
+The order is p5's: the child's seeded node templates into its catalog (`agdev core nodes import`), the templates (a
 seeded one the source holds differently becomes the child's next revision), the shared workflows with what they
 require, the braindumps, the plan's entries, `bootstrap-projects`, then following (`[import] follow`, then the projects with `follow = "merge"`). A second run changes nothing. Two things only
 a person does stop the routine or are left to them: a model login for an account that has none (the routine
@@ -694,10 +739,10 @@ names the command per account and saves each login to its entry afterwards), and
 child.
 
 The **member** form (cluster_building p1; kept, used by no installation now): the cluster has one catalog, the parent's. On the child,
-as the core account: `wfe catalog init --author <owner> --plan <child plan>` (its own small catalog,
-for its plan), `wfe catalog cluster use http://<parent>:3000/<owner>/mycatalog.git --page
+as the core account: `agdev core catalog init --author <owner> --plan <child plan>` (its own small catalog,
+for its plan), `agdev core catalog cluster use http://<parent>:3000/<owner>/mycatalog.git --page
 http://<parent>/wfe/#/catalog`, then a plan whose entries ground on `cluster:` braindumps
-(`workflow_editor/docs/mycatalog.md`, *The cluster's catalog*) and `wfe summon apply --yes`. The parent's
+(`core/docs/mycatalog.md`, *The cluster's catalog*) and `agdev core summon apply --yes`. The parent's
 Gitea must be readable from the child (anonymously, or with a token in the child's
 `config/credentials.json` for that origin).
 
@@ -714,7 +759,7 @@ workers.
 its own `instance.toml`; on the development host its `[targets.<name>]` has `role = "candidate"` (the
 default). A node with durable work (projects, history, a parent that manages it) is not a candidate because it
 is enrolled or reachable: its `[targets.<name>]` entry, if any, is `role = "recovery"` — `identity`, `status`,
-`update`, `logs`, `repair` — and its releases come through its parent (`wfe manage update`). Making one a
+`update`, `logs`, `repair` — and its releases come through its parent (`agdev core manage update`). Making one a
 candidate again is the owner's decision, recorded in both files. A
 change without a candidate is checked as `agent/guide.md` says before it is adopted.
 
@@ -748,7 +793,7 @@ working and read the outcome later with `agdev-remote update`. No answer (exit 3
 unknown: ask again by id. An unavailable target cannot drain, stop or change the caller.
 
 Adoption: integration adds a checkpoint commit, so `main` differs from the tried candidate.
-`agdev-remote same-runtime <candidate> <commit>` says whether the runtime trees (`workflow_editor`,
+`agdev-remote same-runtime <candidate> <commit>` says whether the runtime trees (the package — `core`, `workflow_editor` before agdev_core_redesign p7 —,
 `agautolab`, `agobserver`, `install`, `scripts`) are the same; if they are not, try that commit on the
 candidate too. Then `agdev-update request <commit>` adopts it on the development host, and a later run checks
 it on the new release.
@@ -756,15 +801,15 @@ it on the new release.
 ## Instance identity
 
 `config/instance-id` is generated once and kept across a move of the same installation.
-`area/instance.json` carries it, and services get it as `AGDEV_INSTANCE_ID`. `wfe` refuses
-to act when the two differ (exit 3); `GET api/version`, `wfe version` and `wfe observe` report
+`area/instance.json` carries it, and services get it as `AGDEV_INSTANCE_ID`. `agdev core` refuses
+to act when the two differ (exit 3); `GET api/version`, `agdev core version` and `agdev core observe` report
 it; the worker API refuses a client that names another instance; the lifecycle service
 refuses another instance's request. It catches a wrong destination. It is not authentication.
 
 ## Display name and parent
 
 `[display]` in `instance.toml` is the source of truth for what Home and the browser title show
-(`workflow_editor/docs/site.md`): `name`, and optionally `[display.parent]` and
+(`core/docs/site.md`): `name`, and optionally `[display.parent]` and
 `[display.boast_links.<project>]`, and `[[display.catalog_links]]` (`name`, `url`) for pages of your own
 linked from the Catalog page (none by default). Host-specific values stay in that file, outside the source.
 

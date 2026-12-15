@@ -13,7 +13,7 @@ history. Changes made here are kept by the publication tool and may be imported 
 ## Origin of the code
 
 The development repository's first commit imported, without their Git history, the WFE service
-(`workflow_editor/`, `scripts/wfe-release.sh`), the executor (`agautolab/`) and the workflow monitor
+(`core/`, `scripts/wfe-release.sh`), the executor (`agautolab/`) and the workflow monitor
 (`agobserver/`) from earlier repositories. All are CC0 1.0 (`LICENSE`). Those repositories are
 retired and nothing here follows them.
 

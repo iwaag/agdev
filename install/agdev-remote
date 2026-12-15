@@ -27,7 +27,7 @@ tens of minutes; `update --wait` polls. Only a target designated as a candidate 
 `[remote] candidate = true`; a `[targets.<name>] role = "recovery"` entry here is recovery access to a node
 with durable work (status, logs, update, repair), whose releases come through its parent.
 
-same-runtime compares the trees that make a release (workflow_editor, agautolab, agobserver, install,
+same-runtime compares the trees that make a release (the package — workflow_editor or core —, agautolab, agobserver, install,
 scripts). Integration of a run adds a checkpoint commit, so the commit on main differs from the
 tested candidate; when the runtime trees are the same, so is the release built from it.
 """
@@ -42,7 +42,9 @@ import sys
 import time
 from pathlib import Path
 
-RUNTIME_PATHS = ["workflow_editor", "agautolab", "agobserver", "install", "scripts"]
+# The trees that make a release besides the package (agdev_core_redesign p7): the package itself is found at each
+# revision by its tracked package.json (workflow_editor/ before the move, core/ after).
+RUNTIME_PATHS = ["agautolab", "agobserver", "install", "scripts"]
 JOURNAL = Path.home() / ".local" / "state" / "agdev-remote" / "requests.jsonl"
 
 
@@ -106,20 +108,31 @@ def run_of_copy() -> dict:
     return {"workspace": "", "run": ""}
 
 
+def area_agdev() -> str | None:
+    """The area's `agdev`: next to the path this tool was started by (data/area/bin/agdev-remote), else on PATH."""
+    beside = Path(sys.argv[0]).parent / "agdev"
+    if beside.is_file() and os.access(beside, os.X_OK):
+        return str(beside)
+    return shutil.which("agdev")
+
+
 def deploy(args) -> int:
     t, me = target(args.target)
     if t.get("role") == "recovery":
         sys.exit(f"agdev-remote: {args.target} is recovery access only (role = \"recovery\"): it takes no deploy; "
-                 "its releases come through its parent (`wfe manage update`). Try changes on a target designated as a candidate")
+                 "its releases come through its parent (`agdev core manage update`). Try changes on a target designated as a candidate")
     commit = git("rev-parse", "--verify", f"{args.rev}^{{commit}}")
     if not args.no_publish:
         # The target fetches every branch of the source; a candidate branch makes the exact commit reachable there.
-        # Pushed with this installation's Gitea authentication (wfe gitea git) when the area provides it.
+        # Pushed with this installation's Gitea authentication (`agdev core gitea git`) when the area provides it:
+        # the `agdev` beside this tool in the area's bin/, else one on PATH (agdev_core_redesign p5); without
+        # either, plain git. A failure of the area's command stops here: nothing else is tried.
         push = ["push", "-q", "origin", f"{commit}:refs/heads/candidate/{commit[:12]}"]
-        if shutil.which("wfe"):
-            done = subprocess.run(["wfe", "gitea", "git", "--", *push], text=True, capture_output=True)
+        area_tool = area_agdev()
+        if area_tool:
+            done = subprocess.run([area_tool, "core", "gitea", "git", "--", *push], text=True, capture_output=True)
             if done.returncode != 0:
-                sys.exit(f"agdev-remote: publishing the candidate failed: {(done.stderr or done.stdout).strip()[-400:]}")
+                sys.exit(f"agdev-remote: publishing the candidate ({area_tool} core gitea git) failed: {(done.stderr or done.stdout).strip()[-400:]}")
         else:
             git(*push)
     identity = args.request or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(3)
@@ -143,12 +156,33 @@ def update(args) -> int:
         time.sleep(30)
 
 
+def package_of(commit: str) -> str:
+    """The one top-level folder of `commit` that holds a tracked package.json (the core package); exits with a
+    diagnostic when there is none or more than one."""
+    names = [n for n in git("ls-tree", "--name-only", "-r", commit).splitlines() if n.count("/") == 1 and n.endswith("/package.json")]
+    if len(names) != 1:
+        sys.exit(f"agdev-remote: {commit[:12]} has {len(names)} top-level packages ({', '.join(names) or 'none'}); expected exactly one")
+    return names[0].split("/")[0]
+
+
+def tree_of(commit: str, path: str) -> str | None:
+    done = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{commit}:{path}"], text=True, capture_output=True)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
 def same_runtime(args) -> int:
     a, b = (git("rev-parse", "--verify", f"{r}^{{commit}}") for r in (args.a, args.b))
-    trees = {p: (git("rev-parse", f"{a}:{p}"), git("rev-parse", f"{b}:{p}")) for p in RUNTIME_PATHS}
-    differ = [p for p, (x, y) in trees.items() if x != y]
+    pa, pb = package_of(a), package_of(b)
+    trees = {"package": ((pa, tree_of(a, pa)), (pb, tree_of(b, pb)))}
+    trees.update({p: ((p, tree_of(a, p)), (p, tree_of(b, p))) for p in RUNTIME_PATHS})
+    missing = [f"{c[:12]}:{p}" for x, y in trees.values() for c, (p, h) in ((a, x), (b, y)) if h is None]
+    if missing:
+        sys.exit(f"agdev-remote: no tree at {', '.join(missing)}")
+    differ = [k for k, (x, y) in trees.items() if x != y]
+    paths = sorted({p for k in differ for p in (trees[k][0][0], trees[k][1][0])})
     print(json.dumps({"a": a, "b": b, "same": not differ, "differ": differ,
-                      "diffstat": git("diff", "--stat", a, b, "--", *differ) if differ else ""}, indent=1))
+                      "package": {"a": pa, "b": pb},
+                      "diffstat": git("diff", "--stat", "-M", a, b, "--", *paths) if differ else ""}, indent=1))
     return 0 if not differ else 1
 
 

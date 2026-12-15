@@ -61,6 +61,8 @@ def main() -> int:
     request = commands.add_parser("request")
     request.add_argument("commit")
     request.add_argument("--reason", required=True)
+    request.add_argument("--wait-for", action="append", default=[], metavar="WORKER",
+                         help="also wait for this remote worker's open attempts (by default only the coordinator's local worker is waited for)")
     status = commands.add_parser("status")
     status.add_argument("id", nargs="?")
     args = parser.parse_args()
@@ -69,6 +71,8 @@ def main() -> int:
         record = {"id": identity, "instance": instance_id(), "commit": exact_commit(args.commit), "asked": args.commit,
                   "onBranch": "main", "reason": args.reason, "requestedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
                   "run": os.environ.get("WFE_RUN", ""), "attempt": os.environ.get("WFE_ATTEMPT", "")}
+        if args.wait_for:
+            record["waitFor"] = args.wait_for
         if not record["attempt"]:
             print("agdev-update: not made from an attempt; the service will not wait for any run before building", file=sys.stderr)
         path = ROOT / "requests" / f"{identity}.json"

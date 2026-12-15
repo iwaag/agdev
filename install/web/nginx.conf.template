@@ -4,7 +4,7 @@
 #   /wfe/, /wfe/embed/  the workflow editor page and its embed: the editor-page role's release,
 #                       area/editor-page/current (the folder is mapped, so a pointer switch is served at once)
 #   /hangout/           the conversation-page role's release, area/hangout/current (mapped read-only)
-# workflow_editor docs/summon.md (roles), docs/install.md (web origin).
+# core docs/summon.md (roles), docs/install.md (web origin).
 server {
     listen 8080;
     absolute_redirect off;
@@ -16,10 +16,10 @@ server {
     }
     location = /hangout { return 302 /hangout/$is_args$args; }
     location /hangout/ {
-        # Nothing deployed: the conversation-page role is not filled here (workflow_editor docs/summon.md).
+        # Nothing deployed: the conversation-page role is not filled here (core docs/summon.md).
         if (!-f /agdev/hangout/current/index.html) {
             add_header Content-Type "text/plain; charset=utf-8" always;
-            return 503 "The conversation page is not deployed here: the conversation-page role is not filled (wfe summon status).\n";
+            return 503 "The conversation page is not deployed here: the conversation-page role is not filled (agdev core summon status).\n";
         }
         alias /agdev/hangout/current/;
         index index.html;
@@ -51,7 +51,7 @@ server {
     location /wfe/embed/ {
         if (!-f /agdev/editor-page/current/embed/graph.js) {
             add_header Content-Type "text/plain; charset=utf-8" always;
-            return 503 "The workflow editor's embed is not deployed here: the editor-page role is not filled (wfe summon status).\n";
+            return 503 "The workflow editor's embed is not deployed here: the editor-page role is not filled (agdev core summon status).\n";
         }
         alias /agdev/editor-page/current/embed/;
         types { text/javascript js; }
@@ -64,7 +64,7 @@ server {
     location /wfe/ {
         if (!-f /agdev/editor-page/current/index.html) {
             add_header Content-Type "text/plain; charset=utf-8" always;
-            return 503 "The workflow editor page is not deployed here: the editor-page role is not filled (wfe summon status).\nThe API (/wfe/api/) and the CLI (wfe) work without it.\n";
+            return 503 "The workflow editor page is not deployed here: the editor-page role is not filled (agdev core summon status).\nThe API (/wfe/api/) and the CLI (wfe) work without it.\n";
         }
         alias /agdev/editor-page/current/;
         index index.html;

@@ -1,7 +1,7 @@
 """What each observed run needs, decided from workflow and executor facts.
 
 observer p3 step 3 (`docs/workflow.md`, *Classification*). Pure: an
-observation (`ag.wfe-observation.v1`, `wfe observe`) in, findings out. No
+observation (`ag.wfe-observation.v1`, `agdev core observe`) in, findings out. No
 Zulip, no Front, no topic names, no serving ids — a run is its `uid`, and
 everything said about it comes from its record, its attempts, its process
 and its queue as WFE reports them.
@@ -126,7 +126,7 @@ def cause_text(cause: dict | None) -> str | None:
     if code == "left-ready":
         return f"{nodes} left ready at exit, nothing waiting"
     if code == "review-unprepared":
-        return f"human review {nodes} ready, not handed to the person (no wfe review prepare): the run's agent owes it"
+        return f"human review {nodes} ready, not handed to the person (no agdev core review prepare): the run's agent owes it"
     if code == "nothing-recorded":
         return f"ended with nothing of its work recorded ({nodes} never started)"
     if code == "missed-event":
@@ -229,7 +229,7 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
     if hold and hold.get("human"):
         return Finding(**base, condition="respected-hold", kind="stopped", fact=f"held by {hold.get('by')}: {hold.get('reason')}", evidence=evidence)
     if hold and hold.get("handoff") and not opened:
-        # failure_farming p2: whoever concluded that a person must act recorded it (`wfe run handoff`):
+        # failure_farming p2: whoever concluded that a person must act recorded it (`agdev core run handoff`):
         # the person's move, quiet here; the monitor relays the words once and closes the incident.
         ho = hold["handoff"]
         return Finding(**base, condition="awaiting-person", kind="handed-off",
@@ -350,7 +350,7 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
     failed = execution.get("failed") or []
     # failure_farming p2 (ch-0006): stopped with nothing failed, no hold, nothing
     # asked and nobody named is no one's move — not a quiet wait. Told to the
-    # owners after a grace; warden's `wfe run recover` cannot lift it (no hold).
+    # owners after a grace; warden's `agdev core run recover` cannot lift it (no hold).
     if not failed and not hold and execution.get("state") == "stopped" and responsible in ("", "none"):
         source = (run.get("input") or {}).get("source") or {}
         parent = str(source.get("delegation") or "").rsplit("/", 1)[0] if source.get("kind") == "delegation" else ""
@@ -360,8 +360,8 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
         fact = (f"stopped with nothing failed, nothing running, ready or waiting, and nobody named to continue it"
                 f"{f' (left: {left})' if left else ''}"
                 f"{f'; the delegating parent {parent} waits for it' if parent else ''}. "
-                f"Usually: drop or reorder what is left (`wfe run adjust {ref} --workspace {ws} …`, then `wfe run resume`), "
-                f"or end it (`wfe run cancel {ref} --workspace {ws} --reason …`).")
+                f"Usually: drop or reorder what is left (`agdev core run adjust {ref} --workspace {ws} …`, then `agdev core run resume`), "
+                f"or end it (`agdev core run cancel {ref} --workspace {ws} --reason …`).")
         return Finding(**base, condition="unowned-stop", family="continuation", episode=f"seq:{run.get('seq')}", kind="unowned-stop",
                        fact=fact, since=ts(waiting.get("since")), grace=timing.get("unowned_stop_grace", 1800.0), recover=False,
                        evidence=evidence, affected=[uid] + ([parent] if parent else []))

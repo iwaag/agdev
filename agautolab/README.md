@@ -1,8 +1,8 @@
 # agautolab
 
 agautolab is the executor of workflow runs managed by the workflow editor
-(WFE, `workflow_editor/` of this repository). A person asks for a run (WFE run view,
-conversation, or `wfe request`); WFE records
+(WFE, `core/` of this repository). A person asks for a run (WFE run view,
+conversation, or `agdev core request`); WFE records
 it and queues it; this process claims it and launches the agent the workflow
 names, in the run's own copy of the project. Workflow definitions and run
 state belong to WFE and the managed projects, not to this checkout.
@@ -17,7 +17,7 @@ copies, the `:8791` gateway window and the `autolab` CLI — was retired in
 - `agautolab.wfexec` — one execution node (worker) of the WFE coordinator:
   `worker` in its settings names it (project_migration p7; WFE
   `docs/workers.md`). On the coordinator's host it is the local worker; on
-  another PC, its `wfe` is
+  another PC, its `agdev core` is
   the coordinator's client. It claims the admitted jobs of its node (`wfe
   exec claim`; since improve_wfrun p4 what may start is warden's coordination
   decision, WFE `docs/coordination.md`, and the executor holds as many
@@ -40,7 +40,12 @@ copies, the `:8791` gateway window and the `autolab` CLI — was retired in
   the `wfrun` role with its tool grant.
 - `.local/agents.local.toml`: host overlay (harness commands, provider URLs,
   secret file paths).
-- `.local/wfexec.toml`: `wfe` = the launcher argv; `worker` = this node's
+- `.local/wfexec.toml`: `wfe` = the argv of agdev's built-in commands
+  (`["<area>/bin/agdev", "core"]`; any argv); `exec_store` (the coordinator's
+  local executor: its area's `.local/exec/exec.sqlite`) or `worker_area` (a
+  remote worker: its root with `worker.json`) for the idle queue check — at most
+  one, absolute; without either every pass claims and the start log names the
+  `agdevctl` command that writes it (agdev_core_redesign p4, p6); `worker` = this node's
   id; `lanes` = the extra lanes it serves (the coordination lane on the
   coordinator's host); optional `agent_command` replaces the harness for
   trials. (Older files may still have `[notify]`/`[intake]` tables; they are

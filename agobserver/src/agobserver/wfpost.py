@@ -14,6 +14,8 @@ Delivery failure never stops observation and never erases an assignment.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import time
 from typing import Any, Callable
 
@@ -27,7 +29,8 @@ def with_marker(text: str, marker: str) -> str:
 
 
 class Poster:
-    def __init__(self, store: Store, alerts: Callable[[], Any] | None = None, log: Callable[[str], None] = print, local_channel: str | None = None):
+    def __init__(self, store: Store, alerts: Callable[[], Any] | None = None, log: Callable[[str], None] = print, local_channel: str | None = None, wfe: list[str] | None = None):
+        self.wfe = list(wfe) if wfe else None
         self.store = store
         self.alerts = alerts or (lambda: None)
         self.log = log
@@ -53,6 +56,38 @@ class Poster:
             except Exception as error:  # noqa: BLE001 - the spool keeps it; the watchdog retries
                 self.log(f"post {row['id']}: alert queued, sending deferred: {error!r}")
             return "alerted"
+        # ensure_notification p3: an action only the person can take, registered as their request by hand through
+        # `agdev core person request add` (agdev core docs/person-requests.md). Owed in this store until the command
+        # takes it; while WFE does not answer, the command queues it in the area's journal and WFE registers it when it
+        # is back. The receipt makes every replay idempotent. A refusal about the entry itself is final, kept with its reason.
+        if row["kind"] == "person-request":
+            if not self.wfe:
+                self._retry(row, now, "failed", "no agdev command to register the person's request with")
+                return "failed"
+            b = json.loads(row["text"])
+            args = [*self.wfe, "person", "request", "add", "--text", b["text"], "--why", b["why"], "--receipt", b["receipt"], "--by", b.get("by") or "observer", "--json"]
+            for k in ("id", "needs", "basis", "project", "url"):
+                if b.get(k):
+                    args += [f"--{k}", str(b[k])]
+            for k, many in (("evidence", "evidence"), ("block", "blocks")):
+                for x in b.get(many) or []:
+                    args += [f"--{k}", str(x)]
+            try:
+                r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                self._retry(row, now, "failed", f"agdev did not run: {error!r}")
+                return "failed"
+            if r.returncode != 0:
+                self.store.set_outbox(row["id"], state="refused", sent=now, error=(r.stderr or r.stdout)[-500:], tries=int(row["tries"]) + 1)
+                self.store.event(row["incident"], "person-request-refused", {"outbox": row["id"]})
+                return "refused"
+            try:
+                ans = json.loads(r.stdout or "{}")
+            except ValueError:
+                ans = {}
+            self.store.set_outbox(row["id"], state="registered", sent=now, error=None, tries=int(row["tries"]) + 1)
+            self.store.event(row["incident"], "person-request", {"outbox": row["id"], "request": ((ans.get("request") or {}).get("id")), "queued": ans.get("queued")})
+            return "registered"
         if row["kind"] == "channel" and (self.local_channel is None or row["channel"] == self.local_channel):
             self.store.set_outbox(row["id"], state="local", sent=now, error=None)
             self.store.event(row["incident"], "noted-locally", {"outbox": row["id"]})

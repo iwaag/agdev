@@ -1,7 +1,7 @@
 # Observer over workflows (observer p3)
 
 Observer watches workflow runs, not conversations. It reads WFE's observation
-(`wfe observe --json`, `workflow_editor/docs/observation.md`),
+(`agdev core observe --json`, `core/docs/observation.md`),
 decides mechanically what is moving, waiting or stopped, opens one incident
 per interruption episode, asks a recovery recipient to investigate through
 a WFE submission, and records a recovery only when later observations show useful
@@ -16,7 +16,7 @@ of it.
 | Executor (autolab `wfexec`) | processes, the queue, heartbeat, reconcile | decides a recovery |
 | warden (coordination runs, improve_wfrun p4) | which queued work starts where, and when a deferral is looked at again (WFE `docs/coordination.md`) | — Observer never admits or defers work |
 | Observer | discovery, classification, incidents, assignment and delivery, verification, its own health; **one agreed exception**: `run.recover` by an agreed rule (below) | changes a run otherwise, resumes, accepts, kills |
-| Recovery agent (runs of the recovery role's workflow, e.g. `warden/recover`) | investigates the evidence and decides: continue (`wfe run recover`), repair the environment, or hand the question to a person | writes while the old attempt lives, replays side effects, accepts results |
+| Recovery agent (runs of the recovery role's workflow, e.g. `warden/recover`) | investigates the evidence and decides: continue (`agdev core run recover`), repair the environment, or hand the question to a person | writes while the old attempt lives, replays side effects, accepts results |
 | Person | holds, answers, cancellation, acceptance, anything outside the recovery authority | — |
 | Watchdog (`agobserver.watchdog`, separate process) | Observer's loop and source freshness, the executor heartbeat, recovery backlog; for 90 s after its own start it does not judge a record older than that start (`starting`) | depends on Observer's process |
 
@@ -36,7 +36,7 @@ review_after = 30                            # actions after which the owners ar
 ```
 
 `left_ready` (`wfrecover.continue_by_rule`): for a new incident with no assignment, Observer continues the run
-itself — `wfe run recover --by observer-rule` with a fixed reason that names the agreement — instead of
+itself — `agdev core run recover --by observer-rule` with a fixed reason that names the agreement — instead of
 submitting a recovery request, when **all** hold; otherwise the recovery agent is asked as before, and the
 incident's event `rule-not-applied` says why:
 
@@ -65,7 +65,7 @@ makes a suspicion, never a verdict.
 | --- | --- | --- |
 | `hold.human` (stopped), or an unanswered question to a person | `respected-hold`, `awaiting-person` | none; stays observed |
 | `node.wait` on an external reference | `awaiting-external` | none; observed, with its age |
-| an `interrupted` / `unknown` hold handed to a person (`hold.handoff`, `wfe run handoff`, failure_farming p2) | `awaiting-person` (`handed-off`) | quiet; the owners are told once in the hand-off's words (`needs`, `then`; marker per run and hand-off entry), and the open incident on that episode closes `handed-off` with its assignments — no further recovery |
+| an `interrupted` / `unknown` hold handed to a person (`hold.handoff`, `agdev core run handoff`, failure_farming p2) | `awaiting-person` (`handed-off`) | quiet; the owners are told once in the hand-off's words (`needs`, `then`; marker per run and hand-off entry), and the open incident on that episode closes `handed-off` with its assignments — no further recovery |
 | `interrupted` / `unknown` hold, no recovery recorded for that attempt | `interrupted` | incident (family `attempt`) → recovery request. The fact leads with the hold's cause in a few words when the hold has one (project_migration p8 ex1: `talk left running at exit`, `d1 completed #1 not taken up`, `ended with nothing of its work recorded`, `process lost; outcome unconfirmed`), the sentence after it; `affected` names the children a missed fact concerns |
 | an `interrupted` hold WFE handed off itself for a lost login (`hold.cause.kind = auth`, `handoff.by = wfe`; failure_farming p3) | `awaiting-person` (`handed-off`) | quiet; the owners are told **once per node and episode** in one message naming every run WFE holds there for it (marker `obs login <node> <episode>`; the episode is the node's health `since`, else the first hand-off's time). Nothing is assigned: WFE continues the runs when the node's login check passes |
 | the same interruption (cause signature: its code and what it names; `process:<kind>` for an end of a known kind, failure_farming p3) after two recoveries in a row (`attempts.ends`) | `interrupted` (`repeated`) | incident (family `attempt`) told to the owners, not recovered a third time: another recovery would lift the hold without addressing its cause |
@@ -74,12 +74,12 @@ makes a suspicion, never a verdict.
 | an attempt alive with an open tool call past its declared timeout (+60 s) | `uncertain` (`tool-overrun`) | as below, suspected from the moment the bound passed |
 | an attempt alive, log silent ≥ 900 s, no open tool call with a timeout, CPU not advancing | `uncertain` (`silent`) | suspected from the moment the silence crossed 900 s; judged by the local model 300 s later; `waiting` postpones (30 min, doubling to 2 h, only while the evidence digest still matches, at most 6 h in all); `stalled`/`unclear` are told to the owners at 900 s, never before a pending judgment; never a second writer |
 | a node failed and nothing else runs (execution `stopped`) | `awaiting-person` (`failed`) | none: the failure is a record, the person decides |
-| execution `stopped` with no failed node, no hold, no question and nobody named (`waiting.responsible: none`) — a delegated child too (failure_farming p2, ch-0006) | `unowned-stop` (family `continuation`, episode `seq:<n>`) | grace 1800 s, then told to the owners: the run, what is left, that nobody is named, the parent that waits for it (in `affected`), and `wfe run adjust` / `wfe run cancel`. Never sent to recovery: there is no hold for `wfe run recover` to lift. Since cancelled nodes stopped blocking it should be rare; it is the net under that rule |
+| execution `stopped` with no failed node, no hold, no question and nobody named (`waiting.responsible: none`) — a delegated child too (failure_farming p2, ch-0006) | `unowned-stop` (family `continuation`, episode `seq:<n>`) | grace 1800 s, then told to the owners: the run, what is left, that nobody is named, the parent that waits for it (in `affected`), and `agdev core run adjust` / `agdev core run cancel`. Never sent to recovery: there is no hold for `agdev core run recover` to lift. Since cancelled nodes stopped blocking it should be rare; it is the net under that rule |
 | an external wait past its declared `deadline` | `uncertain` (family `wait`) | told to the owners |
 | ready work, an answer recorded and not taken up, or input no attempt was given (requested changes, a correction, an instruction after the last attempt) — also while a node of the run waits on someone else (fixes/run_selflock) — no hold, no attempt, no queued job | `unowned` | grace 180 s (the executor's reconcile re-queues answers), then incident (family `continuation`) → recovery request |
 | a queued job behind a healthy executing attempt, or awaiting warden's decision, or deferred by warden inside its time (improve_wfrun p4: `queue.job.admission`) | `queued` (kind `awaiting-decision`, `deferred`, `admitted`) | none (a legitimate wait; the decision is warden's) |
 | a deferral past its reconsideration time with no later decision (`deferUntil` passed, still `deferred`) | `uncertain` (`reconsideration-overdue`, family `coordination`) | told to the owners after 600 s (WFE's reconcile wakes warden itself within a minute); closes when a later decision admits or defers again |
-| coordination turns ending without a decision while work awaits one (`coordination.stalled`), or jobs awaiting a decision for 900 s with no turn open or opening | `coordination-stalled` (family `coordination`, uid `coordination`) | one incident naming the waiting runs → owners at once (WFE already paused automatic turns; `wfe coordinate wake`); closes when a turn decides again or nothing awaits |
+| coordination turns ending without a decision while work awaits one (`coordination.stalled`), or jobs awaiting a decision for 900 s with no turn open or opening | `coordination-stalled` (family `coordination`, uid `coordination`) | one incident naming the waiting runs → owners at once (WFE already paused automatic turns; `agdev core coordinate wake`); closes when a turn decides again or nothing awaits |
 | a coordination run's own interruption | `interrupted` (`[recovery] exempt` names `warden/coordinate`) | told to the owners, never sent to recovery: WFE's own path opens the next turn |
 | a delegate node waiting on its child (workflow_editor p10; `waiting.responsible = delegation:<child uid>`) | `awaiting-delegation` | none, however long it lasts: the child is a run of its own with its own finding — its failure, hold, lost process or interruption is the child's incident, never a second one on the parent |
 | a delegate node waiting on a child whose record cannot be read here (`delegations[].problem`) | `unobservable` (`child-unreadable`, family `observation`) | nothing concluded; told to the owners if it persists 30 min |
@@ -112,23 +112,24 @@ Each pass is an event `policy-pass` (range, counts, unreadable workspaces, sourc
 
 **Incidents.** A confirmed finding opens one incident `(run uid, policy, episode)`: `wait:<P2 request id>` or
 `delivery:<obligation>@<result seq>`, kind `cycle-wait` / `missing-review`, condition `policy-mismatch`, never
-recoverable by `run.recover`. It is journaled and submitted once to the recovery role's workflow (`wfe submit`,
+recoverable by `run.recover`. It is journaled and submitted once to the recovery role's workflow (`agdev core submit`,
 receipt `submission:Observer:<incident>:<n>`; warden's `agent/incidents.md` *Review policy findings* says what to
 do). Repeated observations, restarts and retries find the same incident and receipt. Status verification skips it;
 `wfpolicy` verifies it from the source records: a withdrawn question whose node went on → `corrected`; the person's
 own answer or decision → `person-answered` / `person-decided`; a linked or own round open on the revision → event
 `policy-review-offered` (state `verifying`), then decided → `reviewed`; a cancelled run → `cancelled`.
-Settings: `[policy]` in `workflow.toml` (`enabled`, `api` — default the launcher's `WFE_PORT` on this host — and the
-numbers above). Health: `policy.last` (the last pass's coverage).
+Settings: `[policy]` in `workflow.toml` (`enabled`, `api` — this installation's service base URL, written by
+`agdevctl`; a malformed value stops the Observer at start; without it, legacy: the launcher's `WFE_PORT`, else 8098,
+noted in the log — and the numbers above). Health: `policy.last` (the last pass's coverage).
 
 ## Failure records (failure_farming p3)
 
 When Observer tells the owners about a hand-off (one per run, or one per node for WFE's lost-login hand-offs), an
 `unowned-stop`, a `repeated` cause or a node whose own login check failed before any run lost it (signature `end:auth`,
 the case `<node> login-check`), it also files the case as a failure record in the catalog (`wffile.py`, through
-`wfe challenge` as `observer`). It does this once, when the message is first owed. The signatures, the matching, the
+`agdev core challenge` as `observer`). It does this once, when the message is first owed. The signatures, the matching, the
 reopening and the daily cap of 5 new records are described in
-[workflow_editor/docs/challenges.md](../../workflow_editor/docs/challenges.md) *Signatures, and records Observer files*.
+[core/docs/challenges.md](../../core/docs/challenges.md) *Signatures, and records Observer files*.
 The journal keeps `failure-filed`, `failure-filed-new` and `failure-not-filed` events. The message carries the
 record's id. A failure to file is said in the message and never stops it.
 
@@ -173,7 +174,7 @@ Observer saw, asked and verified.
 ## Recovery path
 
 1. **Journal, then submit.** The assignment row carries its receipt `submission:<requester>:<incident>:<n>`
-   (requester `Observer`, `[recovery] requester`); `wfe submit` hands the request text to WFE's own intake
+   (requester `Observer`, `[recovery] requester`); `agdev core submit` hands the request text to WFE's own intake
    (`POST /api/submissions`, workflow `[recovery] workflow`, workspace `[recovery] workspace`). WFE creates the
    recovery run once per receipt — input `request`, requester Observer, source `{kind: submission, receipt}` —
    and queues its start. Who may submit to which workflow: `<area>/submitters.json` only. The request carries
@@ -202,7 +203,7 @@ Observer saw, asked and verified.
    assignment was closed `stuck` after `verify_timeout` (voxelarts freework/run-011, ch-0007). Such an
    assignment now closes `no-action` within a look and the incident `handed-off`.
 5. **Outcomes.** `restored` (verified progress), `handed-off` (the run's hold was handed to a person with
-   `wfe run handoff` — the owners get its words — or the recovery run ended without continuing, its report
+   `agdev core run handoff` — the owners get its words — or the recovery run ended without continuing, its report
    saying why), `completed` / `cancelled` / `held` (the run reached that state
    by someone else's record), `false-alarm` (the next observation shows it
    was never stopped), `escalated` (owners told; the incident stays open
@@ -239,7 +240,7 @@ current session with its attempts, the last replaced/retired ones and why)
 and `process.session` (the session the attempt ran in, and whether it was
 resumed); the log's `session` is supporting evidence. Both go into an
 incident's evidence. The recovery request names the policy and the sessions,
-and under `run` says how to retire the conversation (`wfe run session <run>
+and under `run` says how to retire the conversation (`agdev core run session <run>
 --retire`) when it should not be carried on; a continued run otherwise
 resumes it with the recovery finding in its brief. Replacing or retiring a
 session resets no recovery budget (only a person's control does).
@@ -268,7 +269,7 @@ how nodeutils and nctl see Observer alive.
 (`agobserver-workflow`). Settings (ignored, per host):
 
 ```toml
-wfe = ["<area>/bin/wfe"]          # the launcher of the operating area
+wfe = ["<area>/bin/agdev", "core"]  # agdev's built-in commands (any argv; agdev_core_redesign p4)
 channel = "agobserver-a"          # the name incident notes are kept under (outbox state `local`); owner notices go
                                   # to the alert sender (`alerted`)
 interval_seconds = 60

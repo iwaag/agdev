@@ -38,7 +38,7 @@ def triage_prompt(incident: str, fact: str, evidence: dict[str, Any], seconds: d
         "",
         "Elapsed (seconds): " + ", ".join(f"{k} {v:.0f}" for k, v in seconds.items()),
         "",
-        "The facts WFE observed (`wfe observe`), as JSON:",
+        "The facts WFE observed (`agdev core observe`), as JSON:",
         "",
         "```json",
         json.dumps(evidence, ensure_ascii=False, indent=1)[:12000],

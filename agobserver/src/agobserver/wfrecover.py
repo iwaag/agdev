@@ -25,7 +25,7 @@ Nothing here changes a run: the recovery agent decides and WFE validates.
 
 cluster_teamwork p4: **submitted through WFE** (since p5 the only route).
 Step 1 is: the assignment row is journaled with its receipt
-`submission:<requester>:<incident>:<n>`, then submitted with `wfe submit`
+`submission:<requester>:<incident>:<n>`, then submitted with `agdev core submit`
 (WFE's own durable, idempotent request intake — no post). **Acknowledged** =
 the run WFE bound to that receipt (submitting again returns the same run; a
 deliberate later assignment has the next `n`, a receipt of its own, and names
@@ -53,7 +53,7 @@ from . import wfclassify as wc
 WORK_OPS = ("node.progress", "node.complete", "question.ask", "node.wait", "artifact.attach", "node.fail", "presentation.register")
 
 #: The recovery workflow is configuration only (`[recovery] workflow`, rendered from the recovery role, summoner p2).
-#: Node types an agent performs (workflow_editor shared/model.ts); talk, workflow__talk and review are a person's.
+#: Node types an agent performs (core shared/model.ts); talk, workflow__talk and review are a person's.
 AGENT_NODE_TYPES = ("study", "do", "delegate")
 #: How a rule's action ends badly (its agreement's review): continued and interrupted again, held, or left to a person.
 BAD_RULE_OUTCOMES = ("interrupted-again", "held", "manual", "handed-off", "stuck", "no-action")
@@ -75,7 +75,7 @@ def request_text(inc, f: wc.Finding, n: int, seen: str | None = None) -> str:
         f"**Observed:** {f.condition} — {f.fact}",
         f"**First suspected:** {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(float(inc['first_suspected'])))}.",
         "",
-        "Evidence (from `wfe observe`):",
+        "Evidence (from `agdev core observe`):",
         f"- hold: {json.dumps(ev.get('hold'), ensure_ascii=False)}",
         f"- the attempt that ended: `{last.get('id')}` — {last.get('outcome')}: {last.get('detail')}",
         f"- its process: alive={proc.get('alive')}, exit={proc.get('exit')}, signal={proc.get('signal')}",
@@ -89,13 +89,13 @@ def request_text(inc, f: wc.Finding, n: int, seen: str | None = None) -> str:
         f"- unpublished checkpoints / integration: {json.dumps(ev.get('publication'))} / {json.dumps(ev.get('integration'))}",
         "",
         "**To resolve:** can this run's work continue safely from where its record stands? Look before deciding:",
-        f"the run's record and history (`wfe run show {ref} --workspace {ws} --history`), its attempts, process and log "
-        f"(`wfe exec status {ref} --workspace {ws}`), its own working copy and what is uncommitted there (`wfe runs index --workspace {ws}`), "
+        f"the run's record and history (`agdev core run show {ref} --workspace {ws} --history`), its attempts, process and log "
+        f"(`agdev core exec status {ref} --workspace {ws}`), its own working copy and what is uncommitted there (`agdev core runs index --workspace {ws}`), "
         "and any effect outside Git the attempt may have caused. Git history cannot prove that an external operation did not happen.",
         "",
         "Then do one of:",
-        f"- continue it: `wfe run recover {ref} --workspace {ws} --incident {inc['id']} --attempt {(f.episode if inc['family'] == 'attempt' else last.get('id')) or 'none'} --reason \"<what you checked>\"` (see `wfe run help recover`);",
-        "- repair what stops it (a failed publication: `wfe exec publish <checkpoint>`; an executor problem: say so) and say what you did;",
+        f"- continue it: `agdev core run recover {ref} --workspace {ws} --incident {inc['id']} --attempt {(f.episode if inc['family'] == 'attempt' else last.get('id')) or 'none'} --reason \"<what you checked>\"` (see `agdev core run help recover`);",
+        "- repair what stops it (a failed publication: `agdev core exec publish <checkpoint>`; an executor problem: say so) and say what you did;",
         "- or leave it to a person: say in your report what they must decide (a scope change, an external effect that may have happened).",
         "",
         "You never resume a person's hold, accept a result, answer a question for the person, or change the run's plan.",
@@ -172,13 +172,28 @@ def session_lines(ev: dict, ref: str, ws: str) -> list[str]:
         # the one the attempt was launched in; the host stopped the attempt.
         out.append(f"- that session is UNVERIFIED: the harness reported `{cur.get('attached')}` instead of `{cur.get('id')}`, so the execution host stopped the attempt. "
                    f"Continuing is refused until it is retired; look at the run and what that attempt did first, then "
-                   f"`wfe run session {ref} --workspace {ws} --retire --reason \"<what you found>\" --by <you>` — the next attempt starts a new session from the records")
+                   f"`agdev core run session {ref} --workspace {ws} --retire --reason \"<what you found>\" --by <you>` — the next attempt starts a new session from the records")
     elif ses.get("policy") == "run":
         out.append(f"- continuing resumes that conversation (unless its configuration changed or it is missing on the host); "
                    f"if it should not be carried on (a resume keeps failing, or it holds a wrong belief), retire it first: "
-                   f"`wfe run session {ref} --workspace {ws} --retire --reason \"<why>\" --by <you>` — the next attempt then starts a new session from the records")
+                   f"`agdev core run session {ref} --workspace {ws} --retire --reason \"<why>\" --by <you>` — the next attempt then starts a new session from the records")
     return out
 
+
+
+def rule_request(agreement: str, what: str, actions: int, bad: int, threshold: int) -> dict:
+    """ensure_notification p3: the person's request for an agreed rule's review (its agreement asks for it after
+    `review_after` actions) or for its renewal after it was switched off (`bad_limit`). Identity: the agreement and the
+    occurrence (the threshold reached); the alert to the owners stays separate."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", agreement.lower()).strip("-")[:40] or "rule"
+    text = (f"Review the agreed recovery rule `{agreement}`: it acted {actions} times ({bad} ended badly), the review its agreement asks for. Rerun its evidence (warden discuss-automation) and keep, change or delete its entry in automation.toml."
+            if what == "review" else
+            f"Renew or delete the agreed recovery rule `{agreement}`: it ended badly {bad} times in {actions} actions and was switched off. Every incident goes to the recovery agent until then (warden discuss-automation).")
+    return {"id": f"manual:rule-{slug}-{what}-{threshold}", "text": text,
+            "why": "the automation agreement is the person's: its review and renewal were reserved to them when it was agreed",
+            "basis": "reserved", "evidence": [f"automation.toml [{agreement}] ({'review_after' if what == 'review' else 'bad_limit'} {threshold})", f"Observer rule-{what} after {actions} actions"],
+            "needs": "close it with the outcome of the review (agdev core person request close)", "blocks": [f"rule {agreement}"],
+            "receipt": f"observer:rule-{what}:{agreement}:{threshold}"}
 
 class Recoverer:
     def __init__(self, cfg: dict[str, Any], log: Callable[[str], None] = print):
@@ -221,7 +236,7 @@ class Recoverer:
             out = json.loads(proc.stdout or "{}") if proc.stdout.strip().startswith("{") else {}
             error = None if proc.returncode == 0 and out.get("ok") else (out.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")[:400]
         except Exception as e:  # noqa: BLE001 - a WFE that cannot be reached leaves it pending
-            out, error = {}, f"wfe submit could not run: {e}"[:400]
+            out, error = {}, f"agdev core submit could not run: {e}"[:400]
         if error is None:
             m.store.db.execute("UPDATE assignments SET submitted = ?, run = ?, submit_error = NULL, acknowledged = coalesce(acknowledged, ?), acknowledged_by = coalesce(acknowledged_by, ?), state = CASE WHEN state = 'requested' THEN 'acknowledged' ELSE state END WHERE id = ?",
                                (now, out.get("uid"), now, out.get("uid"), a["id"]))
@@ -346,7 +361,7 @@ class Recoverer:
             out = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
             error = None if proc.returncode == 0 else (out.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")[:400]
         except Exception as e:  # noqa: BLE001 - not continued: the agent is asked
-            out, error = {}, f"wfe run recover could not run: {e}"[:400]
+            out, error = {}, f"agdev core run recover could not run: {e}"[:400]
         row = m.store.db.execute("SELECT * FROM assignments WHERE incident = ? AND n = 1", (inc["id"],)).fetchone()
         if error is not None:
             m.store.db.execute("UPDATE assignments SET closed = ?, outcome = 'rule-refused', note = ? WHERE id = ?", (now, error, row["id"]))
@@ -440,11 +455,13 @@ class Recoverer:
             if not m.store.db.execute("SELECT 1 FROM events WHERE kind = 'rule-off' AND detail LIKE ?", (f'%"{agreement}"%',)).fetchone():
                 m.store.event(None, "rule-off", {"agreement": agreement, "bad": len(bad), "actions": len(rows)})
                 m.tell_owners(f"rule-{agreement}", f"Observer: the agreed rule `{agreement}` ended badly {len(bad)} times in {len(rows)} actions, its stated limit. It is switched off: every incident goes to the recovery agent again, and the agreement's discussion reopens (warden discuss-automation). Delete or renew its entry in automation.toml.", "rule-off")
+                m.ask_person(f"rule-{agreement}", "rule-off", rule_request(agreement, "off", len(rows), len(bad), limit))
                 self.log(f"automation: rule {agreement} switched off ({len(bad)} bad endings)")
             return True
         if len(rows) >= review and not m.store.db.execute("SELECT 1 FROM events WHERE kind = 'rule-review' AND detail LIKE ?", (f'%"{agreement}"%',)).fetchone():
             m.store.event(None, "rule-review", {"agreement": agreement, "actions": len(rows), "bad": len(bad)})
             m.tell_owners(f"rule-{agreement}", f"Observer: the agreed rule `{agreement}` has acted {len(rows)} times ({len(bad)} ended badly). Its agreement asks for a review now (rerun its evidence; warden discuss-automation).", "rule-review")
+            m.ask_person(f"rule-{agreement}", "rule-review", rule_request(agreement, "review", len(rows), len(bad), review))
         return False
 
     def _recovery_run_by_uid(self, doc: dict, uid: str | None) -> dict | None:

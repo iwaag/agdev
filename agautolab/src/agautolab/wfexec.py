@@ -6,26 +6,26 @@ execution host's queue. This loop is autolab's side of it: it launches one
 agent process per attempt the coordinator hands it, several at once since
 improve_wfrun p4.
 
-- It takes the next job (``wfe exec claim``), offering the execution
+- It takes the next job (``agdev core exec claim``), offering the execution
   profiles it can launch and the hash of the common workflow contract. The
   editor records the attempt's beginning in the run record with the settings
   the run's workflow asks for (the agent identity, the profile, the
   context bundle by snapshot id and hashes) and hands them back. The agent is launched in the
   run's own working copy (``cwd`` of the claim; workflow_editor p9: each run
   has its own copy of the project, on its own branches) in a process group of its own, with the workflow's
-  profile, ``WFE_ATTEMPT`` set so its ``wfe run`` reports carry the attempt
+  profile, ``WFE_ATTEMPT`` set so its ``agdev core run`` reports carry the attempt
   id, and a prompt composed of the request and delivery route, the common contract, the run's scoped context
   (workflow_editor p13: the snapshot the claim prepared) and the run's brief
   (workflow_editor p6). The executing agent is whoever the
   workflow names; autolab is the host that launches and publishes it.
-- When the process ends it reports how (``wfe exec finished``); the run
+- When the process ends it reports how (``agdev core exec finished``); the run
   record decides what that means (a talk question ends the process; an
   exit with work left running is an interruption) and the checkpoint is
   published.
 - A stop or cancellation requested by a person is carried out here: the
   process group gets SIGTERM, then SIGKILL; the record calls it stopped only
   after the process is gone.
-- On start, and every minute, ``wfe exec reconcile`` turns processes that
+- On start, and every minute, ``agdev core exec reconcile`` turns processes that
   vanished into ``unknown`` and re-queues requests and answers whose queue
   entry was lost. Nothing is rerun or completed by itself.
 
@@ -38,11 +38,11 @@ anything is launched. This loop offers which profiles can keep such
 conversations (``agag.harness.SESSION_HARNESSES``), passes the id to the
 harness (``--session-id`` / ``--resume``), checks before a resume that the
 conversation is still in this host's store (a missing one is replaced
-through ``wfe exec session --missing`` before launch), gives a resumed
+through ``agdev core exec session --missing`` before launch), gives a resumed
 session the editor's compact continuation instead of the whole bootstrap
 (the whole bootstrap again when the editor found it compacted, agent_session
 p1 ex2), and records
-the id the harness reports in its init event (``wfe exec session
+the id the harness reports in its init event (``agdev core exec session
 --attached``; a failed record is retried and carried by the end report). An
 id other than the intended one stops the attempt, which ends interrupted
 (``--interrupted "session mismatch: …"``); WFE then refuses to continue that
@@ -52,7 +52,7 @@ conversation waits in the store.
 
 Launch ownership (agent_session p1 ex1). The agent is spawned behind a launch
 gate: a tiny wrapper that waits on a pipe this loop holds and execs the
-harness only when it reads ``go``, written after ``wfe exec started``
+harness only when it reads ``go``, written after ``agdev core exec started``
 registered its process. An executor that dies before that closes the pipe,
 and the wrapper exits without doing any agent work, so an unregistered
 process is never a writer. From the spawn on, the loop owns the process: a
@@ -69,7 +69,7 @@ remote worker its ``wfe`` is the coordinator's client (WFE
 ``cli/remote.ts``): the claim materializes the run's copy on this host, the
 end publishes it. The launch gate records how the agent's process ended in
 ``<log>.exit``, and a restarted loop takes back a process it left running
-(``wfe exec adopt``) instead of waiting for it to be declared lost.
+(``agdev core exec adopt``) instead of waiting for it to be declared lost.
 
 Worker lanes (project_migration p8) and several attempts at once
 (improve_wfrun p4). A worker may declare extra lanes in the coordinator's
@@ -90,8 +90,7 @@ attempt (its report and checkpoint) runs where it is found; stopping or
 losing one attempt touches no other.
 
 Idle cost (lighter_services p3). A lane skips its claim while the local exec
-store (``local_exec_store``: only when this ``wfe`` certainly reads a store on
-this host) holds no queued job, read-only and fail-open, and still claims in
+store (``exec_store``, the installer's setting) holds no queued job, read-only and fail-open, and still claims in
 full at least every ``FULL_CLAIM_SECONDS``; the heartbeat goes every
 ``HEARTBEAT_SECONDS`` and at the next keeper pass after its detail changed.
 A remote worker (idle_cost_watch p3, ``RemoteQueue``) asks the coordinator
@@ -166,7 +165,7 @@ def request_intro(claim: dict) -> str:
     if origin == "agent":
         destination = "The requesting agent receives your run's recorded outcome and artifacts and relays them to the person. The brief below identifies that requester."
     elif source.get("kind") == "conversation":
-        destination = f"Conversation {source['conversation']}, message #{source['message']}. Read it with wfe conversation show; reply using wfe conversation reply --re {source['message']} (see reference/delivery.md)."
+        destination = f"Conversation {source['conversation']}, message #{source['message']}. Read it with agdev core conversation show; reply using agdev core conversation reply --re {source['message']} (see reference/delivery.md)."
     else:
         destination = "The run view exposes outcomes and attached files; any request-topic coordination is delivered by WFE. Put the answer in the outcome or attach its body with --artifact when completing the node."
     return f"# This request\n\n{text}\n\n# Delivery\n\n{destination}\nYour final session text is only an execution log, not the delivered answer.\n"
@@ -286,14 +285,31 @@ class Settings:
     # ochestration_knowledge p3: an agcode attempt ends as `output_limit_repeated` after this many consecutive
     # responses cut off at max_tokens (0 = never); the retry or the caller's re-brief follows by the ordinary path.
     agcode_output_limit_repeats: int = 3
+    # agdev_core_redesign p4: where the idle queue check looks, given by the installer instead of read out of a
+    # launcher, so `wfe` may be any argv (["<area>/bin/agdev", "core"]). At most one: the coordinator's local
+    # executor names its area's exec store; a remote worker names its worker root (worker.json, its claim state).
+    exec_store: Path | None = None
+    worker_area: Path | None = None
 
     @staticmethod
     def load(path: Path = SETTINGS) -> "Settings":
         data = tomllib.loads(path.read_text()) if path.exists() else {}
         wfe = data.get("wfe")
         if not wfe:
-            raise SystemExit(f"{path} needs `wfe = [...]`: the argv of the wfe launcher for the agdev registry")
+            raise SystemExit(f"{path} needs `wfe = [...]`: the argv of agdev's built-in commands (e.g. [\"<area>/bin/agdev\", \"core\"])")
+        explicit: dict[str, Path] = {}
+        for key in ("exec_store", "worker_area"):
+            if data.get(key) is None:
+                continue
+            value = data[key]
+            if not isinstance(value, str) or not value or not Path(value).is_absolute():
+                raise SystemExit(f"{path}: {key} must be an absolute path (got {value!r}); nothing was started")
+            explicit[key] = Path(value)
+        if len(explicit) > 1:
+            raise SystemExit(f"{path}: exec_store (a coordinator's local executor) and worker_area (a remote worker) exclude each other; nothing was started")
         return Settings(
+            exec_store=explicit.get("exec_store"),
+            worker_area=explicit.get("worker_area"),
             wfe=list(wfe) if isinstance(wfe, list) else [str(wfe)],
             worker=str(data.get("worker") or ""),
             lanes=[str(x) for x in (data.get("lanes") or []) if str(x) != DEFAULT_LANE],
@@ -308,41 +324,6 @@ class Settings:
             agcode_request_timeout_s=float(data.get("agcode_request_timeout_s", 1800)),
             agcode_output_limit_repeats=int(data.get("agcode_output_limit_repeats", 3)),
         )
-
-
-_PLAIN_VALUE = r"""(?:"([^"$`\\]*)"|'([^']*)')(?=[\s;]|$)"""
-
-
-def local_exec_store(wfe: list[str], env: dict[str, str]) -> tuple[Path | None, str]:
-    """The exec store the claim of this ``wfe`` reads, when that is certainly a
-    file on this host (lighter_services p3), else None and why. Only a single
-    launcher file that pins a registry (an installed ``bin/wfe`` or a ``wfe
-    setup`` launcher) qualifies; a remote worker's client, an argv with
-    arguments or anything unreadable does not. The area is the CLI's: the
-    launcher's ``WFE_AREA``, else the environment's, else the registry's folder."""
-    import re
-    if len(wfe) != 1:
-        return None, "the wfe argv is not a single launcher"
-    try:
-        text = Path(wfe[0]).read_text(errors="replace")[:65536]
-    except OSError as error:
-        return None, f"the launcher cannot be read ({error})"
-    if "WFE_WORKER_AREA" in text:
-        return None, "the launcher is a remote worker's client"
-    reg = re.search(r"WFE_REGISTRY=" + _PLAIN_VALUE, text)
-    if not reg:
-        return None, "the launcher pins no plain registry path"
-    area_m = re.search(r"WFE_AREA=" + _PLAIN_VALUE, text)
-    if area_m:
-        area = Path(area_m.group(1) or area_m.group(2))
-    elif env.get("WFE_AREA"):
-        area = Path(env["WFE_AREA"])
-    else:
-        area = Path(reg.group(1) or reg.group(2)).parent
-    store = area / ".local" / "exec" / "exec.sqlite"
-    if not store.is_absolute() or not store.is_file():
-        return None, f"no exec store at {store}"
-    return store, f"local exec store {store}"
 
 
 def queued_job(store: Path) -> bool | None:
@@ -430,26 +411,25 @@ class RemoteQueue:
         return True if answer["queued"] or self.receipt_pending() else False
 
 
-def remote_queue(wfe: list[str], env: dict[str, str]) -> tuple[RemoteQueue | None, str]:
-    """The remote worker's queue check when this ``wfe`` is a worker host's
-    client launcher (``agdevctl worker-host``: ``WFE_WORKER_AREA=…`` in a single
-    launcher file) with a readable worker.json; else None and why."""
-    import re
-    if len(wfe) != 1:
-        return None, "the wfe argv is not a single launcher"
-    try:
-        text = Path(wfe[0]).read_text(errors="replace")[:65536]
-    except OSError as error:
-        return None, f"the launcher cannot be read ({error})"
-    m = re.search(r"WFE_WORKER_AREA=(?:'([^']*)'|\"([^\"$`\\]*)\"|([^\s'\";$`]+))", text)
-    if not m:
-        return None, "the launcher is not a remote worker's client"
-    area = Path(m.group(1) or m.group(2) or m.group(3))
-    try:
-        q = RemoteQueue(area, env)
-    except Exception as error:  # noqa: BLE001 - no check: every pass claims
-        return None, f"{area / 'worker.json'} cannot be used ({error})"
-    return q, f"the coordinator's queue ({q.url})"
+def queue_check(s: "Settings", env: dict[str, str]) -> tuple[Path | None, "RemoteQueue | None", str]:
+    """The idle queue check of the default lane: (local store, remote queue, note), from the installer's explicit
+    setting (agdev_core_redesign p4; the launcher is no longer read, p6). Without one, or when it cannot be used,
+    every pass claims: an uncertain check is never "empty", and nothing is created."""
+    if s.exec_store is not None:
+        return s.exec_store, None, f"local exec store {s.exec_store} (exec_store)"
+    if s.worker_area is not None:
+        try:
+            q = RemoteQueue(s.worker_area, env)
+        except Exception as error:  # noqa: BLE001 - no check: every pass claims
+            return None, None, f"worker_area {s.worker_area}: {s.worker_area / 'worker.json'} cannot be used ({error})"
+        return None, q, f"the coordinator's queue ({q.url}) (worker_area)"
+    return None, None, ("no exec_store or worker_area is set, so every pass claims; the installer writes one: "
+                        "`agdevctl services-config` (the coordinator) or `agdevctl worker-host agents --input <worker.toml>` (a worker)")
+
+
+# agdev_core_redesign p6: runs created before the rename keep their frozen files, whose text may say `wfe …`.
+SPELLING_NOTE = ("The command line is `agdev core <command>` (for example `agdev core run show <run>`); where the "
+                 "run's frozen files or earlier messages say `wfe <command>`, run `agdev core <command>` instead.")
 
 
 def harness_input(argv: list[str], prompt: str) -> str:
@@ -517,7 +497,7 @@ def session_result(log: Path) -> dict | None:
 
 class Adopted:
     """A process this executor left running before a restart and takes back
-    (``wfe exec adopt``, project_migration p7). It is not this process's
+    (``agdev core exec adopt``, project_migration p7). It is not this process's
     child: ``poll`` looks at the pid and, once it is gone, at the exit file
     the launch gate wrote. Gone without one, the end is not known (``lost``)."""
 
@@ -592,13 +572,14 @@ class Executor:
         self.log = log
         # Claim gating (lighter_services p3): the local store a claim reads, or
         # None (no gating: every pass claims). When this lane last claimed in full.
-        self.store, self.store_note = store if store is not None else local_exec_store(settings.wfe, {**os.environ, **settings.env})
-        # A remote worker asks the coordinator instead (idle_cost_watch p3); its lanes share the check.
+        # A remote worker asks the coordinator instead (idle_cost_watch p3); only the default lane holds that check.
         self.remote: RemoteQueue | None = None
-        if self.store is None and lane == DEFAULT_LANE:
-            self.remote, note = remote_queue(settings.wfe, {**os.environ, **settings.env})
-            if self.remote is not None:
-                self.store_note = note
+        if store is not None:
+            self.store, self.store_note = store
+        else:
+            self.store, remote, self.store_note = queue_check(settings, {**os.environ, **settings.env})
+            if lane == DEFAULT_LANE:
+                self.remote = remote
         self.last_claim: float | None = None
         # Heartbeat spacing (p3): when the last one succeeded and what it said.
         self.last_beat: float | None = None
@@ -740,10 +721,11 @@ class Executor:
             parts += ["", str(context).rstrip()]
         parts += [
             "", "# This attempt", "",
-            f"Attempt: {attempt} (in your environment as WFE_ATTEMPT; every `wfe run` report carries it).",
+            f"Attempt: {attempt} (in your environment as WFE_ATTEMPT; every `agdev core run` report carries it).",
+            SPELLING_NOTE,
             claim["brief"], "",
             # doer p2: the claim may say how this attempt begins (a scoped attempt: with its node).
-            claim.get("begin") or "Begin by reading the run: `wfe run show <run> --history`.",
+            claim.get("begin") or "Begin by reading the run: `agdev core run show <run> --history`.",
         ]
         return "\n".join(parts)
 
@@ -756,7 +738,7 @@ class Executor:
         conversation, unchanged; nothing asks it to read the whole run."""
         attempt = claim["attempt"]["id"]
         return "\n".join([
-            f"# This attempt: {attempt}", "",
+            f"# This attempt: {attempt}", "", SPELLING_NOTE, "",
             f"This is a new attempt of the same run, continuing your conversation. Your attempt is now {attempt} "
             "(WFE_ATTEMPT in your environment); every earlier attempt id in this conversation is ended, and a "
             "report carrying one is refused. Processes you started in earlier attempts are gone.",

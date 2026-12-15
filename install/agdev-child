@@ -26,10 +26,10 @@
              from this installation's catalog at one commit, as p5 did by hand: node templates into the child's
              catalog, then the listed templates and shared workflows as kept (--whole), the braindumps with what
              is below them, and the listed support projects as entries of the child's plan, applied
-             (wfe summon apply); then the repositories [import] follow names (patterns such as "wedo-*") whose
-             upstream is this installation become followed copies (wfe summon follow; update_from_parent p1),
+             (agdev core summon apply); then the repositories [import] follow names (patterns such as "wedo-*") whose
+             upstream is this installation become followed copies (agdev core summon follow; update_from_parent p1),
              and the root of each [[import.projects]] entry with follow = "merge" merges this installation's main
-             by itself (wfe summon follow --merge; update_from_parent p2); an entry with shared = true is used in place
+             by itself (agdev core summon follow --merge; update_from_parent p2); an entry with shared = true is used in place
              on its source repository (plan state: shared; never copied or followed; shared_remote p1).
              Manifests are not taken: accepting one is a person's act on the child
 
@@ -143,13 +143,19 @@ class Child:
         self.module(self.guest, "fetch", f"src={remote} dest={local} flat=yes")
         os.chmod(local, 0o600)
 
-    def wfe_child(self, *args: str, check=True) -> str:
-        return self.ansible(self.guest, f"cd /tmp && sudo -u agdev-exec -H {self.root}/data/area/bin/wfe {' '.join(shlex.quote(a) for a in args)}", check=check)
+    def child_core_command(self, *args: str) -> str:
+        """The guest shell line for `agdev core <args>` as its core account (agdev_core_redesign p5): the executable
+        and every argument quoted on their own."""
+        exe = shlex.quote(f"{self.root}/data/area/bin/agdev")
+        return f"cd /tmp && sudo -u agdev-exec -H {exe} core {' '.join(shlex.quote(a) for a in args)}".rstrip()
 
-    def wfe_parent(self, *args: str, check=True) -> str:
-        done = subprocess.run([str(self.parent_area / "bin" / "wfe"), *args], capture_output=True, text=True)
+    def core_child(self, *args: str, check=True) -> str:
+        return self.ansible(self.guest, self.child_core_command(*args), check=check)
+
+    def core_parent(self, *args: str, check=True) -> str:
+        done = subprocess.run([str(self.parent_area / "bin" / "agdev"), "core", *args], capture_output=True, text=True)
         if check and done.returncode != 0:
-            raise Stop(f"wfe {' '.join(args)} on this installation exited {done.returncode}: {(done.stderr or done.stdout)[-600:]}")
+            raise Stop(f"agdev core {' '.join(args)} on this installation exited {done.returncode}: {(done.stderr or done.stdout)[-600:]}")
         return done.stdout
 
     def qm(self, *args: str, check=True) -> str:
@@ -290,7 +296,7 @@ class Child:
         toml = f"{self.root}/config/instance.toml"
         A = f"{self.root}/config/install/agdevctl --config {toml}"
         self.ansible(self.guest, f"{A} bootstrap-projects --dry-run && {A} bootstrap-projects", timeout=3600)
-        listed = self.wfe_child("list", check=False)
+        listed = self.core_child("list", check=False)
         say("projects: " + " ".join(sorted(set(re.findall(r"^\s*(\S+)", listed, re.M)))[:12]))
 
     def link(self) -> None:
@@ -301,33 +307,33 @@ class Child:
         before = [p["instance"] for p in peers]
         for p in peers:
             if p.get("parentage") == "child" and p["instance"] != child:
-                self.wfe_parent("peer", "unlink", p["instance"], "--remove", "--force")
+                self.core_parent("peer", "unlink", p["instance"], "--remove", "--force")
                 say(f"removed the previous child {p['instance']} ({p.get('label', '')})")
         offer = self.c["child"].get("offer", "summoner/freework")
-        self.wfe_child("peer", "set", self.parent_id, "--label", self.c["parent"].get("label", "parent"), "--endpoint", self.parent_endpoint,
+        self.core_child("peer", "set", self.parent_id, "--label", self.c["parent"].get("label", "parent"), "--endpoint", self.parent_endpoint,
                        "--parentage", "parent", "--grant", "observe,update", "--accept", offer)
-        self.wfe_parent("peer", "set", child, "--label", self.display, "--endpoint", f"http://{self.host}:{self.web}/wfe/api",
+        self.core_parent("peer", "set", child, "--label", self.display, "--endpoint", f"http://{self.host}:{self.web}/wfe/api",
                         "--parentage", "child", "--manage", "observe,update", "--request", offer)
         # Credentials, each issued by its receiver and carried by this routine (files only, never printed).
         for scope in ("work", "manage"):
             remote = f"/tmp/agdev-child-{scope}.token"
-            self.wfe_child("peer", "credential", "issue", self.parent_id, "--scope", scope, "--out", remote)
+            self.core_child("peer", "credential", "issue", self.parent_id, "--scope", scope, "--out", remote)
             local = self.scratch / f"from-child-{scope}.token"
             self.get(remote, local)
             self.ansible(self.guest, f"rm -f {remote}")
-            self.wfe_parent("peer", "credential", "install", child, "--from", str(local))
+            self.core_parent("peer", "credential", "install", child, "--from", str(local))
             local.unlink()
             local = self.scratch / f"to-child-{scope}.token"
-            self.wfe_parent("peer", "credential", "issue", child, "--scope", scope, "--out", str(local))
+            self.core_parent("peer", "credential", "issue", child, "--scope", scope, "--out", str(local))
             self.put(local, remote, owner="agdev-exec")
             local.unlink()
-            self.wfe_child("peer", "credential", "install", self.parent_id, "--from", remote)
+            self.core_child("peer", "credential", "install", self.parent_id, "--from", remote)
             self.ansible(self.guest, f"rm -f {remote}")
         deadline = time.monotonic() + 300
         while True:
-            self.wfe_parent("peer", "hello", check=False)
-            self.wfe_child("peer", "hello", check=False)
-            here, there = self.wfe_parent("peer", "check", child, check=False), self.wfe_child("peer", "check", self.parent_id, check=False)
+            self.core_parent("peer", "hello", check=False)
+            self.core_child("peer", "hello", check=False)
+            here, there = self.core_parent("peer", "check", child, check=False), self.core_child("peer", "check", self.parent_id, check=False)
             if "mutual" in here and "mutual" in there:
                 break
             if time.monotonic() > deadline:
@@ -360,7 +366,7 @@ class Child:
             f"AGDEV_ROOT={self.root} {cred} register {self.home_token} --file {remote} --type gitea-token --service gitea "
             f"--target {shlex.quote(gitea['url'].rstrip('/'))} --account {shlex.quote(e.get('account', self.owner))} "
             f"--purpose {shlex.quote('the owner on the parent installation Gitea: followed copies write to their home')} "
-            f"--owner {shlex.quote(self.display)} --consumer 'WFE (wfe summon follow, integration)'",
+            f"--owner {shlex.quote(self.display)} --consumer 'WFE (agdev core summon follow, integration)'",
             f"chown agdev-exec {self.root}/config/credentials.json"]))
         say(f"home credential: {self.home_token} ({e.get('account')} on {gitea['url']}) in the child's inventory")
 
@@ -419,10 +425,10 @@ class Child:
         request.write_text(
             f"Installation-link check of the remade child (agdev-child, Omni Agent). Make the work one delegate node to the other "
             f"installation: `type: delegate`, `instance: {child}`, `project: {project}`, `workflow: {workflow}`, `accepts: parent`. "
-            f"Its request: \"Report this installation's instance id, its release (`wfe version`) and `hostname`. {FOLLOW}\" "
-            f"Dispatch it (wfe delegate request), wait for the result in the foreground (wfe delegate show, every minute; never in the "
+            f"Its request: \"Report this installation's instance id, its release (`agdev core version`) and `hostname`. {FOLLOW}\" "
+            f"Dispatch it (agdev core delegate request), wait for the result in the foreground (agdev core delegate show, every minute; never in the "
             f"harness background), dispose it satisfied when it names those three facts, and put them in your report.\n")
-        out = self.wfe_parent("request", "freework", "--workspace", self.parent_workspace, "--request", str(request), "--requester", "Omni Agent",
+        out = self.core_parent("request", "freework", "--workspace", self.parent_workspace, "--request", str(request), "--requester", "Omni Agent",
                               "--entrusted-by", "note:agdev-child-prove", "--receipt", f"agdev-child-{child}-{self.record['started']}")
         parent_run = re.search(r"run (freework/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)", out).group(1)
         self.record["parentRun"] = f"{self.parent_workspace} {parent_run}"
@@ -450,7 +456,7 @@ class Child:
         work.write_text("Worker check of the remade child (agdev-child, Omni Agent). Do the work as one node: run `hostname`, `whoami` and "
                         "`readlink ~/agdev-worker/service/current`, and put the outputs in your report. " + FOLLOW + "\n")
         self.put(work, "/tmp/agdev-child-work.md", owner="agdev-exec", mode="0644")
-        out = self.wfe_child("request", "freework", "--workspace", project, "--request", "/tmp/agdev-child-work.md", "--requester", "Omni Agent",
+        out = self.core_child("request", "freework", "--workspace", project, "--request", "/tmp/agdev-child-work.md", "--requester", "Omni Agent",
                              "--entrusted-by", "note:agdev-child-prove", "--node", wid, "--receipt", f"agdev-child-worker-{child}-{self.record['started']}")
         child_run = re.search(r"run (freework/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)", out).group(1)
         self.record["childRun"] = f"{project} {child_run}"
@@ -461,8 +467,8 @@ class Child:
             if time.monotonic() > deadline:
                 raise Stop(f"not ended within an hour: {done}")
             time.sleep(30)
-            for key, show in (("parent", lambda: self.wfe_parent("run", "show", parent_run, "--workspace", self.parent_workspace, check=False)),
-                              ("child", lambda: self.wfe_child("run", "show", child_run, "--workspace", project, check=False))):
+            for key, show in (("parent", lambda: self.core_parent("run", "show", parent_run, "--workspace", self.parent_workspace, check=False)),
+                              ("child", lambda: self.core_child("run", "show", child_run, "--workspace", project, check=False))):
                 if key in done:
                     continue
                 head = (show().splitlines() or [""])[0]
@@ -481,7 +487,7 @@ class Child:
     def import_(self) -> None:
         if self.form == "member":
             say("form member: nothing is imported; the routine does not make the child a member either "
-                "(wfe catalog cluster use, wfe nodes provider cluster on the child, by hand: docs/nodes.md)")
+                "(agdev core catalog cluster use, agdev core nodes provider cluster on the child, by hand: docs/nodes.md)")
             return
         imp = self.imports
         if not imp:
@@ -493,16 +499,19 @@ class Child:
         self.record["import"] = {"catalog": url, "commit": commit}
         # An older wfe does not know --whole and --dry-run of summon style and would ask the child's summoner for a
         # proposal instead (seen in p6): refuse before calling it.
-        if "--whole" not in self.ansible(self.guest, f"cd /tmp && sudo -u agdev-exec -H {self.root}/data/area/bin/wfe summon help 2>&1", check=False):
-            raise Stop("the child's wfe does not know summon style --whole (its release predates double_layer_network p5); install a newer one")
+        # agdev_core_redesign p5: the child is driven through its `agdev core`; a release before it has no such entry.
+        if "yes" not in self.ansible(self.guest, f"test -x {shlex.quote(f'{self.root}/data/area/bin/agdev')} && echo yes || echo no", check=False):
+            raise Stop("the child has no bin/agdev (its release predates agdev_core_redesign p1); update it before importing")
+        if "--whole" not in self.ansible(self.guest, f"{self.child_core_command('summon', 'help')} 2>&1", check=False):
+            raise Stop("the child's agdev core does not know summon style --whole (its release predates double_layer_network p5); install a newer one")
         # 1. The child's node templates move into its own catalog ("nodes": "catalog"); adoption needs that.
         if '"nodes": "catalog"' not in self.ansible(self.guest, f"cat {self.root}/data/area/catalog.json"):
             gen = json.loads(self.ansible(self.guest, f"cat {self.root}/data/area/node-catalog.json")).get("generation", 1)
-            self.wfe_child("nodes", "import", "--expect-generation", str(gen), "--by", by)
+            self.core_child("nodes", "import", "--expect-generation", str(gen), "--by", by)
         # 2. Templates, then shared workflows, as kept at that commit; a template the installer seeded and the
         #    source holds differently is taken as the child's next revision (p5: present, cleanup).
         def style() -> dict:
-            out = self.wfe_child("summon", "style", "--from", url, "--whole", "--dry-run", "--author", by, "--json")
+            out = self.core_child("summon", "style", "--from", url, "--whole", "--dry-run", "--author", by, "--json")
             got = json.loads(out[out.index("{"):])
             if got.get("reading") != "whole" and "examples" not in got:
                 raise Stop(f"summon style --whole --dry-run answered something else: {out[:400]}")
@@ -520,7 +529,7 @@ class Child:
             if e["state"] == "unadoptable":
                 raise Stop(f"template {e['template']}: {e.get('words', 'unadoptable')}")
             extra = ["--revise", str(e["local"]["revision"])] if isinstance(e.get("local"), dict) and e["local"].get("revision") else []
-            self.wfe_child("summon", "example", "--from", url, "--whole", e["template"], "--at", commit, *extra, "--author", by)
+            self.core_child("summon", "example", "--from", url, "--whole", e["template"], "--at", commit, *extra, "--author", by)
             taken.append(f"{e['template']} r{e['revision']}" + (f" (as the child's next revision of {e['local']['revision']})" if extra else ""))
         say("templates: " + (", ".join(taken) or "all the same already"))
         wanted = imp.get("workflows", [])
@@ -539,7 +548,7 @@ class Child:
                 extra = ["--kind", "fragment"] if kind == "fragment" else []
                 if isinstance(w.get("local"), dict) and w["local"].get("revision"):
                     extra += ["--revise", str(w["local"]["revision"])]
-                self.wfe_child("summon", "workflow-example", "--from", url, "--whole", wid, "--at", commit, *extra, "--author", by)
+                self.core_child("summon", "workflow-example", "--from", url, "--whole", wid, "--at", commit, *extra, "--author", by)
                 taken.append(f"{wid} r{w['revision']}")
             say("shared workflows: " + (", ".join(taken) or "all the same already"))
         # 3. Braindumps, each with what is below it.
@@ -547,7 +556,7 @@ class Child:
             args = ["catalog", "braindump", "import", "--from", url, *imp["braindumps"], "--at", commit, "--author", by]
             if imp.get("below", True):
                 args.append("--below")
-            out = self.wfe_child(*args, check=False).strip()
+            out = self.core_child(*args, check=False).strip()
             # A second run: the braindumps are the child's already (they differ only by the import record); kept.
             if not out.startswith("Imported") and "are here already" not in out:
                 raise Stop(f"braindump import failed: {out[:600]}")
@@ -555,14 +564,14 @@ class Child:
         # 4. Support projects: entries of the child's plan at their commits, grounds the child's catalog head.
         projects = imp.get("projects", [])
         if projects:
-            shown = self.wfe_child("catalog", "plan", "show", self.slug, "--json", check=False)
+            shown = self.core_child("catalog", "plan", "show", self.slug, "--json", check=False)
             shown = json.loads(shown[shown.index("{"):])
             text = self.plan_with(shown["text"], projects, shown.get("head") or "")
             local = self.scratch / "plan.yaml"
             local.write_text(text)
             self.put(local, "/tmp/agdev-child-plan.yaml", owner="agdev-exec", mode="0644")
-            self.wfe_child("catalog", "plan", "check", "/tmp/agdev-child-plan.yaml")
-            self.wfe_child("catalog", "plan", "put", "/tmp/agdev-child-plan.yaml", "--author", by, "--message", f"Support projects imported from {url} (agdev-child)")
+            self.core_child("catalog", "plan", "check", "/tmp/agdev-child-plan.yaml")
+            self.core_child("catalog", "plan", "put", "/tmp/agdev-child-plan.yaml", "--author", by, "--message", f"Support projects imported from {url} (agdev-child)")
             self.ansible(self.guest, "rm -f /tmp/agdev-child-plan.yaml")
             toml = f"{self.root}/config/instance.toml"
             self.ansible(self.guest, f"{self.root}/config/install/agdevctl --config {toml} bootstrap-projects", timeout=3600)
@@ -578,7 +587,7 @@ class Child:
             for r in reg.get("repositories", []):
                 name, up = r["gitea"]["name"], r.get("upstream") or {}
                 if any(fnmatch.fnmatch(name, p) for p in patterns) and str(up.get("url", "")).startswith(base + "/"):
-                    self.wfe_child("summon", "follow", f"{r['gitea']['owner']}/{name}")
+                    self.core_child("summon", "follow", f"{r['gitea']['owner']}/{name}")
                     followed.append(name)
             say("followed copies: " + (", ".join(followed) or f"none matched {patterns}"))
         # 6. Support projects with follow = "merge" (update_from_parent p2): the project's root repository keeps its
@@ -593,7 +602,7 @@ class Child:
                 r = repos.get(roots.get(p["project"], ""))
                 if not r:
                     raise Stop(f"project {p['project']} has no root repository on the child; it cannot follow")
-                self.wfe_child("summon", "follow", f"{r['gitea']['owner']}/{r['gitea']['name']}", "--from", p["source"], "--merge")
+                self.core_child("summon", "follow", f"{r['gitea']['owner']}/{r['gitea']['name']}", "--from", p["source"], "--merge")
                 done.append(p["project"])
             say("projects merging this installation's main: " + ", ".join(done))
         say("not imported: manifests (a person accepts each on the child) and the work of the child's own projects")

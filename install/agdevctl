@@ -507,7 +507,7 @@ def ensure_lock_dir(i: Instance) -> None:
     locks = i.state / "locks"
     locks.mkdir(parents=True, exist_ok=True)
     own(locks, i.core_account, 0o2770)
-    # The compile cache every `wfe` call uses (bin/wfe, lighter_services p3): Node makes a subfolder per uid,
+    # The compile cache every `agdev core` call uses (bin/agdev, lighter_services p3): Node makes a subfolder per uid,
     # so the core group must be able to write here whoever calls first.
     # Only within an area that exists: before init has made it, nothing here may create it as root.
     cache = i.area / ".local" / "node-compile-cache"
@@ -756,7 +756,7 @@ def start_native(i: Instance, services: list[str] = NATIVE_SERVICES, restart=Fal
         try:
             svc_start(i, service, restart=restart)
         except (subprocess.CalledProcessError, RuntimeError) as error:
-            failed[service] = (f"{' '.join(str(a) for a in error.cmd[:3])} exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else str(error))[-300:]
+            failed[service] = (f"{cmd_label(error.cmd)} exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else redact(str(error)))[-300:]
     if failed:
         raise StartFailed(failed)
 
@@ -1056,6 +1056,62 @@ def runtime_facts(i: Instance) -> str:
     return " ".join(f"{k}={v.replace(' ', '_')}" for k, v in facts.items())
 
 
+# agdev_core_redesign p10: what a failure may say outside the host. An exception's text can hold the command
+# that failed, and a git command here carries the Gitea token in `-c http.extraHeader=...`. A failure leaves
+# as a stage, the error's class and the exit status; a command is named without its `-c` values; any other
+# text that leaves (a log line, an owner message) goes through redact().
+FOLLOW_NEXT = {
+    "coordinator": "the coordinator's release could not be read; check the network",
+    "fetch": "the worker cannot fetch the coordinator's source; on its host: agdevctl worker-host check (source address and Gitea token)",
+    "resolve": "the release resolved to another commit; on its host: agdevctl worker-host update",
+    "build": "the release did not build; its build log is under .local/worker/ on the worker host",
+    "switch": "the switch to the built release failed; on its host: agdevctl worker-host status",
+}
+
+
+class StageFailure(SystemExit):
+    """A failure of one stage of a worker release. As a SystemExit it ends a command with the safe sentence alone
+    (no traceback, no chained cause); the follower records its fields."""
+    def __init__(self, stage: str, error: BaseException):
+        self.stage, self.error = stage, error
+        super().__init__(failure_text(failure_fields(stage, error)))
+
+
+def failure_fields(stage: str, error: BaseException) -> dict:
+    if isinstance(error, StageFailure):
+        stage, error = error.stage, error.error
+        return failure_fields(stage, error)
+    code = error.returncode if isinstance(error, subprocess.CalledProcessError) else error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else None
+    return {"stage": stage if stage in FOLLOW_NEXT else "build", "error": type(error).__name__, "exit": code}
+
+
+def failure_text(f: dict) -> str:
+    """The same sentence the coordinator composes (core/shared/workerUpdate.ts failureReason)."""
+    if f.get("stage") not in FOLLOW_NEXT:
+        return "failed; details are kept on the worker host"
+    what = ", ".join(x for x in (f.get("error") or "", f"exit {f['exit']}" if isinstance(f.get("exit"), int) else "") if x)
+    return f"{f['stage']} failed{f' ({what})' if what else ''}: {FOLLOW_NEXT[f['stage']]}"
+
+
+def cmd_label(cmd) -> str:
+    """A command's first words without the values of git's `-c` options (they can carry a token)."""
+    words, skip = [], False
+    for a in [str(x) for x in (cmd if isinstance(cmd, (list, tuple)) else [cmd])]:
+        if skip:
+            words.append("<config>")
+            skip = False
+            continue
+        skip = a == "-c"
+        words.append(a)
+    return " ".join(words[:4])
+
+
+def redact(text: str) -> str:
+    text = re.sub(r"(?i)(authorization:?\s*(?:token|bearer|basic)?\s*)[^\s'\",\]]+", r"\1<redacted>", str(text))
+    text = re.sub(r"(?i)(extraheader=)[^'\",\]]+", r"\1<redacted>", text)
+    return re.sub(r"(://)[^/@\s]+@", r"\1<redacted>@", text)
+
+
 def safe_source(url: str) -> str:
     """The source URL as a person's browser may see it: http(s) without credentials, else nothing."""
     from urllib.parse import urlsplit
@@ -1131,6 +1187,45 @@ def open_attempts(i: Instance) -> list[str]:
                        "SELECT id || ' (' || workspace || ' ' || workflow || '/' || run || ')' FROM attempts WHERE state != 'ended'")
 
 
+def drain_waits(i: Instance, update: dict) -> tuple[list[str], list[str]]:
+    """(ensure_notification p1, the owner's decision) What a coordinator update waits for, and what it leaves running.
+    It waits for attempts on this host's local worker (and on the workers the request names, `waitFor`); an attempt
+    on another worker keeps running: that worker follows the new release by itself after its own work
+    (`worker-host follow`), and its reports reach the restarted service. Before this, every worker's attempt held the
+    switch and the drain stopped all new work meanwhile."""
+    workers = read_workers(i).get("workers", {}) or {}
+    local = {w for w, e in workers.items() if (e or {}).get("local")}
+    also = set(update.get("waitFor") or [])
+    rows = sqlite_rows(i.area / ".local" / "exec" / "exec.sqlite",
+                       "SELECT COALESCE(worker, '') || '|' || id || ' (' || workspace || ' ' || workflow || '/' || run || ')' FROM attempts WHERE state != 'ended'")
+    waiting, deferred = [], []
+    for r in rows:
+        worker, _, label = r.partition("|")
+        (waiting if not worker or worker in local or worker in also else deferred).append(f"{label}{f' on {worker}' if worker else ''}")
+    return waiting, deferred
+
+
+def core_argv(i: Instance, *args: str) -> list[str]:
+    """The installed area's built-in commands (agdev_core_redesign p5): `<area>/bin/agdev core <args>`, by path, never PATH."""
+    return [str(i.area / "bin" / "agdev"), "core", *args]
+
+
+def cli_release(i: Instance, done, what: str) -> str:
+    """The release an `agdev core version --json` answer names, or why there is none (a failed or malformed answer,
+    another instance). Never another command's answer in its place."""
+    if done.returncode != 0:
+        return f"unavailable: agdev core {what} failed ({done.returncode}): {(done.stderr or done.stdout)[-200:]}"
+    try:
+        v = json.loads(done.stdout)
+    except ValueError:
+        return f"unavailable: agdev core {what} did not answer JSON"
+    if not isinstance(v, dict):
+        return f"unavailable: agdev core {what} answered {type(v).__name__}"
+    if v.get("instance") not in (None, i.id):
+        return f"unavailable: agdev core {what} answers for instance {v.get('instance')}, not {i.id}"
+    return (v.get("release") or {}).get("agdevworld") or f"unavailable: agdev core {what} names no release (a source checkout?)"
+
+
 def check_health(i: Instance, sha: str, seconds: int) -> dict:
     """The actual API, CLI, executor heartbeat and Observer's own health, all on `sha`."""
     deadline = time.monotonic() + seconds
@@ -1144,18 +1239,21 @@ def check_health(i: Instance, sha: str, seconds: int) -> dict:
             facts["instance"] = version.get("instance")
         except Exception as error:  # noqa: BLE001 - a fact of this look
             facts["api"] = f"unavailable: {error}"
-        cli = run_as(i, i.core_account, [str(i.area / "bin" / "wfe"), "version", "--json"], capture=True, check=False)
-        try:
-            facts["cli"] = json.loads(cli.stdout).get("release", {}).get("agdevworld")
-        except ValueError:
-            facts["cli"] = f"unavailable: {cli.stderr[-200:]}"
+        # agdev_core_redesign p5: the installed `agdev core`, once per look; health.cli (read by a parent's
+        # peermanage) and health.agdev are the same answer: the release the CLI runs, for this instance.
+        cli = run_as(i, i.core_account, core_argv(i, "version", "--json"), capture=True, check=False)
+        facts["cli"] = cli_release(i, cli, "version --json")
+        facts["agdev"] = facts["cli"]
         # As Observer itself reads it: its account, through the group.
-        observed = run_as(i, i.monitor_account, [str(i.area / "bin" / "wfe"), "observe", "--json"], capture=True, check=False)
-        try:
-            age = json.loads(observed.stdout)["executor"]["ageSeconds"]
-            facts["heartbeatAge"] = age
-        except (ValueError, KeyError):
-            facts["heartbeatAge"] = None
+        observed = run_as(i, i.monitor_account, core_argv(i, "observe", "--json"), capture=True, check=False)
+        facts["heartbeatAge"] = None
+        if observed.returncode != 0:
+            facts["observe"] = f"agdev core observe --json failed ({observed.returncode}): {(observed.stderr or observed.stdout)[-200:]}"
+        else:
+            try:
+                facts["heartbeatAge"] = json.loads(observed.stdout)["executor"]["ageSeconds"]
+            except (ValueError, KeyError, TypeError):
+                facts["observe"] = "agdev core observe --json gave no executor age"
         health = read_json(i.state / "agobserver" / "workflow-health.json", {}) or {}
         facts["observer"] = {"source": (health.get("source") or {}).get("state"), "release": (health.get("source") or {}).get("release"), "age": round(time.time() - health.get("written_at", 0), 1)}
         runs = {name: svc_active(i, name) for name in NATIVE_SERVICES}
@@ -1180,7 +1278,7 @@ def write_if_absent(path: Path, value) -> None:
 
 
 def browser_url(where: str, value) -> str:
-    """A destination for a person's browser, checked as WFE checks it (workflow_editor/server/site.ts)."""
+    """A destination for a person's browser, checked as WFE checks it (core/server/site.ts)."""
     parts = urllib.parse.urlsplit(value) if isinstance(value, str) else None
     if not parts or parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
         raise SystemExit(f"[display] {where}: an http(s) URL without credentials is required, got {value!r}; nothing was changed")
@@ -1190,7 +1288,7 @@ def browser_url(where: str, value) -> str:
 
 
 def catalog_link_url(where: str, value) -> str:
-    """A Catalog link: a browser URL, or a path below WFE's own route (workflow_editor/server/site.ts catalogLinkUrl)."""
+    """A Catalog link: a browser URL, or a path below WFE's own route (core/server/site.ts catalogLinkUrl)."""
     if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~/-]*(#[A-Za-z0-9._~/%-]*)?", value) and "//" not in value and ".." not in re.split(r"[/#]", value):
         return value
     return browser_url(where, value)
@@ -1232,7 +1330,7 @@ def write_site(i: Instance) -> bool:
 
 
 def write_placement(i: Instance) -> None:
-    """WFE's <area>/placement.json (workflow_editor/docs/placement.md): where workspaces are created and obtained."""
+    """WFE's <area>/placement.json (core/docs/placement.md): where workspaces are created and obtained."""
     write_json(i.area / "placement.json", {"projectRoot": str(i.projects_root)})
     own(i.area / "placement.json", i.core_account)
 
@@ -1241,7 +1339,7 @@ def cmd_placement(i: Instance, args) -> None:
     """Apply [projects] root: new and obtained workspaces go there. Existing ones stay until relocated."""
     ensure_projects_root(i)
     write_placement(i)
-    say(f"project root {i.projects_root}; move existing workspaces with `wfe workspace relocate --all` (preview first)")
+    say(f"project root {i.projects_root}; move existing workspaces with `agdev core workspace relocate --all` (preview first)")
 
 
 def cmd_display(i: Instance, args) -> None:
@@ -1268,7 +1366,7 @@ def cmd_area_init(i: Instance, args) -> None:
                                                          {"path": str(i.lifecycle), "why": "the lifecycle service's records"}],
                                       "retiredRepositories": []})
     worker = i.c.get("execution", {}).get("worker", "local")
-    # One attempt per lane until a plan fills the coordination role (`wfe summon apply` derives `coordination`).
+    # One attempt per lane until a plan fills the coordination role (`agdev core summon apply` derives `coordination`).
     write_if_absent(area / "workers.json", {"default": worker, "workers": {worker: {"local": True, "label": f"{i.slug}'s local execution node", "lanes": ["conversation", "coordination"]}}})
     # Which workspace a project's delegations and submissions go to when it has several here (WFE docs/delegation.md).
     write_if_absent(area / "workspaces.json", {"projects": {}})
@@ -1279,7 +1377,7 @@ def cmd_area_init(i: Instance, args) -> None:
     apply_share(i, ready=False)
     write_if_absent(area / "attachments.json", {"share": "agshare", "prefix": "conversations"})
     # Conversations: who the person is. The role-owned keys (facilitator, archive, dialogue) and the participants
-    # of summoned projects come from `wfe summon apply` (workflow_editor docs/summon.md).
+    # of summoned projects come from `agdev core summon apply` (core docs/summon.md).
     write_if_absent(area / "conversations.json", {"person": person_name(i), "projects": []})
     for name in WEB_MOUNTS:
         (area / name).mkdir(exist_ok=True)
@@ -1296,10 +1394,11 @@ def cmd_area_init(i: Instance, args) -> None:
 
 
 
-def wfe(i: Instance, *args: str, check=True) -> str:
-    done = run_as(i, i.core_account, [str(i.area / "bin" / "wfe"), *args], capture=True, check=False, cwd=str(i.area))
+def core(i: Instance, *args: str, check=True) -> str:
+    """`agdev core <args>` as the core account in the area; with check, a failure stops here (no other command is tried)."""
+    done = run_as(i, i.core_account, core_argv(i, *args), capture=True, check=False, cwd=str(i.area))
     if check and done.returncode != 0:
-        raise SystemExit(f"wfe {' '.join(args)} failed ({done.returncode}): {(done.stderr or done.stdout)[-800:]}")
+        raise SystemExit(f"agdev core {' '.join(args)} failed ({done.returncode}): {(done.stderr or done.stdout)[-800:]}")
     return done.stdout
 
 
@@ -1525,10 +1624,10 @@ def cmd_storage(i: Instance, args) -> None:
 
 
 def cmd_bootstrap_projects(i: Instance, args) -> None:
-    """Summon this installation's projects from a summonplan (workflow_editor docs/summon.md). With --plan <file>:
-    the catalog is created or attached (`wfe catalog init`), the plan is written there as
+    """Summon this installation's projects from a summonplan (core docs/summon.md). With --plan <file>:
+    the catalog is created or attached (`agdev core catalog init`), the plan is written there as
     summonplans/<name>.yaml and named in mind.json; without it, the plan the mind repository already names is
-    applied. Then `wfe summon apply` (shown as a dry run first), and the Observer's settings follow roles.json.
+    applied. Then `agdev core summon apply` (shown as a dry run first), and the Observer's settings follow roles.json.
     Without --plan on an installation whose catalog.json names no plan yet, the core's reference is used:
     install/bootstrap/summonplan.yaml (the summoner, by URL and commit), named after this installation's slug."""
     author = person_name(i)
@@ -1545,18 +1644,18 @@ def cmd_bootstrap_projects(i: Instance, args) -> None:
             raise SystemExit(f"{args.plan} has no summonplan name (name: <name>)")
         name = m.group(1)
     if not (i.area / "catalog.json").exists() and not (i.area / "mind.json").exists():  # mind.json: an area before user_catalog p1; wfe renames it
-        say(wfe(i, "catalog", "init", "--author", author, *(["--plan", name] if name else [])).strip())
+        say(core(i, "catalog", "init", "--author", author, *(["--plan", name] if name else [])).strip())
     if args.plan:
         copy = i.area / ".local" / f"summonplan-{name}.yaml"
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_text(text)
         own(copy, i.core_account)
-        say(wfe(i, "catalog", "plan", "put", str(copy), "--author", author, "--message", f"Summonplan {name} for {i.id} (agdevctl bootstrap-projects)").strip())
-        say(wfe(i, "catalog", "plan", "use", name).strip())
-    print(wfe(i, "summon", "apply", "--dry-run", check=False))
+        say(core(i, "catalog", "plan", "put", str(copy), "--author", author, "--message", f"Summonplan {name} for {i.id} (agdevctl bootstrap-projects)").strip())
+        say(core(i, "catalog", "plan", "use", name).strip())
+    print(core(i, "summon", "apply", "--dry-run", check=False))
     if args.dry_run:
         return
-    done = run_as(i, i.core_account, [str(i.area / "bin" / "wfe"), "summon", "apply", "--yes"], capture=True, check=False, cwd=str(i.area))
+    done = run_as(i, i.core_account, core_argv(i, "summon", "apply", "--yes"), capture=True, check=False, cwd=str(i.area))
     print(done.stdout or "", end="")
     if done.stderr:
         print(done.stderr, end="", file=sys.stderr)
@@ -1565,7 +1664,7 @@ def cmd_bootstrap_projects(i: Instance, args) -> None:
     write_service_settings(i)
     say("observer settings follow roles.json (the observer reads it at its next look)")
     if done.returncode != 0:
-        raise SystemExit(f"wfe summon apply did not finish cleanly ({done.returncode}); repeat bootstrap-projects to continue it")
+        raise SystemExit(f"agdev core summon apply did not finish cleanly ({done.returncode}); repeat bootstrap-projects to continue it")
 
 
 def current_plan(i: Instance) -> str | None:
@@ -1649,7 +1748,9 @@ def store_facts(i: Instance, update: dict, previous: str | None, sha: str, mirro
         done = run([sys.executable, "-c", code, str(db), str(keep / "exec.sqlite")], capture=True)
         facts["execStore"] = done.stdout.strip()
     if previous:
-        changed = run(["git", "-C", str(mirror), "diff", "--stat", previous, sha, "--", "workflow_editor/server/exec.ts", "workflow_editor/server/migrate.ts", "agobserver/src/agobserver/wfstore.py"], capture=True, check=False).stdout.strip()
+        # Both package roots (agdev_core_redesign p7: workflow_editor/ moved to core/); -M shows a pure move as a rename.
+        store_code = [f"{root}/server/{name}" for root in ("workflow_editor", "core") for name in ("exec.ts", "migrate.ts")]
+        changed = run(["git", "-C", str(mirror), "diff", "--stat", "-M", previous, sha, "--", *store_code, "agobserver/src/agobserver/wfstore.py"], capture=True, check=False).stdout.strip()
         facts["storeCodeChanged"] = changed or False
     return facts
 
@@ -1740,7 +1841,10 @@ def perform_update(i: Instance, update: dict) -> None:
             began = time.monotonic()
             waiting: list[str] = []
             while True:
-                waiting = open_attempts(i)
+                waiting, deferred = drain_waits(i, update)
+                if deferred and update.get("deferred") != deferred:
+                    update["deferred"] = deferred
+                    write_json(update_path(i, identity), update)
                 if not waiting:
                     break
                 if time.monotonic() - began > DRAIN_SECONDS:
@@ -1788,7 +1892,7 @@ def perform_update(i: Instance, update: dict) -> None:
                            severity="critical", event=f"lifecycle:update:{identity}", key="unhealthy", evidence=str(update_path(i, identity)))
     except Exception as error:  # noqa: BLE001 - every failure ends as a discoverable record
         drain_file(i).unlink(missing_ok=True)
-        reason = f"{' '.join(error.cmd[:3])}... exited {error.returncode}; output in {svc_log_file(i, 'lifecycle') if i.manager == 'launchd' else 'journalctl -u ' + lifecycle_unit(i)}" if isinstance(error, subprocess.CalledProcessError) else str(error)[-800:]
+        reason = f"{cmd_label(error.cmd)}... exited {error.returncode}; output in {svc_log_file(i, 'lifecycle') if i.manager == 'launchd' else 'journalctl -u ' + lifecycle_unit(i)}" if isinstance(error, subprocess.CalledProcessError) else redact(str(error))[-800:]
         advance(i, update, "failed", reason=reason)
         tell_owner(i, f"Update {identity} failed at {update['history'][-2]['state']}: {reason}",
                    severity="critical", event=f"lifecycle:update:{identity}", key="failed", evidence=str(update_path(i, identity)))
@@ -2293,14 +2397,14 @@ def cmd_adopt(i: Instance, args) -> None:
         return {"readFromCopy": moved}
 
     def relocate():
-        wfe_ = [str(i.area / "bin" / "wfe"), "workspace", "relocate", "--all", "--to", str(i.projects_root), "--apply", "--by", f"agdevctl adopt ({i.id})", "--json"]
+        argv = core_argv(i, "workspace", "relocate", "--all", "--to", str(i.projects_root), "--apply", "--by", f"agdevctl adopt ({i.id})", "--json")
         if record["steps"].get("relocate-started"):
-            wfe_ = [str(i.area / "bin" / "wfe"), "workspace", "relocate", "--resume", "--json"]
+            argv = core_argv(i, "workspace", "relocate", "--resume", "--json")
         record["steps"]["relocate-started"] = {"at": now()}
         write_json(adoption_file(i), record)
-        done = run_as(i, i.core_account, wfe_, capture=True, check=False, cwd=str(i.area))
+        done = run_as(i, i.core_account, argv, capture=True, check=False, cwd=str(i.area))
         if done.returncode != 0:
-            raise SystemExit(f"relocation failed ({done.returncode}): {(done.stderr or done.stdout)[-1500:]}\nContinue with `adopt --apply --resume`.")
+            raise SystemExit(f"relocation (agdev core workspace relocate) failed ({done.returncode}): {(done.stderr or done.stdout)[-1500:]}\nContinue with `adopt --apply --resume`.")
         j = json.loads(done.stdout)
         return {"journal": j.get("id"), "workspaces": len(j.get("items", [])), "bytes": sum((it.get("count") or {}).get("bytes", 0) for it in j.get("items", []))}
 
@@ -2334,9 +2438,24 @@ def cmd_adopt(i: Instance, args) -> None:
     say(f"adopted {source} into {i.id}: {json.dumps(record['steps']['verify'].get('result'))}")
 
 
+def policy_section(i: Instance) -> str:
+    """The Observer's [policy] (agdev_core_redesign p4): `api` is this instance's service on this host; any other key
+    already in workflow.toml's [policy] (a local override such as enabled = false) is kept."""
+    current = i.state / "agobserver" / "workflow.toml"
+    kept: dict = {}
+    try:
+        kept = dict(tomllib.loads(current.read_text()).get("policy") or {})
+    except Exception:  # noqa: BLE001 - no file or unreadable: nothing to keep
+        kept = {}
+    kept.pop("api", None)
+    lines = ["[policy]", f"api = {json.dumps(f'http://127.0.0.1:{i.wfe_port}')}"]
+    lines += [f"{k} = {json.dumps(v)}" for k, v in kept.items() if isinstance(v, (str, bool, int, float)) and re.fullmatch(r"[A-Za-z0-9_-]+", k)]
+    return "\n".join(lines) + "\n"
+
+
 def recovery_section(i: Instance, on: str) -> str:
     """The Observer's [recovery], from the recovery and coordination roles in <area>/roles.json (summoner p2,
-    workflow_editor docs/summon.md). Without roles.json (no plan applied here) the section already in
+    core docs/summon.md). Without roles.json (no plan applied here) the section already in
     workflow.toml is kept exactly; with neither, recovery is off: incidents go to the owner."""
     doc = read_json(i.area / "roles.json", None)
     if doc is None:
@@ -2368,21 +2487,26 @@ def service_files(i: Instance, isolated: bool = False) -> list[tuple[Path, str, 
     lanes = i.c.get("execution", {}).get("lanes", ["conversation", "coordination"])
     judge = "true" if i.c.get("execution", {}).get("observer_judge") else "false"
     on = "false" if isolated else "true"
+    # agdev_core_redesign p4: both processes call `agdev core …`; where to look is said explicitly instead of
+    # being read out of a launcher: the local executor's exec store, the Observer's service API (this instance's port).
+    core = json.dumps([f"{area}/bin/agdev", "core"])
     files: list[tuple[Path, str, str, int | None]] = [
         (state / "agautolab" / "wfexec.toml",
-         f'wfe = ["{area}/bin/wfe"]\nworker = "{worker}"\nlanes = {json.dumps(lanes)}\ndrain_file = "{area}/.local/exec/drain"\n',
+         f'wfe = {core}\nworker = "{worker}"\nlanes = {json.dumps(lanes)}\ndrain_file = "{area}/.local/exec/drain"\n'
+         f'exec_store = "{area}/.local/exec/exec.sqlite"\n',
          i.core_account, None),
         (state / "agobserver" / "workflow.toml",
-         f'wfe = ["{area}/bin/wfe"]\nchannel = "agobserver-{i.slug}"\ninterval_seconds = 60\njudge = {judge}\n'
+         f'wfe = {core}\nchannel = "agobserver-{i.slug}"\ninterval_seconds = 60\njudge = {judge}\n'
          # The Observer follows the recovery role in roles.json by itself (summoner p5); isolated, it does not.
          + ("" if isolated else f'roles = "{area}/roles.json"\n') + "\n"
+         + policy_section(i) + "\n"
          + recovery_section(i, on),
          i.monitor_account, None),
         (state / "agobserver" / "instance.toml", f'name = "agobserver-{i.slug}"\n', i.monitor_account, None),
         (state / "agautolab" / "instance.toml", f'name = "autolab-{i.slug}"\n', i.core_account, None),
     ]
     # submitters.json (who may submit what through WFE, e.g. the Observer to the recovery workflow) is derived
-    # from the recovery role by `wfe summon apply` (workflow_editor docs/summon.md); the installer writes none.
+    # from the recovery role by `agdev core summon apply` (core docs/summon.md); the installer writes none.
     a = i.alerts_cfg
     if a:
         if a.get("route") != "slack" or not a.get("token_file") or not a.get("channel"):
@@ -2623,7 +2747,7 @@ def cmd_target(i: Instance, args) -> None:
     say(f"target {args.name} prepared; install this public key on it with `agdevctl remote-access --key-file`:\n{(folder / (args.name + '.pub')).read_text().strip()}")
 
 
-# ---- workers (double_layer_network p1, docs/install.md *Workers*, workflow_editor/docs/workers.md)
+# ---- workers (double_layer_network p1, docs/install.md *Workers*, core/docs/workers.md)
 #
 # The coordinator's side (`worker add|join|list|remove`, with --config): an entry of <area>/workers.json, the
 # worker's token and its Gitea token under <area>/workers/, and a join file the worker host installs from.
@@ -2700,6 +2824,15 @@ def write_area_private(i: Instance, path: Path, text: str) -> None:
         own(path, i.core_account, 0o600)
 
 
+def on_host(url: str, host: str | None) -> str:
+    """p10: the source and Gitea addresses as a worker reaches them. A worker on another network (a host over the
+    tailnet) resolves the coordinator's DNS name but not its mDNS name; workers.json `sourceHost` names the host."""
+    if not host:
+        return url
+    p = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit(p._replace(netloc=host + (f":{p.port}" if p.port else "")))
+
+
 def write_join(i: Instance, worker: str, out: Path | None) -> Path:
     cfg = read_workers(i)
     entry = cfg["workers"].get(worker)
@@ -2710,8 +2843,8 @@ def write_join(i: Instance, worker: str, out: Path | None) -> Path:
     if not token_file.is_file() or not gitea_file.is_file():
         raise SystemExit(f"{token_file} or {gitea_file} is missing; `worker add {worker} --replace` makes them again")
     join = {"schema": JOIN_SCHEMA, "instance": i.id, "coordinator": coordinator_url(i), "worker": worker, "label": entry.get("label", worker),
-            "token": token_file.read_text().strip(), "gitea": {"url": i.gitea_url, "owner": i.gitea_owner, "token": gitea_file.read_text().strip()},
-            "source": i.source_url, "release": active_release(i), "written": now()}
+            "token": token_file.read_text().strip(), "gitea": {"url": on_host(i.gitea_url, entry.get("sourceHost")), "owner": i.gitea_owner, "token": gitea_file.read_text().strip()},
+            "source": on_host(i.source_url, entry.get("sourceHost")), "release": active_release(i), "written": now()}
     path = out or (i.area / "workers" / f"{worker}.join.json")
     write_area_private(i, path, json.dumps(join, indent=1) + "\n")
     return path
@@ -2742,7 +2875,30 @@ def cmd_worker(i: Instance, args) -> None:
         path = write_join(i, args.id, Path(args.out) if args.out else None)
         say(f"worker {args.id} added to {i.id}. On the worker host, with this file there (it holds the worker's tokens):\n"
             f"  agdevctl worker-host install --input <root>/worker.toml --join {path.name}\n(join file: {path})")
+    elif args.action == "rotate-gitea":
+        # p10: a new Gitea token for the worker; the old one (same name) is revoked when the new one is made.
+        # The coordinator token is kept, so the worker keeps reporting; the worker takes the new join file.
+        if not entry or entry.get("local"):
+            raise SystemExit(f"{args.id} is not a remote worker of {i.id}; nothing was changed")
+        if args.source_host is not None:
+            cfg["workers"][args.id] = {**entry, **({"sourceHost": args.source_host} if args.source_host else {})}
+            if not args.source_host:
+                cfg["workers"][args.id].pop("sourceHost", None)
+            write_json(workers_file(i), cfg)
+        gitea = make_worker_gitea_token(i, args.id)
+        write_area_private(i, i.area / "workers" / f"{args.id}-gitea.token", gitea + "\n")
+        done = subprocess.run(["git", "-c", f"http.extraHeader=Authorization: token {gitea}", "ls-remote", "-h", i.source_url, "main"],
+                              capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
+        path = write_join(i, args.id, Path(args.out) if args.out else None)
+        say(f"worker {args.id}: a new Gitea token ({worker_gitea_token_name(i, args.id)}); the previous one is revoked. "
+            f"The new one {'reads' if done.returncode == 0 else 'does NOT read (exit ' + str(done.returncode) + ')'} {safe_source(i.source_url)} from here.\n"
+            f"On the worker host, with the join file there: agdevctl worker-host install --input <root>/worker.toml --join {path.name}\n(join file: {path})")
     elif args.action == "join":
+        if args.source_host is not None:
+            cfg["workers"][args.id] = {**entry, **({"sourceHost": args.source_host} if args.source_host else {})}
+            if not args.source_host:
+                cfg["workers"][args.id].pop("sourceHost", None)
+            write_json(workers_file(i), cfg)
         path = write_join(i, args.id, Path(args.out) if args.out else None)
         say(f"join file of {args.id} at release {active_release(i)}: {path}")
     elif args.action == "remove":
@@ -2753,7 +2909,7 @@ def cmd_worker(i: Instance, args) -> None:
             raise SystemExit(f"{args.id} holds open attempts {held}; let them end first; nothing was changed")
         queued = sqlite_rows(i.area / ".local" / "exec" / "exec.sqlite", f"SELECT workspace || ' ' || workflow || '/' || run FROM jobs WHERE state = 'queued' AND worker = '{args.id}'")
         if queued and not args.force:
-            raise SystemExit(f"jobs are queued for {args.id}: {queued}; assign their runs elsewhere (wfe run assign) or pass --force; nothing was changed")
+            raise SystemExit(f"jobs are queued for {args.id}: {queued}; assign their runs elsewhere (agdev core run assign) or pass --force; nothing was changed")
         del cfg["workers"][args.id]
         if cfg.get("default") == args.id:
             cfg["default"] = next(k for k, v in cfg["workers"].items() if v.get("local"))
@@ -3182,7 +3338,7 @@ def host_checks(w: WorkerHost, join: dict | None = None) -> list[dict]:
     if source and git:
         auth = ["-c", f"http.extraHeader=Authorization: token {g.get('token', '')}"] if g.get("url") and source.startswith(g["url"]) and g.get("token") else []
         done = subprocess.run(["git", *auth, "ls-remote", "-h", source, "main"], capture_output=True, text=True, env={**w.env(), "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
-        item("coordinator's Gitea", done.returncode == 0, f"{safe_source(source)}: {'readable with the worker token' if done.returncode == 0 else done.stderr.strip()[-200:]}",
+        item("coordinator's Gitea", done.returncode == 0, f"{safe_source(source)}: {'readable with the worker token' if done.returncode == 0 else redact(done.stderr.strip())[-200:]}",
              f"on the coordinator: agdevctl worker add {me_} --replace (a new Gitea token), then install with the new join file")
     return out
 
@@ -3224,7 +3380,7 @@ def write_worker_settings(w: WorkerHost) -> None:
     if display.get("display"):
         facts["display"] = f"{display['display']} — the desktop session of the person at this machine; windows you open are seen there"
     if shares:
-        facts["shared areas"] = f"{', '.join(shares)} (wfe share list)"
+        facts["shared areas"] = f"{', '.join(shares)} (agdev core share list)"
     facts.update({k: str(v) for k, v in w.c.get("facts", {}).items()})
     write_json(w.root / "worker.json", {"coordinator": joined["coordinator"], "worker": joined["worker"], "label": w.c.get("label") or joined.get("label") or joined["worker"],
                                         "tokenFile": "worker.token", "facts": facts})
@@ -3233,19 +3389,17 @@ def write_worker_settings(w: WorkerHost) -> None:
     env = {k: v for k, v in env.items() if v}
     lines = ["# The executor of worker " + joined["worker"] + " (written by agdevctl worker-host from worker.toml).",
              "# Requests and notification are the coordinator's: intake and notify stay off here.",
-             f"wfe = [{json.dumps(str(w.root / 'bin' / 'wfe'))}]", f"worker = {json.dumps(joined['worker'])}", "", "[env]",
+             f"wfe = {json.dumps([str(w.root / 'bin' / 'agdev'), 'core'])}", f"worker = {json.dumps(joined['worker'])}",
+             # agdev_core_redesign p4: the idle queue check reads this root's worker.json and claim state.
+             f"worker_area = {json.dumps(str(w.root))}", "", "[env]",
              *[f"{k} = {json.dumps(v)}" for k, v in env.items()], "", "[notify]", "enabled = false", "", "[intake]", "enabled = false", ""]
     (w.root / "wfexec.toml").write_text("\n".join(lines))
     agents = ['schema = "ag.agent-config.v1"', "", "[local.harness.claude_code]", f"command = {json.dumps(w.claude)}", ""]
     if w.c.get("agents_local", "").strip():
         agents += [w.c["agents_local"].strip(), ""]
     write_private(w.root / "state" / "agautolab" / "agents.local.toml", "\n".join(agents))
-    launcher = w.root / "bin" / "wfe"
-    launcher.write_text("#!/bin/sh\n# wfe on this worker: the coordinator's client (workflow_editor/cli/remote.ts), from the release in service/current.\n"
-                        "# Written by agdevctl worker-host.\n"
-                        f"NODE_COMPILE_CACHE=\"${{NODE_COMPILE_CACHE:-{w.root}/.local/node-compile-cache}}\"; export NODE_COMPILE_CACHE\n"
-                        f"WFE_WORKER_AREA={shlex.quote(str(w.root))} exec {shlex.quote(w.node + '/node')} {shlex.quote(str(w.service / 'current' / 'cli' / 'wfe.ts'))} \"$@\"\n")
-    os.chmod(launcher, 0o755)
+    remove_worker_wfe(w)
+    write_worker_agdev(w)
     if DARWIN:
         write_tool_launcher(w)
     current = w.service / "current" / "system" / "agautolab"
@@ -3269,6 +3423,36 @@ def write_worker_settings(w: WorkerHost) -> None:
     (unit_dir / f"{w.unit}-follow.timer").write_text("\n".join([
         "[Unit]", f"Description=agdev worker {joined['worker']}: follow the coordinator's release", "",
         "[Timer]", "OnBootSec=120", f"OnUnitActiveSec={WORKER_FOLLOW_SECONDS}", "", "[Install]", "WantedBy=timers.target", ""]))
+
+
+def remove_worker_wfe(w: WorkerHost) -> None:
+    """agdev_core_redesign p6: <root>/bin/wfe is no longer written. One agdevctl wrote (recognized by its header) is
+    removed; any other file at that path is left alone."""
+    launcher = w.root / "bin" / "wfe"
+    try:
+        text = launcher.read_text(errors="replace")[:4096]
+    except OSError:
+        return
+    if text.startswith("#!/bin/sh\n# wfe on this worker: the coordinator's client") and "Written by agdevctl worker-host" in text:
+        launcher.unlink()
+        say(f"{launcher} removed (the old launcher; use {w.root}/bin/agdev core)")
+    else:
+        say(f"{launcher} kept: not written by agdevctl")
+
+
+def write_worker_agdev(w: WorkerHost) -> None:
+    """<root>/bin/agdev (agdev_core_redesign p1): the coordinator's client with the release's cli/agdev.ts,
+    on the executor's PATH (path_env has <root>/bin). A release without that entry is said so, not run."""
+    launcher = w.root / "bin" / "agdev"
+    tmp = launcher.with_name(".agdev.new")
+    entry = w.service / "current" / "cli" / "agdev.ts"
+    tmp.write_text("#!/bin/sh\n# agdev on this worker: the coordinator's client (core/cli/remote.ts) from the release in service/current.\n"
+                   "# Built-ins: agdev core <command>. Written by agdevctl worker-host.\n"
+                   f"NODE_COMPILE_CACHE=\"${{NODE_COMPILE_CACHE:-{w.root}/.local/node-compile-cache}}\"; export NODE_COMPILE_CACHE\n"
+                   f"[ -f {shlex.quote(str(entry))} ] || {{ echo \"agdev: the selected release ($(readlink {shlex.quote(str(w.service / 'current'))})) has no agdev entry; select a release from agdev_core_redesign p1 on\" >&2; exit 127; }}\n"
+                   f"WFE_WORKER_AREA={shlex.quote(str(w.root))} exec {shlex.quote(w.node + '/node')} {shlex.quote(str(entry))} \"$@\"\n")
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, launcher)
 
 
 def write_tool_launcher(w: WorkerHost) -> None:
@@ -3329,8 +3513,14 @@ def coordinator_release(w: WorkerHost) -> str:
 
 def build_worker_release(w: WorkerHost, commit: str | None, log: Path | None = None) -> str:
     """`log`: the build's output goes there (the follower), else to this terminal."""
-    mirror = worker_mirror(w)
-    sha = run(["git", "-C", str(mirror), "rev-parse", "--verify", f"{commit or coordinator_release(w)}^{{commit}}"], capture=True).stdout.strip()
+    try:
+        mirror = worker_mirror(w)
+    except (subprocess.CalledProcessError, OSError) as error:
+        raise StageFailure("fetch", error) from None
+    try:
+        sha = run(["git", "-C", str(mirror), "rev-parse", "--verify", f"{commit or coordinator_release(w)}^{{commit}}"], capture=True).stdout.strip()
+    except (subprocess.CalledProcessError, OSError) as error:
+        raise StageFailure("resolve", error) from None
     if (w.service / "releases" / sha / "RELEASE.json").is_file():
         say(f"release {sha[:12]} is built")
         return sha
@@ -3483,7 +3673,7 @@ def worker_follow(w: WorkerHost) -> None:
         mirror_head = None
         pinned = (read_json(w.installed, {}) or {}).get("pinned")
         if pinned and pinned == current and target != current:
-            w.set_update(state="pinned", target=target, drain=False, reason=f"the operator switched to {current[:12]} (worker-host switch); "
+            w.set_update(state="pinned", target=target, drain=False, pinned=current, reason=f"the operator switched to {current[:12]} (worker-host switch); "
                          f"worker-host update follows the coordinator again")
             return say(f"pinned at {current[:12]} by worker-host switch; not following {target[:12]}")
         if target == current:
@@ -3491,26 +3681,32 @@ def worker_follow(w: WorkerHost) -> None:
                 w.set_update()
             return say(f"at the coordinator's release {target[:12]}")
         if before.get("state") == "failed" and before.get("target") == target:
-            return say(f"the build of {target[:12]} failed ({before.get('reason')}); tried again at the coordinator's next release "
+            if "stage" not in before:   # an older follower's record: its text may hold a token; rewrite it
+                w.set_update(state="failed", target=target, drain=False, stage="build", error="Unknown", exit=None, reason=failure_text({}))
+                before = w.update_state()
+            return say(f"the release {target[:12]} failed ({failure_text(before)}); tried again at the coordinator's next release "
                        f"or with worker-host update")
         if not (w.service / "releases" / target / "RELEASE.json").is_file():
             w.set_update(state="building", target=target, drain=False)
             try:
                 mirror_head = build_worker_release(w, target, log=w.root / ".local" / "worker" / f"build-{target[:12]}.log")
-            except (SystemExit, subprocess.CalledProcessError, OSError) as error:
-                reason = str(error) if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}"
-                w.set_update(state="failed", target=target, drain=False, reason=reason[-500:])
-                return say(f"build failed: {reason}")
+            except (StageFailure, SystemExit, subprocess.CalledProcessError, OSError) as error:
+                failure = failure_fields("build", error)
+                w.set_update(state="failed", target=target, drain=False, **failure, reason=failure_text(failure))
+                cause = error.error if isinstance(error, StageFailure) else error
+                return say(f"{failure_text(failure)}" + (f" ({redact(str(cause))[-300:]})" if isinstance(cause, SystemExit) else ""))
             if mirror_head != target:   # a short name resolved elsewhere: never switch to what was not asked
-                w.set_update(state="failed", target=target, drain=False, reason=f"{target} resolved to {mirror_head}")
-                return
+                failure = {"stage": "resolve", "error": "Mismatch", "exit": None}
+                w.set_update(state="failed", target=target, drain=False, **failure, reason=failure_text(failure))
+                return say(f"{target} resolved to {mirror_head}")
         try:
             worker_switch(w, target, wait=0)
         except StillLive as waiting:
             return say(str(waiting))
         except SystemExit as error:
-            w.set_update(state="failed", target=target, drain=False, reason=f"switch: {error}"[-500:])
-            raise
+            failure = failure_fields("switch", error)
+            w.set_update(state="failed", target=target, drain=False, **failure, reason=failure_text(failure))
+            raise SystemExit(redact(str(error))) from None
 
 
 def cmd_worker_host(args) -> None:
@@ -3619,7 +3815,7 @@ def main() -> None:
     add("import-sources", cmd_import_sources, "push the bundles of <root>/bundles/manifest.json to this Gitea")
     add("export-sources", cmd_export_sources, "bundle Gitea's current main of every manifest source")
     add("area-init", cmd_area_init, "write the operating area's configuration from this installation's inputs")
-    projects = add("bootstrap-projects", cmd_bootstrap_projects, "summon the projects of a summonplan (wfe summon apply)")
+    projects = add("bootstrap-projects", cmd_bootstrap_projects, "summon the projects of a summonplan (agdev core summon apply)")
     projects.add_argument("--plan", help="a summonplan file to put in the catalog and apply; default: the plan catalog.json names, or with none the core's install/bootstrap/summonplan.yaml (the summoner)")
     projects.add_argument("--dry-run", action="store_true", help="show what apply would change, change nothing")
     build = add("release-build", cmd_release_build, "build and check a release of a core revision")
@@ -3653,21 +3849,22 @@ def main() -> None:
     rd = add("render", cmd_render, "write what the inputs make (settings, units, summary) under --out; nothing live changes")
     rd.add_argument("--out", required=True, help="a new folder")
     add("area-skeleton", cmd_area_skeleton, "folders and an empty registry for a successor that adopts (instead of area-init)")
-    add("placement", cmd_placement, "apply [projects] root: where new and obtained workspaces go (existing ones move with wfe workspace relocate)")
+    add("placement", cmd_placement, "apply [projects] root: where new and obtained workspaces go (existing ones move with agdev core workspace relocate)")
     add("remote", cmd_remote, "the forced command of remote operation: a JSON request on stdin (install/agdev-remote is the client)")
     access = add("remote-access", cmd_remote_access, "let one public key operate this installation through `remote` only")
     access.add_argument("--key-file", required=True)
     target = add("target", cmd_target, "prepare runs here to operate the installation in [targets.<name>] (key, verified host key)")
     target.add_argument("name")
-    wk = add("worker", cmd_worker, "the coordinator's remote workers: add | join | list | remove (docs/install.md, Workers)")
-    wk.add_argument("action", choices=["add", "join", "list", "remove"])
+    wk = add("worker", cmd_worker, "the coordinator's remote workers: add | join | list | remove | rotate-gitea (docs/install.md, Workers)")
+    wk.add_argument("action", choices=["add", "join", "list", "remove", "rotate-gitea"])
     wk.add_argument("id", nargs="?")
     wk.add_argument("--label", help="add: what people read for it")
     wk.add_argument("--lanes", help="add: extra lanes, comma-separated (workers.md, Lanes)")
     wk.add_argument("--gitea-token-file", help="add: an existing Gitea token for it instead of making one")
     wk.add_argument("--replace", action="store_true", help="add: new tokens for an existing worker")
     wk.add_argument("--force", action="store_true", help="remove: even with queued jobs for it")
-    wk.add_argument("--out", help="add, join: where to write the join file (default <area>/workers/<id>.join.json)")
+    wk.add_argument("--source-host", help="join, rotate-gitea: the host name the worker reaches the source and Gitea by (\"\" clears it)")
+    wk.add_argument("--out", help="add, join, rotate-gitea: where to write the join file (default <area>/workers/<id>.join.json)")
     wh = add("worker-host", None, "on a worker host, as its user, without --config: install | update | switch | follow | status | uninstall")
     wh.set_defaults(func=None, host=True)
     wh.add_argument("action", choices=["install", "update", "switch", "follow", "status", "agents", "uninstall"])

@@ -1,7 +1,7 @@
 # Shared storage: one agshare for a parent and its children
 
-`agshare` holds message files and published run outputs ([shares.md](../workflow_editor/docs/shares.md),
-[message-files.md](../workflow_editor/docs/message-files.md)). Installations that work together use the
+`agshare` holds message files and run outputs published before agdev_core_redesign p11 (new deliveries go to curator; [shares.md](../core/docs/shares.md),
+[message-files.md](../core/docs/message-files.md)). Installations that work together use the
 **same** bytes: a parent that exports a folder over NFS, and children that mount that export. Workspaces,
 repositories, databases, credentials and caches stay local; only the share is common.
 

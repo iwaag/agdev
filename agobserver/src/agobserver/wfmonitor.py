@@ -2,7 +2,7 @@
 
 observer p3 (`docs/workflow.md`). Every look:
 
-1. **Observe.** `wfe observe --json` (WFE's read-only observation), plus the
+1. **Observe.** `agdev core observe --json` (WFE's read-only observation), plus the
    runs of open incidents by name, so a run that settled is still verified.
    A failed or unreadable observation concludes nothing about any run.
 2. **Classify** (`wfclassify`): mechanical facts in code. Respected holds,
@@ -70,7 +70,12 @@ class Settings:
         data = tomllib.loads(path.read_text()) if path.exists() else {}
         wfe = data.get("wfe")
         if not wfe:
-            raise SystemExit(f"{path} needs `wfe = [...]`: the argv of the wfe launcher")
+            raise SystemExit(f"{path} needs `wfe = [...]`: the argv of agdev's built-in commands (e.g. [\"<area>/bin/agdev\", \"core\"])")
+        # agdev_core_redesign p4: [policy] api names this installation's service; a malformed one stops here
+        # rather than reading another port.
+        api = (data.get("policy") or {}).get("api")
+        if api is not None and policy_api_problem(api):
+            raise SystemExit(f"{path}: [policy] api {api!r} {policy_api_problem(api)}; nothing was started")
         return Settings(wfe=list(wfe) if isinstance(wfe, list) else [str(wfe)], channel=str(data.get("channel") or "observer"),
                         interval=float(data.get("interval_seconds") or 60), enabled=bool(data.get("enabled", True)),
                         timing={k: float(v) for k, v in (data.get("timing") or {}).items()}, recovery=dict(data.get("recovery") or {}),
@@ -87,8 +92,25 @@ class Settings:
         return ((str(wf),) if wf else ()) + tuple(exempt)
 
 
+def policy_api_problem(api: Any) -> str | None:
+    """Why `[policy] api` is not a service base URL (http(s)://host[:port], no credentials, query or fragment), or None."""
+    from urllib.parse import urlsplit
+    if not isinstance(api, str) or not api:
+        return "must be a URL such as http://127.0.0.1:8098"
+    try:
+        u = urlsplit(api)
+        u.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        return "is not a URL"
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return "must be an http(s) URL with a host"
+    if u.username or u.password or u.query or u.fragment:
+        return "must not hold credentials, a query or a fragment"
+    return None
+
+
 def recovery_from_roles(doc: dict, base: dict[str, Any]) -> dict[str, Any]:
-    """[recovery] from an `ag.roles.v1` document (workflow_editor docs/summon.md): the recovery role's
+    """[recovery] from an `ag.roles.v1` document (core docs/summon.md): the recovery role's
     workflow and workspace, the coordination role's workflow exempt; off when the role is not filled.
     Other keys of `base` (timeouts, requester) are kept."""
     keep = {k: v for k, v in (base or {}).items() if k not in ("enabled", "workflow", "workspace", "exempt")}
@@ -128,15 +150,15 @@ def wfe_observe(cmd: list[str], runs: list[str] | None = None, timeout: float = 
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except Exception as error:  # noqa: BLE001
-        return None, f"wfe observe could not run: {error}"
+        return None, f"agdev core observe could not run: {error}"
     if proc.returncode != 0:
-        return None, f"wfe observe exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:400]}"
+        return None, f"agdev core observe exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:400]}"
     try:
         doc = json.loads(proc.stdout)
     except json.JSONDecodeError as error:
-        return None, f"wfe observe printed no JSON: {error}"
+        return None, f"agdev core observe printed no JSON: {error}"
     if doc.get("schema") != wc.SCHEMA:
-        return None, f"wfe observe answered schema {doc.get('schema')!r}, not {wc.SCHEMA}"
+        return None, f"agdev core observe answered schema {doc.get('schema')!r}, not {wc.SCHEMA}"
     snap = doc.get("snapshot") or {}
     age = snap.get("ageSeconds")
     if whole and isinstance(age, (int, float)) and age > STALE_SECONDS:
@@ -215,8 +237,14 @@ class WorkflowMonitor:
         # situation_aware_workflow p3 (docs/workflow.md *Review policy findings*): off with `[policy] enabled = false`.
         self.policy = None
         if settings.policy.get("enabled", True) and observe is None:
-            from .wfpolicy import PolicyWatch, default_api
-            self.policy = PolicyWatch(settings.policy, str(settings.policy.get("api") or default_api(settings.wfe)), log=log)
+            from .wfpolicy import PolicyWatch
+            api = settings.policy.get("api")
+            if api:
+                log(f"policy: reads {api} ([policy] api)")
+                self.policy = PolicyWatch(settings.policy, str(api), log=log)
+            else:
+                # agdev_core_redesign p6: no port is guessed; the installer writes [policy] api.
+                log("policy: off — workflow.toml has no [policy] api; `agdevctl services-config` writes it (or set [policy] enabled = false)")
         # failure_farming p3: failure records filed for what the owners are told (wffile.py).
         from agobserver.wffile import Filer
         self.filer = Filer(settings.wfe, store, log, clock)
@@ -233,6 +261,11 @@ class WorkflowMonitor:
 
     def tell_owners(self, iid: str, text: str, tag: str) -> None:
         self.store.enqueue(kind="dm", text=text, marker=f"obs {iid} {tag}", incident=iid, now=self.clock())
+
+    def ask_person(self, iid: str, tag: str, body: dict) -> None:
+        """ensure_notification p3: register an action only the person can take as their request in WFE (once per marker,
+        through the outbox: kept while WFE does not answer, replayed by its receipt)."""
+        self.store.enqueue(kind="person-request", text=json.dumps({**body, "by": body.get("by") or "observer"}), marker=f"obs {iid} {tag} request", incident=iid, now=self.clock())
 
     # ---- one look -------------------------------------------------------------------
 
@@ -408,7 +441,7 @@ class WorkflowMonitor:
             lines.append(f"- {f.workspace} {f.ref}" + (" — WFE continued it once after the login check passed and its session lost the login again: it stays with you" if once else "") + (f" (its parent {str(parent.get('delegation')).rsplit('/', 1)[0]} is woken: needs-person)" if parent.get("kind") == "delegation" else ""))
         lines.append("")
         lines.append("Nothing else is needed: WFE continues these runs once the node's login check passes. "
-                     f"Without waiting for the check, run the recover command each run shows (`wfe run show <run>`), e.g. `{ho0.get('then')}`." if ho0.get("then") else "WFE continues these runs once the node's login check passes.")
+                     f"Without waiting for the check, run the recover command each run shows (`agdev core run show <run>`), e.g. `{ho0.get('then')}`." if ho0.get("then") else "WFE continues these runs once the node's login check passes.")
         record = ""
         for f, run, ho in held:
             ident = run.get("identity") or {}
@@ -575,7 +608,7 @@ class WorkflowMonitor:
             lines.append(f"Not sent to recovery: {why}.")
         if f.affected:
             lines.append(f"Affected runs: {', '.join(f.affected)}")
-        lines.append(ACTIONS.get(f.condition, ACTIONS.get(f.family or "", "Look at the run: `wfe run show <run> --workspace <ws>` and `wfe exec status <run>`.")))
+        lines.append(ACTIONS.get(f.condition, ACTIONS.get(f.family or "", "Look at the run: `agdev core run show <run> --workspace <ws>` and `agdev core exec status <run>`.")))
         if f.ref and (f.condition == "unowned-stop" or f.kind == "repeated") and not self.told(f"obs {iid} escalated"):
             run = next((r for r in self.last_doc.get("runs") or [] if r["identity"].get("uid") == f.uid), None) or {}
             project, workflow = str((run.get("identity") or {}).get("project") or f.workspace), f.ref.split("/")[0]
@@ -768,12 +801,12 @@ class WorkflowMonitor:
 
 ACTIONS = {
     "executor": "The executor runs as launchd `com.agdev.agautolab-wfexec`; its log is `agautolab/.local/out/wfexec.log`. Restarting it ends lost attempts as `unknown` (they are then recovered as interruptions).",
-    "queue": "The executor reports but cannot start this job: `wfe exec status <run> --workspace <ws>` shows the job and its note (why). A blocked job is tried again every minute and starts by itself once the cause is repaired; a context source that cannot be read is repaired where it lives (the project's `main` for project.yaml and guides, `wfe context` for local blocks).",
+    "queue": "The executor reports but cannot start this job: `agdev core exec status <run> --workspace <ws>` shows the job and its note (why). A blocked job is tried again every minute and starts by itself once the cause is repaired; a context source that cannot be read is repaired where it lives (the project's `main` for project.yaml and guides, `agdev core context` for local blocks).",
     "wait": "The run waits on an external result past the deadline it declared: look at the awaited result, then answer, resume or cancel the run.",
-    "observation": "The run's record cannot be read: `wfe runs index --workspace <ws>` and `wfe run check <run>`.",
-    "attempt": "`wfe exec status <run> --workspace <ws>` shows the attempt, its process and its log; a stop request is `wfe run stop <run> --by <name>`.",
-    "unowned-stop": "The run's record and history: `wfe run show <run> --workspace <ws> --history`. Nothing will move it until someone adjusts, resumes or cancels it.",
-    "coordination": "Execution coordination is the coordination role's (`wfe coordinate view`, `wfe coordinate decisions`); `wfe coordinate wake` opens a turn now, `wfe coordinate start <run> --by <name> --reason …` admits a job by hand, and the coordination runs' records are in the project that fills the role (the area's roles.json).",
+    "observation": "The run's record cannot be read: `agdev core runs index --workspace <ws>` and `agdev core run check <run>`.",
+    "attempt": "`agdev core exec status <run> --workspace <ws>` shows the attempt, its process and its log; a stop request is `agdev core run stop <run> --by <name>`.",
+    "unowned-stop": "The run's record and history: `agdev core run show <run> --workspace <ws> --history`. Nothing will move it until someone adjusts, resumes or cancels it.",
+    "coordination": "Execution coordination is the coordination role's (`agdev core coordinate view`, `agdev core coordinate decisions`); `agdev core coordinate wake` opens a turn now, `agdev core coordinate start <run> --by <name> --reason …` admits a job by hand, and the coordination runs' records are in the project that fills the role (the area's roles.json).",
 }
 
 
@@ -823,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(args.state / "workflow" / "observer.sqlite")
     from .alerting import tool
 
-    poster = Poster(store, alerts=tool, log=log, local_channel=settings.channel)
+    poster = Poster(store, alerts=tool, log=log, local_channel=settings.channel, wfe=settings.wfe)
     log(f"owner notices: {'the alert sender' if tool() is not None else 'NO ROUTE (no alert sender configured)'}; incident notes: kept in the store")
     judge = None
     if settings.judge:

@@ -1,7 +1,7 @@
 """Failure records filed by Observer (failure_farming p3, docs/workflow.md *Failure records*).
 
 When Observer tells the owners something recovery could not close (a hand-off, an unowned stop, a cause
-repeated after recoveries), it files the case as a failure record in the catalog (`wfe challenge`). The
+repeated after recoveries), it files the case as a failure record in the catalog (`agdev core challenge`). The
 record is found by a **signature** that the record lists (`signatures:`):
 
 - a match adds `occurrences/<YYYY-MM-DD>-<run>.md`, and a resolved record is reopened ("occurred again");

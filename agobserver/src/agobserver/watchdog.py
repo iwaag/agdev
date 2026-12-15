@@ -7,7 +7,7 @@ a monitor cannot be the alarm for its own stop, and neither can the
 executor whose heartbeat it reports.
 
 Every 30 s it reads Observer's `workflow-health.json` (`agobserver.workflow-
-health.v1`) and the executor's heartbeat through `wfe exec status` (not
+health.v1`) and the executor's heartbeat through `agdev core exec status` (not
 through Observer), and evaluates two components:
 
 | Component | State | Meaning |
@@ -18,7 +18,7 @@ through Observer), and evaluates two components:
 | | `missing` | no health record: never ran here, or it is gone |
 | | `stopped` | no look completed for 3 × interval + 60 s (and whether its process lives) |
 | | `stalled` | a look in progress for that long |
-| | `unable_to_observe` | `wfe observe` has failed, or answered a snapshot older than 120 s, for 300 s: nothing is concluded meanwhile |
+| | `unable_to_observe` | `agdev core observe` has failed, or answered a snapshot older than 120 s, for 300 s: nothing is concluded meanwhile |
 | | `judgment_stalled` | one local-model judgment running for twice its timeout |
 | | `degraded` | recovery backlog: a recovery request untaken for 2 h, posts unsent for 15 min, judgments waiting 3 × their timeout |
 | executor | `available` / `down` / `unknown` | its heartbeat younger than 180 s / older / unreadable |
@@ -130,7 +130,7 @@ def evaluate_observer(health: dict | None, now: float, started: float | None = N
     if source.get("state") == "failed":
         failed = _age(now, source.get("failed_since")) or 0.0
         if failed > SOURCE_FAILED_SECONDS:
-            return {"state": "unable_to_observe", "since": source.get("failed_since"), "reason": f"wfe observe has failed for {_span(failed)} ({source.get('reason')}); nothing is concluded about any run meanwhile"}
+            return {"state": "unable_to_observe", "since": source.get("failed_since"), "reason": f"agdev core observe has failed for {_span(failed)} ({source.get('reason')}); nothing is concluded about any run meanwhile"}
     judgment = health.get("judgment") or {}
     timeout = float(judgment.get("timeout_seconds") or 150)
     running = judgment.get("running") or {}

@@ -1,0 +1,25 @@
+{
+  "name": "agdev-core",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "agdev": "cli/agdev.ts"
+  },
+  "scripts": {
+    "check": "tsc",
+    "seed": "node scripts/seed.ts",
+    "service": "node server/main.ts --registry ../.local/wfe-fixture/registry.json",
+    "agdev": "node cli/agdev.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "~6.0.2"
+  }
+}

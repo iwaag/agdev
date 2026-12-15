@@ -43,9 +43,9 @@ name = "agdev-example"
 # [display.parent]                  # another agdev this one was made from; omit when there is none
 # name = "agdev-parent"
 # url = "http://parent.example.local:8082/wfe/"
-# [display.boast_links.<project>]   # destinations a project's Boast page reaches by name (workflow_editor/docs/boast.md)
+# [display.boast_links.<project>]   # destinations a project's Boast page reaches by name (core/docs/boast.md)
 # workflow-editor = "http://child.example.local:8082/wfe/"
-# [[display.catalog_links]]         # a page of your own, linked from the Catalog page (workflow_editor/docs/site.md); none by default
+# [[display.catalog_links]]         # a page of your own, linked from the Catalog page (core/docs/site.md); none by default
 # name = "My view"
 # url = "local-views/my-view/index.html"   # below WFE's route (files in <area>/local-views/my-view/), or an http(s) URL
 

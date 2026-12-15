@@ -1,4 +1,4 @@
-# The core's one reference to a project (workflow_editor/docs/summon.md, "Bootstrap").
+# The core's one reference to a project (core/docs/summon.md, "Bootstrap").
 # `agdevctl bootstrap-projects` without --plan, on an installation whose catalog.json names no plan yet,
 # writes this plan under the installation's slug and applies it: the summoner arrives, by URL and
 # exact commit, and fills no role. Everything else an installation has comes from a person's

@@ -8,7 +8,7 @@ one layer for it.
 One installation, the **coordinator**, owns the catalog, the run records and
 the decisions. **Workers** lend it processes, disk and hardware: they claim the
 coordinator's jobs, run agents in copies on their own disk and report back
-([workers.md](../workflow_editor/docs/workers.md)).
+([workers.md](../core/docs/workers.md)).
 
 - A worker has no projects, catalog, conversations or acceptance of its own.
 - A worker does not work while it cannot reach its coordinator: its running
@@ -16,7 +16,7 @@ coordinator's jobs, run agents in copies on their own disk and report back
   elsewhere.
 - A worker also keeps the coordinator's projects' **services** running: programs a project declares in its
   `project.yaml`, run from its default branch and outliving every run
-  ([services.md](../workflow_editor/docs/services.md)). A project's page shows the node its runs are performed
+  ([services.md](../core/docs/services.md)). A project's page shows the node its runs are performed
   on and its services; Home can list the projects by node.
 - A worker is light: one executor service and a release of agdev's code, no
   Gitea, web origin, Observer or lifecycle service. `agdevctl worker …`
@@ -26,8 +26,8 @@ coordinator's jobs, run agents in copies on their own disk and report back
 
 An **installation** has its own identity, stores, catalog and acceptance.
 Installations are linked by messages: delegation between them
-([peers.md](../workflow_editor/docs/peers.md)) and the cluster directory
-([cluster.md](../workflow_editor/docs/cluster.md)). They may differ in style
+([peers.md](../core/docs/peers.md)) and the cluster directory
+([cluster.md](../core/docs/cluster.md)). They may differ in style
 and purpose, belong to different owners, and keep working alone when the
 others are gone.
 
@@ -64,7 +64,7 @@ An installation whose work is the coordinator's becomes a worker in four steps
    with every branch, its run records and the conversations that made it,
    and names the future worker as its `execution.node` when it needs that
    host's hardware. One run there proves the move.
-3. **Retire and keep.** Remove the installation as a peer (`wfe peer unlink
+3. **Retire and keep.** Remove the installation as a peer (`agdev core peer unlink
    --remove`; the directory drops it), and whatever pointed at it (watch
    checks, link settings, examples); stop and disable its services and
    containers with no restart, and keep its root and volumes until the owner
@@ -99,7 +99,7 @@ Tried with the coordinator's services stopped for five minutes, twice, with
 attempts open on two workers:
 
 - **Continues:** the agents, in their own copies.
-- **Fails at once, with the reason:** each forwarded `wfe` command ("the
+- **Fails at once, with the reason:** each forwarded `agdev core` command ("the
   coordinator … cannot be reached"); an agent told to go on goes on.
 - **Waits:** heartbeats, log shipping, end reports, checkpoints and claims;
   the executor retries with a growing wait and says a repeated failure once a
@@ -116,18 +116,18 @@ A second installation of the same owner takes one of two forms:
 
 | Form | Its catalog | What it takes from the other | Fits |
 | --- | --- | --- | --- |
-| **Standalone** | its own, for everything: braindumps, plan, node templates, shared workflows, manifests and their acceptance | **imports** on request: braindumps (`wfe catalog braindump import`), workflows and templates (`wfe summon … --from <url> --whole`), support projects at exact commits (its plan). One direction, pinned to a commit, recorded with its source, the copy its own; nothing follows the source afterwards | an installation driven by its own agents: a test bed, the disposable child, one that must keep working alone |
+| **Standalone** | its own, for everything: braindumps, plan, node templates, shared workflows, manifests and their acceptance | **imports** on request: braindumps (`agdev core catalog braindump import`), workflows and templates (`agdev core summon … --from <url> --whole`), support projects at exact commits (its plan). One direction, pinned to a commit, recorded with its source, the copy its own; nothing follows the source afterwards | an installation driven by its own agents: a test bed, the disposable child, one that must keep working alone |
 | **Member** | its own holds the plan only; braindumps, templates and shared workflows are the parent's, read-only (`cluster`, `"nodes": "cluster"`) | everything, live: the parent's catalog is read every minute | kept as it is, not extended; used by no installation since p5 |
 
 A member cannot write what it needs: a braindump, a template, a manifest acceptance all have to be made on
 the parent, by the parent's people and agents. That is why agdev-B, the child, is standalone
-([mycatalog.md](../workflow_editor/docs/mycatalog.md#importing-from-your-own-catalog-double_layer_network-p5)).
+([mycatalog.md](../core/docs/mycatalog.md#importing-from-your-own-catalog-double_layer_network-p5)).
 Either form keeps the parent's management (`observe`, `update`) and the delegation the peers agree on.
 
 A second installation is the **same owner's**: its Gitea owner is the parent's (`developer`, name, full name and
 e-mail), not an account of its own (update_from_parent p1). Its catalog and projects are its own, but the
 knowledge repositories it shares with the parent are **followed copies** whose home is the parent
-([summon.md](../workflow_editor/docs/summon.md), *Follow*): they move forward by themselves when the parent's do,
+([summon.md](../core/docs/summon.md), *Follow*): they move forward by themselves when the parent's do,
 and what a run on the child integrates into them is written to the parent's Gitea. There is no restriction on
 what the child may write there; it writes with the owner's own token.
 
@@ -135,7 +135,7 @@ The **system projects** both hold (ponderer, signaller, curator, warden, aghango
 (update_from_parent p2): each keeps its own `main` with its own runs (run ids carry the installation,
 `run-b-…`), and the parent's `main` is merged into it by itself when the merge is clean; a conflict changes nothing
 and reaches the owner as an alert (the child takes the parent's `[alerts]` route). What the child changes in such a
-project goes to the parent only by an act, `wfe summon follow <repository> --give`. Nothing is carried by hand.
+project goes to the parent only by an act, `agdev core summon follow <repository> --give`. Nothing is carried by hand.
 
 ## The disposable child
 
@@ -178,9 +178,9 @@ named it and which nodes there are.
 A cluster of another owner and style links to this one through the
 installation layer only; nothing of the execution layer crosses (workers serve
 one coordinator, in one cluster). What it needs, from the link's contract
-([peers.md](../workflow_editor/docs/peers.md),
-[management.md](../workflow_editor/docs/management.md),
-[cluster.md](../workflow_editor/docs/cluster.md)):
+([peers.md](../core/docs/peers.md),
+[management.md](../core/docs/management.md),
+[cluster.md](../core/docs/cluster.md)):
 
 - **An installation of its own** with an instance id, reachable over HTTP at
   its WFE API, and agdev's link (`peer/2` over HTTP) in its release.
@@ -199,5 +199,5 @@ one coordinator, in one cluster). What it needs, from the link's contract
   advertisement to see what it offers.
 
 The result of a delegated request comes back as a commit and a manifest that
-the asking side can verify (`wfe delegate verify`), so trust in the other
+the asking side can verify (`agdev core delegate verify`), so trust in the other
 cluster's work rests on what it published, not on access to it.

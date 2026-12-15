@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds and installs the workflow editor service and its `wfe`
-# launcher from agdev's own source (workflow_editor/, p4/ex1). The editor
+# Builds and installs the workflow editor service and its `agdev`
+# launcher from agdev's own source (core/, formerly workflow_editor/; p4/ex1). The editor
 # is a system component of agdev: a release is built from one agdev
 # commit and nothing is fetched from any managed project.
 #
@@ -14,7 +14,7 @@
 # <area> is the operating area (an installation's data/area): its registry.json is the
 # catalog, and it holds the installed system code beside the workspaces:
 #
-#   <area>/service/releases/<core commit>/   workflow_editor/ at that commit, type-checked, RELEASE.json;
+#   <area>/service/releases/<core commit>/   core/ at that commit, type-checked, RELEASE.json;
 #                                            system/ with the executor, Observer and install resources of the same commit
 #
 # A release has no browser build (purify_agdev p2): the service is the API, run from TypeScript
@@ -22,19 +22,20 @@
 # deployed by that project to <area>/editor-page/; an installation's own static pages are
 # deployed to <area>/local-views/<view>/ by their owner. The web origin serves both.
 #   <area>/service/current -> releases/<commit>    what the service (launchd) and the launcher run
-#   <area>/bin/wfe                                 the launcher (autolab's executor and its agents use it)
+#   <area>/bin/agdev                               the launcher: entry cli/agdev.ts (agdev core <command>); the
+#                                                  executor, Observer and administration call it (p4, p5)
 #   <area>/authoring/AGENTS.md, CLAUDE.md          the authoring entry for an IDE agent (p13), refreshed on activation
 #
 # The service and the launcher both run service/current, so one symlink switch
 # moves them together. Activation
 # refuses while an execution attempt is open (the CLI is not replaced under a
 # live attempt), restarts com.agdev.wfe-service, and then requires both the
-# service (GET api/version) and the launcher (wfe version) to report the new
+# service (GET api/version) and the launcher (agdev core version) to report the new
 # commit. If either does not within the timeout, activation fails and reports
 # the selected release for inspection; it never restores an older release.
 #
 # A worker's release (double_layer_network p1, docs/install.md *Workers*): WFE_RELEASE_KIND=worker
-# builds into <worker root>/service/releases/<commit>/ what a remote worker runs: workflow_editor/
+# builds into <worker root>/service/releases/<commit>/ what a remote worker runs: core/
 # with its runtime dependencies only (no type check) and system/ with the executor
 # and the install resources; no Observer. Its <area> is the worker's root (no registry.json).
 #
@@ -72,15 +73,18 @@ resolve_commit() { git -C "$REPO" rev-parse --verify "${1:-HEAD}^{commit}"; }
 build() {
   SHA=$(resolve_commit "${1:-HEAD}")
   REL="$SERVICE/releases/$SHA"
-  if [ "$(git -C "$REPO" rev-parse --is-bare-repository)" = "false" ] && [ -n "$(git -C "$REPO" status --porcelain -- workflow_editor)" ]; then
-    echo "note: workflow_editor/ has uncommitted changes; the release is built from commit $SHA, not the working tree"
+  # The package (agdev_core_redesign p7: core/, formerly workflow_editor/). A commit is built by its own copy of
+  # this script, so an older commit is built by the older script that knows its layout.
+  PKG=core
+  if [ "$(git -C "$REPO" rev-parse --is-bare-repository)" = "false" ] && [ -n "$(git -C "$REPO" status --porcelain -- "$PKG")" ]; then
+    echo "note: $PKG/ has uncommitted changes; the release is built from commit $SHA, not the working tree"
   fi
-  git -C "$REPO" cat-file -e "$SHA:workflow_editor/package.json" 2>/dev/null || { echo "commit $SHA has no workflow_editor/" >&2; exit 1; }
+  git -C "$REPO" cat-file -e "$SHA:$PKG/package.json" 2>/dev/null || { echo "commit $SHA has no $PKG/package.json" >&2; exit 1; }
   if [ -f "$REL/RELEASE.json" ]; then echo "release $SHA exists (built before)"; return 0; fi
   rm -rf "$REL.tmp" && mkdir -p "$REL.tmp"
-  git -C "$REPO" archive "$SHA" workflow_editor | tar -x -C "$REL.tmp" --strip-components 1
+  git -C "$REPO" archive "$SHA" "$PKG" | tar -x -C "$REL.tmp" --strip-components 1
   if [ "$KIND" = worker ]; then
-    # The worker runs the CLI only (cli/wfe.ts on Node's type stripping): runtime dependencies, no web build.
+    # The worker runs the CLI only (cli/agdev.ts and cli/core.ts on Node's type stripping): runtime dependencies, no web build.
     ( cd "$REL.tmp" && npm ci --omit=dev --no-audit --no-fund ) || { echo "build failed; nothing in use changed ($REL.tmp kept for inspection)" >&2; exit 1; }
   else
     # The coordinator's release: its dependencies (TypeScript among them) and the core's type check as the gate.
@@ -95,7 +99,7 @@ build() {
   src=${AGDEV_SOURCE:-$(git -C "$REPO" config --get remote.origin.url 2>/dev/null || true)}
   case "$src" in http://*@*|https://*@*) src= ;; http://*|https://*) ;; *) src= ;; esac
   # RELEASE.json last: its presence is what makes this a built release.
-  printf '{"agdevworld": "%s", "kind": "%s", "tree": "%s", "built": "%s", "pyagag": "%s", "runtime": "%s", "source": "%s", "tests": "none"}\n' "$SHA" "$KIND" "$(git -C "$REPO" rev-parse "$SHA:workflow_editor")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pyagag" "${AGDEV_RUNTIME:-}" "$src" > "$REL/RELEASE.json.new"
+  printf '{"agdevworld": "%s", "kind": "%s", "tree": "%s", "built": "%s", "pyagag": "%s", "runtime": "%s", "source": "%s", "tests": "none"}\n' "$SHA" "$KIND" "$(git -C "$REPO" rev-parse "$SHA:$PKG")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$pyagag" "${AGDEV_RUNTIME:-}" "$src" > "$REL/RELEASE.json.new"
   mv "$REL/RELEASE.json.new" "$REL/RELEASE.json"
   echo "built: releases/$SHA"
 }
@@ -130,28 +134,36 @@ open_attempts() {
 write_launcher() {
   mkdir -p "$AREA/bin"
   NODE=$(command -v node)
-  cat > "$AREA/bin/wfe.new" <<SH
+  # agdev_core_redesign p6: the old bin/wfe is no longer written. One this script wrote (its header names it and
+  # it runs cli/wfe.ts) is removed; any other file at that path is left alone.
+  if [ -f "$AREA/bin/wfe" ] && grep -q "Written by agdev scripts/wfe-release.sh" "$AREA/bin/wfe" && grep -q "cli/wfe.ts" "$AREA/bin/wfe"; then
+    rm -f "$AREA/bin/wfe" && echo "removed $AREA/bin/wfe (the old launcher; use $AREA/bin/agdev core)"
+  fi
+  # agdev (agdev_core_redesign p1): the same pins with the release's cli/agdev.ts.
+  # A switch back to a release without that entry runs the older script, which
+  # leaves this file as it is; the launcher then says so instead of failing in Node.
+  cat > "$AREA/bin/agdev.new" <<SH
 #!/bin/sh
-# wfe of the installed release (service/current), pinned to this area's registry
-# and to the port its service listens on (so wfe status finds it).
+# agdev of the installed release (service/current), pinned to this area's registry
+# and to the port its service listens on. Built-ins: agdev core <command>.
 # Written by agdev scripts/wfe-release.sh; the service runs the same release.
-# Compiled code is reused across calls (Node's compile cache, per uid and file content);
-# an unusable directory only means normal compilation.
 NODE_COMPILE_CACHE="\${NODE_COMPILE_CACHE:-$AREA/.local/node-compile-cache}"; export NODE_COMPILE_CACHE
-WFE_REGISTRY="$AREA/registry.json" WFE_PORT="${URL##*:}" exec "$NODE" "$SERVICE/current/cli/wfe.ts" "\$@"
+[ -f "$SERVICE/current/cli/agdev.ts" ] || { echo "agdev: the selected release (\$(readlink "$SERVICE/current")) has no agdev entry; select a release from agdev_core_redesign p1 on" >&2; exit 127; }
+WFE_REGISTRY="$AREA/registry.json" WFE_PORT="${URL##*:}" exec "$NODE" "$SERVICE/current/cli/agdev.ts" "\$@"
 SH
-  chmod +x "$AREA/bin/wfe.new" && mv -f "$AREA/bin/wfe.new" "$AREA/bin/wfe"
+  chmod +x "$AREA/bin/agdev.new" && mv -f "$AREA/bin/agdev.new" "$AREA/bin/agdev"
   for tool in agdev-update agdev-remote agdev-cred; do
     if [ -f "$SERVICE/current/system/install/$tool" ]; then ln -sfn "$SERVICE/current/system/install/$tool" "$AREA/bin/$tool"; fi
   done
 }
 
-# The area's authoring entry (workflow_editor p13): <area>/authoring/AGENTS.md
+# The area's authoring entry (workflow_editor p13; now core/templates): <area>/authoring/AGENTS.md
 # and CLAUDE.md from the release's template, with the published editor URL
 # (present.json answerBase, else the service URL). Never above the workspaces.
 write_authoring() {
   pub=$(node -e 'try{const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(c.answerBase||"")}catch{console.log("")}' "$AREA/present.json")
-  WFE_REGISTRY="$AREA/registry.json" node "$SERVICE/current/cli/wfe.ts" setup "$AREA" --installed-url "${pub:-$URL/}" || echo "note: the authoring entry was not refreshed" >&2
+  # agdev_core_redesign p5: through the installed launcher (its pins), not a direct cli/*.ts call.
+  "$AREA/bin/agdev" core setup "$AREA" --installed-url "${pub:-$URL/}" || echo "note: the authoring entry was not refreshed (agdev core setup failed)" >&2
 }
 
 # An atomic replacement of the link: GNU mv -T, BSD mv -h.
@@ -165,15 +177,32 @@ restart() {
   fi
 }
 
-# healthy <sha>: the service and launcher both report the selected release.
+release_of() { node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).release?.agdevworld??"")}catch{console.log("")}})'; }
+
+# core_version: CORE_RELEASE (the release `agdev core version --json` names) and CORE_WHY (what it said, for a
+# diagnostic). A missing launcher or a failing command is told as such, never read as an empty answer of another.
+core_version() {
+  CORE_RELEASE=""
+  if [ ! -x "$AREA/bin/agdev" ]; then CORE_WHY="no launcher at $AREA/bin/agdev"; return 1; fi
+  if CORE_OUT=$("$AREA/bin/agdev" core version --json 2>&1); then
+    CORE_RELEASE=$(printf '%s' "$CORE_OUT" | release_of)
+    CORE_WHY="agdev core version names ${CORE_RELEASE:-no release}"
+  else
+    CORE_WHY="agdev core version --json failed ($?): $(printf '%s' "$CORE_OUT" | tail -c 300)"
+    return 1
+  fi
+}
+
+# healthy <sha>: the service and `agdev core` (agdev_core_redesign p5) report the selected release.
 healthy() {
   i=0
   while [ "$i" -lt "$HEALTH" ]; do
-    svc=$(curl -sf "$URL/api/version" 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).release?.agdevworld??"")}catch{console.log("")}})' || true)
-    cli=$("$AREA/bin/wfe" version --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).release?.agdevworld??"")}catch{console.log("")}})' || true)
-    [ "$svc" = "$1" ] && [ "$cli" = "$1" ] && return 0
+    svc=$(curl -sf "$URL/api/version" 2>/dev/null | release_of || true)
+    core_version || true
+    [ "$svc" = "$1" ] && [ "$CORE_RELEASE" = "$1" ] && return 0
     i=$((i + 1)); sleep 1
   done
+  echo "service: ${svc:-no answer at $URL/api/version}; $CORE_WHY" >&2
   return 1
 }
 
@@ -189,7 +218,7 @@ activate() {
   echo "current: releases/$SHA (was: ${CURRENT:-none})"
   restart
   if healthy "$SHA"; then
-    echo "healthy: the service and bin/wfe run agdev $SHA"
+    echo "healthy: the service and agdev core run agdev $SHA"
     write_authoring
     return 0
   fi
@@ -211,7 +240,8 @@ case "$CMD" in
     echo "current:  $(readlink "$SERVICE/current" 2>/dev/null || echo none)"
     echo "releases: $(ls "$SERVICE/releases" 2>/dev/null | tr '\n' ' ')"
     echo "service:  $(curl -sf "$URL/api/version" 2>/dev/null || echo "no answer at $URL/api/version")"
-    echo "launcher: $("$AREA/bin/wfe" version --json 2>/dev/null | tr -d '\n' || echo "no launcher")"
+    if core_version; then echo "agdev:    $(printf '%s' "$CORE_OUT" | tr -d '\n')"; else echo "agdev:    $CORE_WHY"; fi
+    if [ -e "$AREA/bin/wfe" ]; then echo "wfe:      $AREA/bin/wfe exists (not written by this release)"; fi
     a=$(open_attempts); echo "open attempts: ${a:-none}" ;;
   *) usage ;;
 esac
