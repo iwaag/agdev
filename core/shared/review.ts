@@ -5,6 +5,8 @@
 // http(s) or a relative path that stays inside the presentation.
 
 export const MANIFEST_KIND = 'ag.wfe-presentation.v1'
+// fixes/stall p7: a native presentation's manifest (its launch and executable modes are part of the revision).
+export const NATIVE_MANIFEST_KIND = 'ag.wfe-presentation.native.v1'
 
 export const escapeHtml = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 

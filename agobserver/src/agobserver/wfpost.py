@@ -47,7 +47,10 @@ class Poster:
             if t is None:
                 self._retry(row, now, "failed", "no alert route is configured on this installation (agdevctl [alerts])")
                 return "failed"
-            ident = t.queue(severity="warning", event=f"observer:{row['marker']}", key=row["marker"], text=row["text"],
+            # fixes/stall p2: a delivery alert keeps the key WFE's own alert had (event delegation-delivery, key the
+            # blocking receipt, `:relay` for an outcome not told), so one blocking receipt is one alert whoever sends it.
+            event, key = ("delegation-delivery", row["marker"].split(" ", 1)[1]) if row["marker"].startswith("delegation-delivery ") else (f"observer:{row['marker']}", row["marker"])
+            ident = t.queue(severity="warning", event=event, key=key, text=row["text"],
                             evidence=f"Observer incident {row['incident']} ({self.store.path})")
             self.store.set_outbox(row["id"], state="alerted", sent=now, error=None, tries=int(row["tries"]) + 1)
             self.store.event(row["incident"], "alerted", {"outbox": row["id"], "alert": ident})

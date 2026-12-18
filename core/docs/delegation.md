@@ -244,6 +244,45 @@ delegate node targeting another installation refuses `--run-profile`
 (`run-profile-peer`) until the peer protocol can carry it; a remote worker
 of this installation can still serve the child.
 
+### Requiring the child's worker (ch-0012 p1)
+
+`agdev core delegate request <run> <delegate node> … --node <worker>` requires
+the execution node (worker) of this installation the child must be performed
+on — the same choice `agdev core request --node` makes for a plain request.
+The delegate node (the second argument) is a node of the parent's graph; the
+worker is where the child's attempts run; a run profile is which model serves
+them. The three are independent.
+
+- Checked before anything is written: an unknown worker (`node-unknown`), a
+  delegate node targeting another installation (`placement-peer`: the peer
+  contract cannot carry a scoped choice yet), and a target declared
+  `execution.copy: none` with a remote worker (`copyless-remote`) are refused.
+  A remote worker of this installation is valid.
+- Recorded on `delegation.dispatch` (`worker`) before the parent waits, shown
+  by `agdev core delegate show` (and its JSON: `delegation.worker`,
+  `childPlacement`). Delivery (immediate or by reconciliation) creates the
+  child with `executor.node` the worker, `executor.placed: request`, and
+  `input.placement {node, by, at, via: <delegation UID>}`; its initial job is
+  for that worker, so no idle capacity elsewhere can admit it.
+- A repeated dispatch with the same receipt is the recorded one only with the
+  same worker, omitted and supplied included (`placement-conflict`, before and
+  under the run's lock). A child found again by its receipt is bound only when
+  its original requirement matches (an authorized move since does not make it
+  another child); otherwise the request is refused once, durably.
+- Revalidated at delivery: a worker that left the configuration, or any other
+  placement delivery cannot honour, refuses the request (journal `refused`,
+  the delegation's `problem`) and tells the parent through an unbound
+  `answer-refused` event (receipt `delegation:<uid>:request:refused`), which
+  wakes it; no second child is made.
+- Not carried to grandchildren, a hand-back or a replacement (`--replaces`
+  gets one only when given again). Only the owner moves the child elsewhere
+  (`agdev core run assign … --amend`, [workers.md](workers.md#placement-ch-0012-p1)).
+
+A plan's delegate node and its execution worker are different: a node named
+`gpu-trials` in the parent's graph does not place the child on a GPU worker; only
+`--node` (or the target workflow's or project's `execution.node`, a
+preference) does.
+
 ## Facts kept apart
 
 | Fact | Evidence | Recorded by |
@@ -308,7 +347,7 @@ waits again after an answer or instruction is sent.
 | 2 | WFE creates the child | `run.create` (request, `entrustedBy: delegation`), start queued | `delegation.bind` with child uid and delivery receipt; state `working` | waiting | the child's agent |
 | 3 | Child asks (the forge `_plan` agreement, or any question) | `question.ask` | `delegation.event question` (wakes): id, text, `to`, plan document or presented subject by hash; continuation queued | waiting → `running` on take-up | the parent's agent |
 | 4 | Parent answers | `question.answer` (from, by, source, delegation), delivered directly; resumption queued | `delegation.answer` | `waiting` | the child's agent |
-| 5 | Answer arrives after the child closed the question | nothing applied | `delegation.event answer-refused` (wakes) | `running` on take-up | the parent's agent |
+| 5 | The child cannot apply the answer (closed question, invalid choice) | nothing applied | `delegation.event answer-refused` with the item, cause code and `correction` (wakes when a correction is required) | `running` on take-up while a correction is owed; `waiting` when the question is settled | the parent's agent (correction) or nobody (settled) |
 | 6 | Child presents its result for confirmation (forge `confirm`, `confirms: result`) | `question.ask` with subject and presentation | as 3, with `confirms` and the subject hashes | as 3 | the parent's agent, or its person when `accepts: person` |
 | 7 | Parent accepts (answer to 6) | the child's agent takes it up and records `run.decide accepted` from the confirmation; its integration is queued by the child's own rules | as 4; `delegation.event decided` (no wake) | `waiting` | the child's agent |
 | 8 | Parent rejects or asks for changes (answer to 6) | the child's agent records `rejected` or adds a round, then asks again | as 4 | `waiting` | the child's agent |
@@ -321,7 +360,7 @@ waits again after an answer or instruction is sent.
 | 14 | Child cancelled | `run.cancel` | `delegation.event cancelled` (wakes); state `stopped` | `running` on take-up | the parent's agent |
 | 15 | Parent held (stop, interruption) | unaffected | events still recorded; no continuation queued | as it was | whoever resumes the parent |
 | 16 | Parent cancelled | unaffected; cancelling it is a separate explicit act | the open delegation closed `orphaned`; later events are not recorded (the child stays inspectable) | `cancelled` | nobody; or a person cancels the child |
-| 17 | Delivery fails | — (no child) | `dispatching`; the journal shows the failure (`agdev core delegate show`) | waiting | the reconcile retries; a refusal by the target is told to the parent |
+| 17 | Delivery fails | — (no child), or the item not applied | `dispatching`, or the item `pending` / `retrying` with its first blockage, attempts, next retry and cause (`agdev core delegate show`) | waiting | WFE (the reconcile retries with backoff, in order); a refusal by the target is told to the parent; exhausted retries alert the owner |
 
 **The delegate node's state is settled from the facts** (fixes/delegate_node_state). At every
 `delegation.take-up` the node is `running` while the parent's agent owes a move on the delegation and
@@ -333,8 +372,10 @@ waits again after an answer or instruction is sent.
 | a judgment | the latest result taken up, neither judged nor returned | `agdev core delegate dispose` / `revise` |
 | a decision | the child's `failed`, `cancelled` or `declined` taken up (running at that take-up) | `dispose abandoned`, a replacement, failing the node, or `agdev core run wait --delegation` to wait for the child's holder |
 
-Nothing is owed after a notice (`review-ready`, `needs-person`, `reviewed`, `handed-back`, an `answer-refused` that returns no
-result) or after a question that was answered before it was taken up: the node stays, or goes back to, `waiting`.
+Nothing is owed after a notice (`review-ready`, `needs-person`, `reviewed`, `handed-back`) or after a question that was
+answered before it was taken up: the node stays, or goes back to, `waiting`. An `answer-refused` is not a notice when
+it says a correction is required (fixes/stall p1, below): taking it up owes the corrected answer, like the question
+itself. A refusal recorded before p1 (no `item`) replays as a notice, as it was decided then.
 So "running on take-up" in the table above reads "running while something is owed". Before this the state
 followed the last command: ponderer/conduct/run-106 answered q1 and then took it up, the node stayed running with
 nothing owed, two later notices could not return it, and three attempts in a row were held `left-running` while
@@ -357,6 +398,47 @@ refused comes back as `answer-refused` with `revision: <n>`. A
 parent attempt that ends with a waking event recorded before it began and
 not taken up is `interrupted`, like an exit with work left ready.
 
+## Who acts next on a delegated question (fixes/stall p1)
+
+ponderer/conduct/run-a-017 d7 (2026-12-15): the parent's answer to the child's q1 was refused by the
+child's scope check, the delivery retried it 63 times without telling anyone, the corrected answer
+behind it was never tried, the parent's view said the child had the move and the child's view said
+the parent had it. Every open question of a delegation now has one next actor, derived from the
+parent's history alone (`questionObligations`, `shared/delegation.ts`):
+
+| Latest evidence for the question | Next actor | The parent |
+| --- | --- | --- |
+| the question relayed; or the latest answer refused with a correction required | the parent's agent | woken for the unread fact; once read it owes the (corrected) answer: the node runs, and an attempt that ends owing it is held `owed-answer` |
+| the parent asked its own question to a person for it (`agdev core run ask … --relays <d>:<q>`), still open | that person | may rest; the person's answer wakes it to relay the answer with `--because answer:<q>` |
+| an answer recorded and no outcome for it yet | WFE (delivery) | may rest; the views say `delivery pending` from the moment it is recorded, before any attempt |
+| the answer applied (`applied`, the child's seq) | the child's executor | nothing owed; the child's take-up and queue are shown separately |
+| answered on the child by someone else, withdrawn, or the child ended | nobody: recomputed from the facts | the old obligation is retired; a refused item is never credited |
+
+A newer answer supersedes an older one: a refusal of answer 1 after answer 2 was recorded wakes nobody
+and changes nothing. A refusal that arrives during an attempt can be handled there or wakes the next
+attempt; until it is read it holds nothing.
+
+**Outcomes in the parent's history.** WFE records each delivered item's outcome on the parent under a
+stable receipt, with the item (`answer:<n>`, `instruction:<n>`, `revision:<n>`), the bound child's UID
+and seq, and for a refusal the cause code and whether a correction is required:
+
+| Event | Receipt | Wakes |
+| --- | --- | --- |
+| `applied` | `delegation:<uid>:<item>:applied` | no |
+| `answer-refused` | `delegation:<uid>:<kind>:<n>:refused` | when a correction is required and no newer item superseded it |
+| `answered` (the child's question was answered or closed there, not by this delegation's item) | `delegation:<uid>:<child seq>:answered` | no |
+
+A refused instruction is told as `instruction: <n>` and never matches an answer of the same number.
+Each item names the child it was recorded for (`child`); an item recorded before a hand-back is never
+delivered to the replacement. Records from before p1 have none of these and replay as recorded.
+
+**Before recording.** `agdev core delegate answer` checks a new local answer against the bound child
+first: the question is open there, and a question bound to a scope proposal gets the same check as the
+child's own write ([mycatalog.md](mycatalog.md)). A deterministic refusal records nothing and says why and
+how to correct it. When the child cannot be read, the answer is recorded and the output says it was not
+checked. A retry with the same receipt returns the recorded item's current outcome; the same receipt with
+another payload is refused (`receipt-conflict`).
+
 ## Direct delivery (`cluster_teamwork` p4)
 
 Every local delegation records `delivery: direct`: **WFE** delivers it from the parent's record.
@@ -366,10 +448,12 @@ Every local delegation records `delivery: direct`: **WFE** delivers it from the 
 | Capability | the target takes requests: `intake.requests` when declared, else the older meaning of `intake.zulip` (requests unless `zulip: ""`). `requests: false` or `zulip: ""` without `requests` is refused at dispatch |
 | Child | `run.create` in the target workspace at the dispatched revision, receipt `direct:<uid>:request`, input `request` (requester the parent's agent, `entrustedBy: delegation`, the human original), source `{kind: delegation, route: direct, delegation, item: request}`; then `delegation.bind` with transport `{route: direct, delivery: <receipt>, at}`; the start is queued in the execution queue |
 | Answer, instruction, correction | the parent's recorded item, applied with `question.answer` / `instruction.receive` / `correction.receive` under receipt `direct:<uid>:<item>` (item `answer:<n>`, `instruction:<n>`, `revision:<n>`), with the parent's words and `from`/`by`; the child's resumption is the execution queue's |
-| Refusal | a closed question, a completed or cancelled child, a refusal by the record: recorded as `refused` and told to the parent (`answer-refused`, which wakes it), never applied elsewhere |
+| Refusal | a permanent refusal by the child (domain code: a closed question, an invalid or stale choice, a completed or cancelled child, a replaced child): recorded as `refused` and told to the parent (`answer-refused` with the item, code and whether a correction is required), never applied elsewhere; the next item is delivered |
+| Retry | anything not known to be permanent (a lock timeout, an unreadable record, a write whose effect is uncertain): the child's receipt is looked up first; then retried in order with backoff (30 s doubling to at most 30 min; the items after it wait), its first blockage kept; after 12 attempts it is exhausted: the owner is alerted once (by blocking receipt, both runs, the next check; never the item's words) and only `agdev core delegate sync --retry` tries it again |
+| Outcome and scheduling | applying an item, telling its outcome to the parent and continuing the child are three operations: a lost relay is retried until its receipt is on the parent (or the parent is closed), and a failed continuation never undoes an application. One delivery of a delegation runs at a time across processes (its own lock, taken before any run lock); everything is re-read under it |
 | Cancellation | explicit, through `agdev core delegate cancel` (the child's own cancellation) |
 | When | at once in the process that recorded it (dispatch, `agdev core delegate answer|instruct|revise`) when it has the executor's stores, and in every executor reconcile (`agdev core delegate sync` too) |
-| Journal | `delegate.sqlite` `ldeliveries`: per item `applied` / `refused` / `failed` (retried), the child and seq; the run records stay the authority |
+| Journal | `delegate.sqlite` `ldeliveries`: per item `applied` / `refused` / `failed` (retried) / `retired` (the delegation was settled or its child replaced first), the child and seq, first blockage, last attempt, attempts, next retry, cause code and whether the outcome is still to be told to the parent (`relay`); the run records stay the authority |
 
 A crash anywhere repeats: the child is found by its receipt before anything is created, the bind has its own
 receipt, every application has its own. The child's facts reach the parent by the relay.
@@ -382,6 +466,43 @@ was moved with `delegation.reroute` during p5 (`rerouted: {from: notifier, to: d
 is delivered directly for the items recorded after `seq`; the entries before it keep the route they had.
 The transition commands (`agdev core delegate legacy|reroute`) are retired with the route; the reducer still
 replays recorded `delegation.reroute` entries.
+
+## Repairing a stalled transfer (fixes/stall p2)
+
+Observer finds a stalled transfer from the transfer evidence ([observation.md](observation.md) *Transfer
+evidence*) and assigns its incident to the recovery role (warden). The recovery agent repairs the one operation that
+is missing and stops. Observer verifies the result from a later observation.
+
+- `agdev core delegate inspect <run> <d> [--item <item>]` (service: `GET …/runs/<wf>/<run>/delegations/<d>/inspect`)
+  returns the evidence Observer sees, for every item or one item, and the one repair it allows. It only reads.
+- `agdev core delegate repair <run> <d> --item … --incident … --reason … --child <uid> --receipt … --parent-seq <n>
+  --child-seq <n>` (service: `POST …/delegations/<d>/repair` with `attempt`) repairs that one item.
+
+**Who.** Only an open attempt (`WFE_ATTEMPT`, or `--attempt`) of a run of the installed recovery role's workflow
+(`<area>/roles.json` `recovery`) can repair. That run's request must be Observer's submission naming this run as its
+subject and the incident in its `about`. A caller-supplied name grants nothing (`repair-actor`, 403).
+
+**Guard.** The repair runs under the delegation's delivery lock, which serializes it with the reconcile's pass, and
+re-reads both records and the journal there. The child must still be the bound child, the receipt must still be the
+item's, and both sequence numbers must still be those the caller acted on. Otherwise nothing is written and the
+fresh evidence comes back (`stale`, `binding-changed`, `receipt-mismatch`, `journal-unavailable`, `not-direct`;
+exit 1, HTTP 409).
+
+| Evidence | Operation |
+| --- | --- |
+| The child holds the item's receipt; the journal says `absent` or `failed` | `journal-from-child`: the journal row is rebuilt as `applied`, then the parent is told if it was not |
+| The journal settled it (`applied`/`refused`) and the parent was not told | `relay`: the outcome under its existing receipt (`delegation:<uid>:<item>:applied`, `…:<kind>:<n>:refused`); a refusal that wakes queues the parent |
+| No application and no outcome, and the item is the head of the queue (and no early retry is due) | `retry`: the same payload under `direct:<uid>:<item>`, with the child's own validation; a permanent refusal settles and is told, a transient one stays in the journal's retry order |
+| Applied, nothing takes it up, and the child has no job, open attempt or hold | `continue-child`: the scheduler's one entry (`ExecStore.continue`) for the child |
+| A refusal requiring a correction reached the parent, which has not read it and has no job, attempt or hold | `continue-parent`: the same for the parent |
+| The question settled elsewhere, the item waits behind another, a hold, the child unreadable, nothing fits | none: nothing is written; the evidence and what remains come back |
+
+Every repair that writes has the durable receipt `repair:<incident>:<item receipt>` (`delegate.sqlite` `lrepairs`).
+It records who acted (the recovery run, attempt and agent), the reason, the evidence acted on (both seqs, the
+receipt, the item's facts), the operation, and its state and outcome. A repeat returns the recorded outcome without
+writing. A repair interrupted after `started` is completed from the records, because every operation is idempotent
+under the item's own receipts. A repair never writes an answer, lifts a hold, forces a resume, publishes, or touches
+another item or delegation. `delegate sync --retry` is not part of it.
 
 ## Delivery and recovery
 

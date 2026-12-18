@@ -455,17 +455,18 @@ async function writeSeen(area: string, key: string, seen: FollowSeen) {
 // The owner's alert (install/runtime/agdev_alert.py, when the service was given its route): once per occurrence.
 // A CLI process (`agdev core summon follow --now`) has no unit environment: it uses the installation's own tool and route
 // when both are there (<root>/config/install/runtime, <root>/data/state/alerts; update_from_parent p2).
-function ownerAlert(o: { event: string; key: string; text: string; state?: 'occurrence' | 'recovery'; severity?: 'warning' | 'info'; area?: string }) {
+export function ownerAlert(o: { event: string; key: string; text: string; state?: 'occurrence' | 'recovery'; severity?: 'warning' | 'info'; area?: string }): string {
   let tool = process.env.AGDEV_ALERT_TOOL, cfg = process.env.AGDEV_ALERTS
   if ((!tool || !cfg) && o.area) {
     const root = installationRoot(o.area)
     const t = join(root, 'config', 'install', 'runtime', 'agdev_alert.py'), c = join(root, 'data', 'state', 'alerts', 'alerts.json')
     if (existsSync(t) && existsSync(c)) { tool = t; cfg = c }
   }
-  if (!tool || !cfg) { console.error(`owner alert (no route): ${o.text}`); return }
+  if (!tool || !cfg) { console.error(`owner alert (no route): ${o.text}`); return 'no route' }
   const p = spawn('python3', [tool, '--config', cfg, 'send', '--severity', o.severity ?? 'warning', '--event', o.event, '--state', o.state ?? 'occurrence', '--key', o.key, '--text', o.text], { stdio: 'ignore', detached: true })
   p.on('error', () => null)
   p.unref()
+  return 'sent'
 }
 
 export interface FollowResult { repository: string; key: string; home: string; branch: string; status: 'equal' | 'moved' | 'merged' | 'ahead' | 'diverged' | 'conflict' | 'unreachable' | 'failed'; local: string | null; homeHead: string | null; detail: string; conflicts?: string[]; workspace?: string; brought?: string[] }

@@ -147,7 +147,23 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
     case 'POST heartbeat': {
       const b = await json(req)
       x.heartbeat(worker, Number(b.pid) || 0, typeof b.detail === 'string' ? b.detail : '', { offer: b.offer as HostOffer | undefined, facts: b.facts as WorkerFacts | undefined })
-      return send(res, 200, { ok: true, storageTasks: (await x.storageTasks(worker)).length })
+      // fixes/stall p6: the guarded cleanup repairs this worker is asked to carry out (checked again at dispatch).
+      // fixes/stall p7: and the native review windows it is asked to open or stop.
+      const { nativeDue } = await import('../cli/cmd-exec.ts')
+      return send(res, 200, { ok: true, storageTasks: (await x.storageTasks(worker)).length, cleanups: x.cleanupsDue(worker), presentations: await nativeDue(cfg.area, { ctx: { registryFile: cfg.registryFile } }, worker, b.facts) })
+    }
+    // fixes/stall p7: the frozen bundle of a native opening dispatched to this worker (a tar of its content files).
+    case 'GET present-bundle': {
+      const { Presenter } = await import('./present.ts')
+      const pr = new Presenter({ registryFile: cfg.registryFile, area: cfg.area })
+      try {
+        const b = await pr.bundleFor(worker, str(q.get('receipt'), 'receipt'))
+        const t = await tar(['-cf', '-', '-C', b.dir, ...b.files.map(f => f.path)], b.dir)
+        if (t.code !== 0) throw new RequestError(500, `tar failed: ${t.stderr.trim()}`)
+        res.writeHead(200, { 'content-type': 'application/x-tar', 'cache-control': 'no-store' })
+        res.end(t.stdout)
+        return
+      } finally { pr.close() }
     }
     // A worker's copies of deleted runs (fixes/longtask_board p3, docs/storage.md *Lifetime*):
     // its tasks, and its report, which closes the task unless the removal was refused.
@@ -188,6 +204,8 @@ export async function workerRoute(cfg: WorkerRouteConfig, req: IncomingMessage, 
       x.reportServices(worker, Array.isArray(b.services) ? b.services as import('../shared/services.ts').ServiceReport[] : [])
       return send(res, 200, { ok: true })
     }
+    // fixes/stall p5 (docs/workers.md *Managed processes*): the worker's durable managed processes and their results.
+    case 'POST processes': { const b = await json(req); return send(res, 200, await x.processSync(worker, { instances: Array.isArray(b.instances) ? b.instances as never : [], results: Array.isArray(b.results) ? b.results as never : [], repairs: Array.isArray(b.repairs) ? b.repairs as never : [], refusals: Array.isArray(b.refusals) ? b.refusals as never : [] })) }
     case 'GET stops': return send(res, 200, x.stopsDue(worker).map(a => ({ id: a.id, pid: a.pid, run: `${a.workflow}/${a.run}`, workspace: a.workspace, requested: a.stop_requested })))
     case 'GET due': return send(res, 200, x.workerDue(worker))
     // idle_cost_watch p3: the executor's cheap check before a claim. `queued: false` lets it skip one ordinary claim;

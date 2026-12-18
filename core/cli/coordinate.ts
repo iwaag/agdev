@@ -37,7 +37,14 @@ defer <run> --reason <text> [--until <ISO time|+<n>m|+<n>h>] [--on <event>,…] 
                                 named events happens (queued, attempt-ended, worker-available,
                                 worker-unavailable, reconsider), or at its next look otherwise
 assign <run> --worker <id> --reason <text> [--by <name>]
-                                move the run to another node between attempts, without admitting it
+                                move the run to another node between attempts, without admitting it.
+                                For a published transfer (view: Transfers) --worker is its target: the
+                                assignment is its approval, and its continuation is queued (admission
+                                still applies; start --worker <target> approves and admits at once)
+refuse <run> --reason <text> [--by <name>]
+                                refuse a published transfer: nothing moves, the node stays parked and
+                                the owner, a recovery or a delegating parent (needs-person) resolves it.
+                                To wait instead: defer <run> --until … / --on worker-available
 note <run> --text <text> [--by <name>]
                                 a note the run's agent reads in its next brief (agdev core coordinate notes
                                 shows it now): why another run shares its node, an agreed path, …
@@ -79,7 +86,7 @@ export function untilOf(text: string | undefined, now = new Date()): string | un
   if (Number.isNaN(t)) throw new Error(`--until is an ISO time or +<n>m / +<n>h, not "${text}"`)
   return new Date(t).toISOString()
 }
-const EVENT_KINDS = ['queued', 'attempt-ended', 'worker-available', 'worker-unavailable', 'reconsider', 'wake']
+const EVENT_KINDS = ['queued', 'attempt-ended', 'worker-available', 'worker-unavailable', 'reconsider', 'wake', 'transfer']
 
 function eventLine(e: CoordinationEventRow): string {
   const where = e.run ? `${e.workspace} ${e.workflow}/${e.run}` : e.worker ?? ''
@@ -88,7 +95,7 @@ function eventLine(e: CoordinationEventRow): string {
 function decisionLine(d: DecisionRow | (Omit<DecisionRow, 'reconsider'> & { reconsider: Reconsider | null })): string {
   const rc = typeof d.reconsider === 'string' ? JSON.parse(d.reconsider) as Reconsider : d.reconsider
   const when = rc ? [rc.until ? `until ${rc.until}` : '', rc.on?.length ? `on ${rc.on.join(', ')}` : ''].filter(Boolean).join(' or ') : ''
-  return `${String(d.id).padStart(4)} ${d.at} ${d.action.padEnd(6)} ${d.workspace} ${d.workflow}/${d.run}${d.worker ? ` → ${d.worker}` : ''} [${d.scope}, ${d.state}${d.attempt ? `, attempt ${d.attempt}` : ''}] by ${d.by}: ${d.reason}${when ? ` (${when})` : ''}${d.detail ? ` — ${d.detail}` : ''}`
+  return `${String(d.id).padStart(4)} ${d.at} ${d.action.padEnd(6)} ${d.workspace} ${d.workflow}/${d.run}${d.worker ? ` → ${d.worker}` : ''} [${d.scope}, ${d.state}${d.placement ? `, at ${d.placement}` : ''}${d.attempt ? `, attempt ${d.attempt}` : ''}] by ${d.by}: ${d.reason}${when ? ` (${when})` : ''}${d.detail ? ` — ${d.detail}` : ''}`
 }
 
 export async function coordinateCommand(c: CoordinateCli): Promise<number> {
@@ -151,6 +158,13 @@ export async function coordinateCommand(c: CoordinateCli): Promise<number> {
             `    request${q.requester ? ` (${q.requester})` : ''}: ${q.request ?? '(not readable)'}`,
             `    ready: ${q.ready.join(', ') || '(none)'}${q.situation ? `; situation ${q.situation}` : ''}`)
         }
+        // ch-0012 p3: open transfers, with or without a job.
+        if (v.transfers?.length) {
+          lines.push('', `Transfers (${v.transfers.length}):`)
+          for (const t of v.transfers) lines.push(`  ${t.workspace} ${t.workflow}/${t.run} ${t.transfer}: ${t.node} from ${t.from ?? 'the default'} to ${t.to} — ${t.phase.toUpperCase()}${t.awaitingDecision ? ' (awaiting a decision: assign/start --worker ' + t.to + ', defer or refuse)' : ''} since ${t.since} (${Math.max(0, Math.round((Date.now() - Date.parse(t.since)) / 60000))} min in this phase)`,
+            `    next: ${t.holder ?? '?'} — ${t.next ?? ''}${t.checkpoint ? `; source checkpoint ${t.checkpoint.id} ${t.checkpoint.state}${t.checkpoint.error ? ` (${t.checkpoint.error})` : ''}` : ''}${t.placement ? `; placement ${t.placement}` : ''}`,
+            `    why: ${t.reason ?? '(record not readable)'} [${t.uid}]`)
+        }
         if (v.decisions.length) lines.push('', 'Recent decisions:', ...v.decisions.map(d => `  ${decisionLine(d as never)}`))
         if (v.events.length) lines.push('', `Pending events (${v.events.length}; agdev core coordinate events --take):`, ...v.events.slice(-20).map(e => `  ${eventLine(e)}`))
         if (v.recentTurns.length) lines.push('', 'Recent turns:', ...v.recentTurns.map(b => `  ${b.id} ${b.state} ${b.run ?? ''} ${b.created}${b.ended ? ` → ${b.ended}` : ''}: ${b.outcome ?? b.error ?? ''}`))
@@ -169,7 +183,7 @@ export async function coordinateCommand(c: CoordinateCli): Promise<number> {
         c.out(events.length ? events.map(eventLine).join('\n') : 'No pending event.', { events })
         return 0
       }
-      case 'start': case 'defer': case 'assign': case 'note': {
+      case 'start': case 'defer': case 'assign': case 'note': case 'refuse': {
         if (sub === 'assign' && !c.opt('worker')) throw c.usage('--worker <id> is required')
         const r = await decide(sub, args[0])
         if (!r.applied) { c.out(`Stale: ${r.decision.detail}\nNow: ${JSON.stringify(r.changed?.facts)}`, { ok: false, ...r }); return 1 }
@@ -217,7 +231,7 @@ export async function coordinateCommand(c: CoordinateCli): Promise<number> {
         for (const it of items) {
           const action = String(it.action ?? '') as DecisionRow['action']
           try {
-            if (!['start', 'defer', 'assign', 'note'].includes(action)) throw c.usage(`action "${action}" is start, defer, assign or note`)
+            if (!['start', 'defer', 'assign', 'note', 'refuse'].includes(action)) throw c.usage(`action "${action}" is start, defer, assign, note or refuse`)
             const r = await decide(action, String(it.run ?? ''), {
               worker: it.worker as string | undefined, scope: it.scope as 'run' | 'job' | undefined, reason: String(it.reason ?? it.text ?? ''), observations: it.observations as string[] | undefined, assumptions: it.assumptions as string[] | undefined,
               reconsider: action === 'defer' ? { ...(it.until ? { until: untilOf(String(it.until)) } : {}), ...(Array.isArray(it.on) ? { on: it.on as string[] } : {}) } : undefined, basis: it.basis as string | undefined, by: it.by as string | undefined,
@@ -235,5 +249,5 @@ export async function coordinateCommand(c: CoordinateCli): Promise<number> {
     if (err.status !== undefined) throw c.refused(err.message, err.detail)
     throw e
   } finally { x.close() }
-  throw c.usage('agdev core coordinate view|events|start|defer|assign|note|notes|decisions|reconsider|wake|apply')
+  throw c.usage('agdev core coordinate view|events|start|defer|assign|refuse|note|notes|decisions|reconsider|wake|apply')
 }

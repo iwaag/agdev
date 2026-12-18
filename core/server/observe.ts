@@ -16,12 +16,14 @@ import { execFile } from 'node:child_process'
 import { hostname } from 'node:os'
 import { promisify } from 'node:util'
 import { canonicalJson } from '../shared/canonical.ts'
-import { EXECUTOR_OPS, hostOf, owedInputs, questionState, replay, runKey, runUid, situation, type Handoff, type HoldCause, type RunRecord, type RunRef } from '../shared/run.ts'
+import { EXECUTOR_OPS, hostOf, owedInputs, placementOf, questionState, relayLinks, replay, runKey, runUid, situation, transferNext, transferOpen, transferPhaseEntry, type Handoff, type HoldCause, type RunRecord, type RunRef, type Transfer, type TransferEntry, type TransferLaunch, type TransferPhase } from '../shared/run.ts'
+import { transferLines } from '../shared/delegation.ts'
 import { requestFrom } from '../shared/run.ts'
 import { hostOwes, reviewStateText } from '../shared/humanReview.ts'
 import { DEFAULT_LANE, sessionPolicyOf } from '../shared/model.ts'
 import { methodSessionPolicy } from '../shared/method.ts'
 import { laneOn } from './workers.ts'
+import { projectWorker } from './managed.ts'
 import { activityOf, logFacts } from './activity.ts'
 import type { AttemptRow, ExecStore, JobRow } from './exec.ts'
 import { loadRegistry, observe as observeRegistration, recordedWorkspace } from './registry.ts'
@@ -77,7 +79,9 @@ export interface ObservedRun {
   // awaiting warden's decision. `admission` reads the same in one word.
   queue: { job: (Pick<JobRow, 'id' | 'kind' | 'state' | 'created' | 'reason' | 'receipt'> & { decision: 'start' | 'defer' | null; decisionId: number | null; deferUntil: string | null; reconsider: import('./exec.ts').Reconsider | null; admission: 'awaiting' | 'deferred' | 'admitted' | 'claimed'; blocked: { since: string; reason: string } | null }) | null; position: number | null; ahead: { uid: string | null; ref: string; workspace: string; kind: 'attempt' | 'job'; state: string }[] }
   inputs: { questions: { id: string; node: string | null; to: string; asked: string; state: string }[]; answeredNotTakenUp: string[]; instructionsPending: number }
-  waiting: { reason: string; responsible: string; since: string | null } | null
+  // fixes/stall p1: `actor` (new) tells a delegated agent from a person and names WFE's delivery; `responsible`
+  // keeps its earlier values for the installed Observer.
+  waiting: { reason: string; responsible: string; since: string | null; actor?: { kind: 'person' | 'delegated-agent' | 'wfe' | 'agent'; name: string; delegation?: string } } | null
   progress: { seq: number; at: string; op: string; by: string; attempt: string | null } | null
   recoveries: { seq: number; at: string; by: string; incident: string; attempt: string; agent: unknown }[]
   publication: { failed: CheckpointFact[]; attention: CheckpointFact[]; pending: CheckpointFact[] }
@@ -88,6 +92,34 @@ export interface ObservedRun {
   unavailable: Record<string, string>
   // p10 (docs/delegation.md): the run's delegations — present when it has any.
   delegations?: DelegationFacts[]
+  // ch-0012 p4 (docs/observation.md *Worker transfers*): the run's worker transfers — the open one and the last closed
+  // one — joined from the record (the authority) and the executor's store, whatever the waiting summary says. Distinct
+  // from a delegation's question/item `transfers`. Present when the record has any.
+  transfers?: TransferFacts[]
+}
+// One worker transfer as a monitor needs it: identities, the phase and the entry that began it, what each authority
+// holds (record, index, checkpoint, decisions, jobs, attempts, workers), who moves next and what wakes it, and what
+// is absent, unavailable or contradictory — said, never filled in. No hand-off text, inputs or worker-private data.
+export interface TransferFacts {
+  id: string; uid: string | null; run: string; node: string; previous: string | null
+  source: { worker: string | null; attempt: string }; target: string
+  phase: TransferPhase; open: boolean
+  entered: TransferEntry | null // the history entry that began the current phase (null: the history cannot place it)
+  requested: { seq: number; at: string; by: string }
+  revision: string // the placement revision at intent
+  placement: { node: string | null; revision: string; constraint: { node: string; source: string } | null; uncertain: string | null }
+  generation: number // destination launches so far (the owed continuation is @generation)
+  launches: TransferLaunch[]
+  yielded: Transfer['yielded'] | null; publication: Transfer['publication'] | null; refusal: Pick<NonNullable<Transfer['refusal']>, 'seq' | 'at' | 'by'> | null
+  assignment: Transfer['assignment'] | null; takenUp: Transfer['takenUp'] | null; closed: Pick<NonNullable<Transfer['closed']>, 'seq' | 'at' | 'by'> | null
+  resolutions: { seq: number; at: string; by: string; action: string; to?: string }[]
+  next: { holder: string; text: string }
+  owner: { kind: 'agent' | 'wfe' | 'worker' | 'coordination' | 'person' | 'none'; name: string }
+  trigger: string
+  hold: { kind: string; human: boolean; cause: string | null } | null
+  recordSeq: number
+  store: import('./exec.ts').TransferStoreEvidence | null
+  absent: string[]; unavailable: Record<string, string>; contradictions: string[]
 }
 // One delegation as a monitor needs it: whose move it is, the child's
 // situation now, the parent's facts not yet taken up, the child's facts not
@@ -101,6 +133,16 @@ export interface DelegationFacts {
   unrelayed: { type: string; childSeq: number; at: string; wakes: boolean }[]
   delivery: { state: string; error: string | null; message: number | null; since: string } | null
   problem: string | null
+  // fixes/stall p1 (new fields; `state` keeps its earlier values for the installed Observer until P2 reads these):
+  // the next moves that are not simply the child's — an answer or correction the parent owes, a delivery WFE owes
+  // (with the journal's outcome, cause, attempts, first blockage and next retry; never the item's words), a person
+  // asked for it — and the state they give.
+  transfers?: { question: string | null; item: string | null; actor: string; who: string; why: string; text: string; since: string; delivery: { outcome: string; code: string | null; attempts: number | null; firstBlocked: string | null; nextRetry: string | null; blocker: string | null } | null }[]
+  next?: string
+  // fixes/stall p2: the transfer evidence (DelegateStore.deliveryEvidence; docs/observation.md *Transfer evidence*):
+  // identities, sequence numbers and every unresolved item's facts, independent of `transfers`. Local direct
+  // delegations only (peer and old-route ones say their scope); absent where execution is not configured.
+  evidence?: import('./delegate.ts').DeliveryEvidence
 }
 export interface SessionFacts {
   policy: 'fresh' | 'run'
@@ -140,6 +182,7 @@ export interface Observation {
     overdue: { job: number; workspace: string; run: string; uid: string | null; until: string; decision: number }[]; lastTurn: { id: number; state: string; ended: string | null; outcome: string | null; decisions: number } | null }
   workspaces: { id: string; available: boolean; problem: string | null }[]
   runs: ObservedRun[]
+  managedProcesses?: { workers: import('./managed.ts').ProjectedWorker[] }
   problems: { code: string; message: string }[]
   profile?: ObserveProfile
 }
@@ -216,10 +259,16 @@ function waitingOf(r: RunRecord, job: JobRow | null, coordinated = false): Obser
   for (const w of r.execution.waiting) {
     if ('question' in w.on) {
       const q = r.questions[w.on.question]
-      if (q) return { reason: `question ${q.id} to ${q.to}`, responsible: `person:${q.to}`, since: q.asked }
+      // A child's question to the agent that delegated to it is that agent's move (by the binding), not a person's.
+      const ent = r.input.entrustedBy
+      const delegated = !!q && ent?.kind === 'delegation' && q.to === r.input.requester
+      if (q) return { reason: `question ${q.id} to ${q.to}${delegated ? ` (the delegating run ${ent.parent.project}/${ent.parent.workflow}/${ent.parent.run})` : ''}`, responsible: `person:${q.to}`, since: q.asked, actor: delegated ? { kind: 'delegated-agent', name: q.to, delegation: ent.delegation } : { kind: 'person', name: q.to } }
     } else if ('delegation' in w.on) {
       const d = r.delegations?.[w.on.delegation]
       // The child's move (its own record says whose), or a dispatch that has no child yet.
+      // fixes/stall p1: a delivery WFE owes, a correction the agent owes or a person asked is named (actor).
+      const t = d?.child ? transferLines(d, relayLinks(r), r.executor.name)[0] : undefined
+      if (d?.child && t) return { reason: `delegation ${d.id} to ${d.target.project}/${d.target.workflow}: ${t.text}`, responsible: `delegation:${d.child.uid}`, since: t.since, actor: t.actor === 'wfe' ? { kind: 'wfe', name: 'WFE (delegation delivery)', delegation: d.uid } : t.actor === 'person' ? { kind: 'person', name: t.who, delegation: d.uid } : { kind: 'agent', name: t.who, delegation: d.uid } }
       if (d?.child) return { reason: `delegation ${d.id} to ${d.target.project}/${d.target.workflow}: child ${d.child.run}`, responsible: `delegation:${d.child.uid}`, since: r.nodes[w.node]?.updated ?? null }
       if (d) return { reason: `delegation ${d.id} to ${d.target.project}/${d.target.workflow}: dispatched ${d.dispatched.at}, no child yet`, responsible: `delegation-unbound:${d.uid}`, since: d.dispatched.at }
     } else if ('review' in w.on) {
@@ -228,6 +277,11 @@ function waitingOf(r: RunRecord, job: JobRow | null, coordinated = false): Obser
       const v = r.reviews?.[w.on.review]
       if (v && hostOwes(v)) return { reason: `human review ${v.id}: ${reviewStateText(v)} (WFE's host)`, responsible: 'wfe:review', since: r.nodes[w.node]?.updated ?? null }
       if (v) return { reason: `human review ${v.id}: ${reviewStateText(v)}${v.reviewer ? ` for ${v.reviewer}` : ''}`, responsible: `person:${v.reviewer ?? 'the person'}`, since: v.prepared.at }
+    } else if ('transfer' in w.on) {
+      // ch-0012 p3: the transfer's own phase says who holds the move.
+      const t = r.transfers?.[w.on.transfer]
+      if (t) { const nx = transferNext(t); return { reason: `transfer ${t.id} of ${t.node} to ${t.to} (${t.phase}): ${nx.text}`, responsible: `transfer:${t.id}:${t.phase}`, since: r.nodes[w.node]?.updated ?? null, actor: { kind: t.phase === 'yielding' || t.phase === 'launched' ? 'agent' : t.phase === 'uncertain' || t.phase === 'refused' ? 'person' : 'wfe', name: nx.holder } } as never }
+      return { reason: `transfer ${w.on.transfer}: not in the record`, responsible: `transfer:${w.on.transfer}`, since: r.nodes[w.node]?.updated ?? null }
     } else {
       const deadline = r.nodes[w.node]?.wait?.deadline
       return { reason: `external: ${w.on.external}${deadline ? ` (expected by ${deadline})` : ''}`, responsible: `external:${w.on.external}`, since: r.nodes[w.node]?.updated ?? null }
@@ -278,7 +332,10 @@ export class Observer {
   readonly registryFile: string
   // `indexArea`: where the settled index lives, when not the execution area (checks on a scratch copy).
   readonly indexArea: string | undefined
-  constructor(exec: ExecStore | null, registryFile: string, indexArea?: string) { this.exec = exec; this.registryFile = registryFile; this.indexArea = indexArea }
+  // fixes/stall p2: the delegate store the transfer evidence is read from — the executor's, or one given (checks on a
+  // scratch copy, where no executor runs).
+  readonly delegate: import('./delegate.ts').DelegateStore | null
+  constructor(exec: ExecStore | null, registryFile: string, indexArea?: string, delegate?: import('./delegate.ts').DelegateStore) { this.exec = exec; this.registryFile = registryFile; this.indexArea = indexArea; this.delegate = delegate ?? exec?.delegate ?? null }
 
   async observe(o: ObserveOptions = {}): Promise<Observation> {
     const prof = o.profile || profileOn() ? new Profiler() : undefined
@@ -404,8 +461,20 @@ export class Observer {
         queued: w.queued.length, awaiting: w.queued.filter(j => !j.decision).length, deferred: w.queued.filter(j => j.decision === 'defer').length,
         waiting: w.queued.filter(j => j.note || j.decision !== 'start').map(j => ({ job: j.id, run: `${j.workflow}/${j.run}`, note: j.note ?? (j.decision === 'defer' ? 'deferred by coordination' : 'awaiting coordination\'s decision'), decision: j.decision, deferUntil: j.deferUntil })), profiles: w.profiles })),
       coordination: timedSync('coordination', () => this.coordinationFacts(uidOf)),
+      // fixes/stall p6 (*Managed process cleanup*): every worker's managed processes as its last inspection saw them.
+      managedProcesses: timedSync('managed', () => this.managedFacts(queue?.workers ?? [], uidOf)),
       workspaces, runs, problems,
     }
+  }
+
+  // fixes/stall p6: the worker-level projection of managed processes (server/managed.ts), bound to run UIDs where the
+  // owner run is observed here. The same projection `agdev core exec processes` and `process inspect` print.
+  private managedFacts(workers: import('./exec.ts').WorkerState[], uidOf: (workspace: string, ref: string) => string | null): Observation['managedProcesses'] {
+    if (!this.exec) return { workers: [] }
+    let repairs: import('./managed.ts').RepairRow[] = []
+    try { repairs = this.exec.cleanupRepairs() } catch { repairs = [] }
+    const now = Date.now()
+    return { workers: workers.map(w => projectWorker(w as never, { repairs, now, runUid: (ws, wf, run) => uidOf(ws, `${wf}/${run}`) })) }
   }
 
   // The coordination path as a monitor reads it (improve_wfrun p4).
@@ -537,7 +606,8 @@ export class Observer {
     if (!consistent) problems.push({ code: 'changing', message: `the record changed while it was read ${reads} times; its facts may straddle a transition` })
     if (!rows) unavailable.executor = 'execution is not configured on this host'
     if (keyOut && place) keyOut({ dir: place.dir, key: indexKeyOf(copy, place.runSig) })
-    if (r.delegations) out.delegations = await timed('run.delegations', () => this.delegationFacts(r)).catch(e => { unavailable.delegations = (e as Error).message; return [] })
+    if (r.delegations) out.delegations = await timed('run.delegations', () => this.delegationFacts(r, ws.reg.id)).catch(e => { unavailable.delegations = (e as Error).message; return [] })
+    if (r.transfers) out.transfers = transferFacts(r, ws.reg.id, ref, this.exec, out.identity.uid)
     return this.withRows(out, ws, ref, groups, rows ?? undefined, r)
   }
 
@@ -545,15 +615,17 @@ export class Observer {
   // parent's untaken facts, the child's facts the relay has not recorded on
   // the parent yet, and an unbound request's delivery (WFE's direct delivery
   // journal, or the agdev link's). Reads only.
-  private async delegationFacts(r: RunRecord): Promise<DelegationFacts[]> {
+  private async delegationFacts(r: RunRecord, parentWs: string): Promise<DelegationFacts[]> {
     const { childFacts, delegationState, isOpenDelegation, WAKING } = await import('../shared/delegation.ts')
     const regs = (await loadRegistry(this.registryFile)).workspaces
+    const deliveries = (() => { try { return this.exec?.delegate.deliveryFacts(r) ?? {} } catch { return {} } })()
     {
       const out: DelegationFacts[] = []
       for (const d of Object.values(r.delegations ?? {})) {
         let child: DelegationFacts['child'] = null
         let unrelayed: DelegationFacts['unrelayed'] = []
         let problem: string | null = null
+        let childRead: { record: RunRecord | null; why?: string; deleted?: boolean } = { record: null, why: 'no child is bound' }
         if (d.child?.instance) {
           // improve_multinodes p1: the child's record is its installation's;
           // what it told is in the parent's record, nothing more is read.
@@ -563,6 +635,7 @@ export class Observer {
           const c = reg ? (await readRun(new Workspace(reg), cref).catch(() => null))?.record : undefined
           const gone = !c && reg ? await (await import('./discard.ts')).tombstoneOf(new Workspace(reg), cref) : null
           // fixes/longtask_board p3: a deleted child was finished; its last state is its tombstone's.
+          childRead = c ? { record: c } : { record: null, deleted: !!gone, why: gone ? `the child was deleted on ${gone.at}` : `the child ${d.child.project} ${cref.workflow}/${cref.run} cannot be read here` }
           if (gone) child = { uid: d.child.uid, workspace: d.child.workspace, ref: `${cref.workflow}/${cref.run}`, situation: gone.cancelled ? 'cancelled' : gone.state === 'completed' ? 'completed' : null, execution: gone.state, waitingFor: [], hold: null, failed: [] }
           else if (!c) problem = `the child ${d.child.project} ${cref.workflow}/${cref.run} cannot be read here`
           else if (runUid(c, creationOf(c)) !== d.child.uid) problem = `the child's record is another run now (bound ${d.child.uid})`
@@ -585,6 +658,9 @@ export class Observer {
         out.push({
           id: d.id, uid: d.uid, node: d.node, state: delegationState(d), target: `${d.target.project}/${d.target.workflow}${d.target.instance ? `@${d.target.instance}` : ''}`, dispatchedAt: d.dispatched.at, closed: !isOpenDelegation(d), childUid: d.child?.uid ?? null,
           child, pending: d.events.filter(e => e.wakes && !e.takenUp).map(e => ({ n: e.n, type: e.type, at: e.at })), unrelayed, delivery, problem,
+          transfers: transferLines(d, relayLinks(r), r.executor.name, { undelivered: new Set(Object.entries(deliveries[d.id] ?? {}).filter(([, f]) => !f.outcome.startsWith('applied')).map(([k]) => k)) }).map(t => ({ question: t.question ?? null, item: t.item ?? null, actor: t.actor, who: t.who, why: t.why, text: t.text, since: t.since, delivery: t.item ? deliveries[d.id]?.[t.item] ?? null : null })),
+          next: delegationState(d, relayLinks(r), { undelivered: new Set(Object.entries(deliveries[d.id] ?? {}).filter(([, f]) => !f.outcome.startsWith('applied')).map(([k]) => k)) }),
+          ...(this.delegate ? { evidence: (() => { try { return this.delegate!.deliveryEvidence(parentWs, r, d, childRead) } catch { return undefined } })() } : {}),
         })
       }
       return out
@@ -654,6 +730,58 @@ export class Observer {
     }
     return out
   }
+}
+
+// ch-0012 p4: the open transfer and the last closed one, each joined across the record and the store.
+const TRIGGER: Record<TransferPhase, string> = {
+  yielding: 'attempt-end', uncertain: 'resolution', yielded: 'publication', published: 'decision', refused: 'resolution',
+  assigned: 'continuation', launched: 'node-start', 'taken-up': 'none', withdrawn: 'none', superseded: 'none', cancelled: 'none',
+}
+export function transferFacts(r: RunRecord, workspace: string, ref: RunRef, exec: ExecStore | null, runUidText: string): TransferFacts[] {
+  const all = Object.values(r.transfers ?? {}).sort((a, b) => a.seq - b.seq)
+  const open = all.filter(transferOpen)
+  const closed = all.filter(t => !transferOpen(t)).at(-1)
+  const pl = placementOf(r)
+  return [...(closed ? [closed] : []), ...open].map(t => {
+    const absent: string[] = [], unavailable: Record<string, string> = {}, contradictions: string[] = []
+    let store: import('./exec.ts').TransferStoreEvidence | null = null
+    if (exec) { try { store = exec.transferEvidence(workspace, ref, r, t) } catch (e) { unavailable.store = (e as Error).message.slice(0, 300) } } else unavailable.store = 'execution is not configured on this host'
+    const entered = transferPhaseEntry(r.history, t)
+    if (!entered) absent.push('phase-entry')
+    const isOpen = transferOpen(t)
+    if (store) {
+      if (!store.index) { if (isOpen) absent.push('index') }
+      else {
+        if (store.index.phase !== t.phase) contradictions.push(`index says ${store.index.phase}, the record ${t.phase}`)
+        if (store.index.uid !== store.uid) contradictions.push(`index row is ${store.index.uid}, the record's transfer is ${store.uid}`)
+      }
+      if (t.phase === 'yielded' && !store.checkpoint) absent.push('source-checkpoint')
+      if (t.phase === 'assigned' && !store.jobs.some(j => j.state === 'queued' || j.state === 'claimed')) absent.push('continuation-job')
+      if (t.phase === 'launched' && store.attempt && store.attempt.state === 'ended') contradictions.push(`destination attempt ${store.attempt.id} ended in the store (${store.attempt.outcome}) while the record has it open`)
+      if (t.phase === 'yielded' && store.checkpoint?.verified) contradictions.push(`source checkpoint ${store.checkpoint.id} is ${store.checkpoint.state}, but the publication is not recorded`)
+    }
+    const nx = transferNext(t)
+    const owner: TransferFacts['owner'] = !isOpen ? { kind: 'none', name: 'nobody' }
+      : t.phase === 'yielding' || t.phase === 'launched' ? { kind: 'agent', name: nx.holder }
+      : t.phase === 'uncertain' || t.phase === 'refused' ? { kind: 'person', name: nx.holder }
+      : t.phase === 'yielded' ? (store?.checkpoint?.mode === 'worker' ? { kind: 'worker', name: t.from.worker ?? 'the source worker' } : { kind: 'wfe', name: nx.holder })
+      : t.phase === 'published' ? (store?.coordination ?? true ? { kind: 'coordination', name: 'coordination' } : { kind: 'wfe', name: 'WFE (automatic assignment)' })
+      : { kind: 'wfe', name: nx.holder }
+    const h = r.control.hold
+    return {
+      id: t.id, uid: store?.uid ?? null, run: runUidText, node: t.node, previous: t.previous ?? null,
+      source: { worker: t.from.worker, attempt: t.from.attempt }, target: t.to, phase: t.phase, open: isOpen,
+      entered, requested: { seq: t.seq, at: t.at, by: t.by }, revision: t.revision,
+      placement: { node: r.executor.node ?? null, revision: pl.revision, constraint: pl.constraint ? { node: pl.constraint.node, source: pl.constraint.source } : null, uncertain: pl.uncertain ?? null },
+      generation: t.launches.length, launches: t.launches,
+      yielded: t.yielded ?? null, publication: t.publication ?? null, refusal: t.refusal ? { seq: t.refusal.seq, at: t.refusal.at, by: t.refusal.by } : null,
+      assignment: t.assignment ?? null, takenUp: t.takenUp ?? null, closed: t.closed ? { seq: t.closed.seq, at: t.closed.at, by: t.closed.by } : null,
+      resolutions: (t.resolutions ?? []).map(x => ({ seq: x.seq, at: x.at, by: x.by, action: x.action, ...(x.to ? { to: x.to } : {}) })),
+      next: nx, owner, trigger: TRIGGER[t.phase],
+      hold: h ? { kind: h.kind, human: h.kind === 'stopped' || !!h.handoff, cause: h.cause?.code ?? null } : null,
+      recordSeq: r.seq, store, absent, unavailable, contradictions,
+    }
+  })
 }
 
 export const runKeyOf = (r: ObservedRun) => runKey({ workflow: r.identity.workflow, run: r.identity.run })

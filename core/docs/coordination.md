@@ -110,13 +110,16 @@ What prompts warden to look is an **event** (`coordination_events`):
 | `worker-degraded` / `worker-available` (worker_gate p1) | a person closed a remote worker to new runs, or opened it ([workers.md](workers.md) *Accepting new runs*). A job waiting for a closed worker reads `servable: false` (note "closed to new runs"); a run that already worked there goes on |
 | `reconsider` | someone asked for another look (`agdev core coordinate reconsider`): a working agent, recovery, a person |
 | `wake` | a deferral's time came (`--until`) |
+| `transfer` (ch-0012 p3) | a transfer's phase changed (requested, verified, refused, resolved): informational; a **published** transfer with no standing decision is itself a need, whether or not it has a job |
 
 Events are durable and are **taken** by the coordination attempt that had
 them (`agdev core coordinate events --take`; every event older than an attempt is
 taken by it when it ends). Events alone wake nothing: a **turn** (one
 coordination run, `coordination_batches`) is opened when something awaits a
 decision — a job with no decision, a deferral whose time came or whose
-named event happened, a reconsideration request — and no turn is open. The
+named event happened, a reconsideration request, a published transfer
+without a decision (ch-0012 p3, read from the transfers index, so taking
+the event cannot erase it) — and no turn is open. The
 claim, the end of an attempt and the executor's reconcile all call it; a
 burst makes one turn, and events that arrive while it runs are read by it
 (`agdev core coordinate events`) or by the next turn. A turn closes when its
@@ -167,16 +170,46 @@ Without `--basis` the decision applies to what is there now.
 
 **Placement.** `executor.placed` records where a run's node came from at
 creation (`request`, `workflow`, `project`, `default`), and `run.assign`
-keeps who moved it and why. A node the request named, or a node a person
-(anyone outside coordination) assigned last, is a **placement constraint**:
-warden's move is refused (`placement-constraint`, recorded as such) and the
-view says so. A node a workflow, a project or the area's default chose is a
+keeps who moved it and why. A node the request named (`input.placement`), its
+owner's amendment, or a node a person (anyone outside coordination) assigned
+last, is a **placement constraint**: warden's move is refused
+(`placement-constraint`, recorded as such) and the view says so — the queued
+row and the run facts carry `placement {revision, required, source,
+uncertain}` (ch-0012 p1, [workers.md](workers.md#placement-ch-0012-p1)). A
+history that cannot be explained is `uncertain`, and nothing moves it
+automatically. A node a workflow, a project or the area's default chose is a
 preference warden may change; its own moves are not constraints. A move
 happens between attempts only; a run with a retained session gets a new one
 on the other node (the record replaces it at the next attempt), worker-held
 files follow the worker's publication, and a dependency the other node lacks
 is a fact in the view (the worker's profiles and host facts), not something
 this operation checks.
+
+**Bound to a placement** (ch-0012 p1, store version 13). Every decision
+records the placement revision it was made at (`decisions.placement`; after
+its own move, the new one). A `start` — warden's or a rule's — admits only
+while the run is still at that revision on that worker: after a move (away,
+or away and back) an earlier start no longer authorizes anything, the job
+awaits a decision again with a note saying why, and a `reconsider` event
+makes it visible to the next turn. A `defer` is about time and survives a
+move; a hold is the record's and is untouched. A row from before revisions
+were kept counts only when made after the run's last placement change.
+
+**What a decision did.** `start`, `defer` and `assign` answer `effects`
+(`assigned {from, to, revision}`, `standing {worker, revision}`, `admitted
+{job, worker}`, `deferred`, `queuedJob`) and, when no job is queued,
+`blockers`: what the run waits for, who acts next and what wakes it (an open
+attempt, a hold, a node's external wait with its holder and deadline, no owed
+input). A permission or a move alone starts nothing; a job-scoped start with
+no job stays refused (`no-job`). `agdev core coordinate … --json` carries both
+beside the notes.
+
+| Historical decision | Behaviour now |
+| --- | --- |
+| 1423 (admit.idle started a request bound to a GPU worker on studio) | A direct delegation declaring `--node <gpu-worker>` creates the child on that worker; idle capacity on studio cannot admit it. A text-only request stays unconstrained until its producer names the worker (ch-0012 p2) |
+| 1430 (start, scope run, no job, after a move) | Answers `standing` on the worker at the new revision, `queuedJob: null`, and the blockers: the node's external wait (holder, deadline) and no owed input |
+| 1432 (start with no job, then an instruction) | The instruction queues a resume job; the standing start (same revision) admits it; the claim begins the attempt — each a separate fact |
+| 1444 (move refused during an open attempt) | Still refused; a standing start on studio could still admit a job before the move is recorded (fenced from an accepted transfer in ch-0012 p3) |
 
 **Racing.** Decisions and claims are serialized in the store: two decisions
 on one job leave the later one in force and the earlier `superseded`; a
@@ -200,7 +233,41 @@ warden decides from — small, with deeper reads on demand:
   scheduled piece with whether it may wait and when it should start,
   big_long_task p2), what is ready, whether its worker can serve it now, the placement
   constraint, the basis token;
-- recent decisions, pending events, the open turn, a stall, recent turns.
+- recent decisions, pending events, the open turn, a stall, recent turns;
+- (ch-0012 p3) open transfers, with or without a job: run, node, source and
+  target worker, phase, who holds the next move and what it waits for, the
+  source checkpoint and its state, the placement revision, the transfer's
+  `uid`, and whether it awaits a decision.
+
+### Transfers (ch-0012 p3)
+
+A transfer ([runs.md *Transfers*](runs.md#transfers-ch-0012-p3)) reaches
+coordination once WFE verified the source's publication (`published`).
+Coordination decides it like a move, with the transfer's facts:
+
+- **approve**: `agdev core coordinate assign <run> --worker <target>` (the
+  assignment is the approval; the continuation is queued at once and awaits
+  admission like any job) or `start <run> --worker <target> --scope run`
+  (approved and admitted for the new placement). Another worker is refused
+  (`transfer-target`); only the owner retargets. Under the run's lock the
+  reducer re-reads the transfer's phase, any open attempt and P1's
+  constraint; an approval is used once.
+- **defer**: `defer <run> --until … --on worker-available`, e.g. while the
+  target is busy or offline. A deferral without a job is kept: it stands
+  until its time or its named event, and an unavailable target does not make
+  coordination look again by itself.
+- **refuse**: `agdev core coordinate refuse <run> --reason …`. Nothing moves;
+  the node stays parked and the refusal stays visible until the owner, a
+  person or a recovery resolves it (`agdev core run transfer-resolve`); a
+  delegating parent is woken through its delegation (`needs-person`). An idle
+  worker is never a reason to send the work elsewhere.
+
+An area without coordination applies the same checks automatically: WFE
+assigns the run to the target as soon as the publication is verified
+(`via: transfer`, movable), and the job waits for that worker like any other.
+The transfer's facts for the observation (P4): its uid, phase and transition
+times, the next actor, the decision, the source checkpoint, the job, the
+attempts and the take-up or refusal, all from the record and this view.
 
 Deeper: `agdev core run show <run> --history`, `agdev core exec status <run>`, `agdev core run
 state`, the attempt's log, `agdev core observe`. Missing facts are shown as missing

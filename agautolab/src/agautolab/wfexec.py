@@ -112,9 +112,12 @@ talks to WFE only (cluster_teamwork p5 removed its Zulip transports).
 from __future__ import annotations
 
 import argparse
+import calendar
+import contextlib
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -184,6 +187,8 @@ SESSION_END_GRACE_SECONDS = 30
 # that armed a Monitor and ended its turn "until it reports" just ended
 # (fixes/checkpoint-removed-paths: voxelarts/freework/run-002, twice). Long
 # work runs in the foreground; waits beyond the attempt are WFE's.
+# fixes/ch0010 p2: harnesses whose command tool the pre-execution check (agautolab.cmdguard) is verified to intercept.
+GUARD_HARNESSES = ("claude_code", "agcode")
 CLAUDE_CODE_DENIED_TOOLS = ("Monitor", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "PushNotification", "RemoteTrigger")
 RECONCILE_SECONDS = 60
 CLAIM_PREPARE_SECONDS = 30 * 60
@@ -200,6 +205,12 @@ QUEUE_UNSUPPORTED_SECONDS = 600.0
 # the next keeper pass when what it says (the lanes' detail) changed. The
 # coordinator calls a worker unavailable after 45 s of silence.
 HEARTBEAT_SECONDS = 15.0
+# fixes/stall p4: how often the heartbeat's Godot inventory is taken again.
+GODOT_INVENTORY_SECONDS = 30.0
+# fixes/stall p5: managed processes (agautolab.procsup). How often the keeper reconciles them, and how often it
+# reports durable ones to the coordinator (results, and the stops it asks for) while any is outstanding.
+MANAGED_RECONCILE_SECONDS = 10.0
+MANAGED_SYNC_SECONDS = 15.0
 # failure_farming p3 (docs/workers.md *Agent login*): how often the executor checks the agent's login on its host;
 # also at start and at once after an attempt it ran ended with a non-zero exit. The result travels with the heartbeat.
 LOGIN_CHECK_SECONDS = 600
@@ -239,7 +250,7 @@ GATE = (
     "os.close(fd)\n"
     "go==b'go' or sys.exit(75)\n"
     "pid=os.fork()\n"
-    "pid or os.execvp(sys.argv[3],sys.argv[3:])\n"
+    "pid or (os.environ.__setitem__('AGDEV_ATTEMPT_LEADER',str(os.getppid())),os.execvp(sys.argv[3],sys.argv[3:]))\n"
     "[signal.signal(s,signal.SIG_IGN) for s in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP)]\n"
     "st=os.waitpid(pid,0)[1]\n"
     "w='signal %s'%signal.Signals(os.WTERMSIG(st)).name if os.WIFSIGNALED(st) else 'exit %d'%os.WEXITSTATUS(st)\n"
@@ -290,6 +301,16 @@ class Settings:
     # executor names its area's exec store; a remote worker names its worker root (worker.json, its claim state).
     exec_store: Path | None = None
     worker_area: Path | None = None
+
+    @property
+    def procs_root(self) -> Path:
+        """Where managed processes keep their instances (fixes/stall p5): beside the exec store on the
+        coordinator's host, in the worker root's .local on a remote worker."""
+        if self.exec_store is not None:
+            return self.exec_store.parent.parent / "procs"
+        if self.worker_area is not None:
+            return self.worker_area / ".local" / "procs"
+        return AGAUTOLAB_ROOT / ".local" / "procs"
 
     @staticmethod
     def load(path: Path = SETTINGS) -> "Settings":
@@ -599,6 +620,24 @@ class Executor:
         # outlast the two minutes after which a reconcile calls such a row lost.
         self.claiming: float | None = None
         self._gpu: tuple[float, list[dict]] = (0.0, [])
+        # fixes/stall p4: the Godot inventory (read-only, agautolab.godotps) and
+        # the project services' pids it attributes processes to.
+        self._godot: tuple[float, dict | None] = (0.0, None)
+        self.service_pids: dict[int, str] = {}
+        # fixes/stall p5: managed processes. Whether the held attempts are known completely (after a successful
+        # adopt), the last reconcile and sync, their summaries, and this host's capabilities (self-tested once).
+        self.managed_authoritative = False
+        self._managed: tuple[float, list[dict]] = (0.0, [])
+        self.last_managed_sync = 0.0
+        self.managed_caps: dict | None = None
+        self.isolation: tuple[float, float, dict] | None = None  # fixes/ch0010 p3: (probed at, isolation.json mtime, facts)
+        # fixes/stall p6: the last scan's own facts (when it ran, its generation, whether it read every record),
+        # kept apart from the heartbeat's time: a failed scan keeps the last observations and says so.
+        self.managed_scan: dict = {"at": None, "generation": None, "lastSuccess": None, "complete": None, "status": "never", "problem": None}
+        # Guarded cleanup repairs the coordinator dispatched (receipts being worked on now; one at a time).
+        self.repairs_running: set[str] = set()
+        self.repair_lock = threading.Lock()
+        self.present_running: set[str] = set()  # fixes/stall p7: openings and stops being carried out here
         # The default lane's executor holds one executor per extra lane
         # (project_migration p8); each owns its attempts, their stops and ends.
         self.lanes: dict[str, Executor] = {}
@@ -661,13 +700,15 @@ class Executor:
             env = {"WFE_SESSION_MODE": session.mode, "WFE_SESSION_ID": session.id} if session else {}
             return list(self.s.agent_command), "trial command", env
         agent = resolve_spec_role(SPEC, ROLE, profile_override=profile or self.s.profile)
+        guard_args, guard_env = self.command_guard(agent.harness)
         argv = build_argv(
             agent, allowed_tools=agent.allowed_tools, skip_permissions=agent.harness in ("claude_code", "agy"),
             stream=True, cwd=cwd, timeout=self.s.timeout_seconds, session=session,
-            extra_args=["--disallowedTools", " ".join(CLAUDE_CODE_DENIED_TOOLS)] if agent.harness == "claude_code"
-            else ["--max-turns", str(self.s.agcode_max_turns), "--deadline-s", str(int(self.s.timeout_seconds))] if agent.harness == "agcode" else None,
+            extra_args=["--disallowedTools", " ".join(CLAUDE_CODE_DENIED_TOOLS), *guard_args] if agent.harness == "claude_code"
+            else ["--max-turns", str(self.s.agcode_max_turns), "--deadline-s", str(int(self.s.timeout_seconds))] if agent.harness == "agcode"
+            else guard_args or None,
         )
-        env = dict(agent.environment)
+        env = {**dict(agent.environment), **guard_env}
         if agent.harness == "agcode":
             # ultracheap_task p1: agcode with the executor's request timeout (agautolab/agcode_run.py).
             argv = [("agautolab.agcode_run" if a == "agag.agcode" else a) for a in argv]
@@ -676,7 +717,48 @@ class Executor:
             # ochestration_knowledge p3: the model's declared thinking effort, sent as output_config.effort.
             if agent.model_options.get("effort"):
                 env["AGCODE_EFFORT"] = str(agent.model_options["effort"])
+            # A model served elsewhere than the provider's default endpoint (e.g. localllm/mistral5-flash) declares its
+            # own `base_url`; agcode reads it as AGCODE_BASE_URL. The instance overlay's provider base_url
+            # (`--base-url`) still wins when set.
+            if agent.model_options.get("base_url") and not agent.provider_base_url:
+                env["AGCODE_BASE_URL"] = str(agent.model_options["base_url"])
         return argv, f"{agent.harness} / {agent.model}", env
+
+    def command_guard(self, harness: str) -> tuple[list[str], dict[str, str]]:
+        """fixes/ch0010 p2: the pre-execution command check (agautolab.cmdguard) for this harness, as launch flags
+        and environment, applied to new and resumed sessions alike (the flags are built for every launch).
+
+        Claude Code: a PreToolUse hook for Bash in ``--settings`` (session-only, merged with the person's own
+        settings, which are never changed). agcode: its ``run`` tool is wrapped in ``agcode_run``
+        (``AGDEV_GUARD_MODE``). Unsupported (reported in the facts; P3 covers what no hook does): codex 0.163 runs
+        a configured hook only once it is trusted in the person's own Codex config (a reviewed ``trusted_hash``),
+        which this executor does not write; gemini_cli and agy (no verified blocking interface); a trial command.
+
+        Mode per worker: ``<procs root>/../command-guard.json`` ``{"mode": "enforce"|"observe"|"off",
+        "harnesses": {"codex": "observe", …}}``; default ``enforce`` for the supported harnesses."""
+        mode = self.guard_mode(harness)
+        if harness not in GUARD_HARNESSES or mode == "off":
+            return [], {}
+        env = {"AGDEV_GUARD_MODE": mode, "AGDEV_GUARD_LOG": str(self.s.procs_root.parent / "guard" / "decisions.jsonl"),
+               "AGDEV_GUARD_HARNESS": harness}
+        hook = f"{shlex.quote(sys.executable)} -I -m agautolab.cmdguard hook claude_code"
+        if harness == "claude_code":
+            return ["--settings", json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook, "timeout": 30}]}]}})], env
+        return [], env  # agcode: agcode_run reads AGDEV_GUARD_MODE
+
+    def guard_mode(self, harness: str) -> str:
+        try:
+            cfg = json.loads((self.s.procs_root.parent / "command-guard.json").read_text())
+        except Exception:  # noqa: BLE001 - absent or unreadable: the default
+            cfg = {}
+        m = str(((cfg.get("harnesses") or {}).get(harness)) or cfg.get("mode") or "enforce")
+        return m if m in ("enforce", "observe", "off") else "enforce"
+
+    def guard_facts(self) -> dict:
+        """What the heartbeat says of the command check: policy, and per harness its mode or `unsupported`."""
+        from agautolab import cmdguard
+        return {"policy": cmdguard.POLICY, "harnesses": {h: (self.guard_mode(h) if h in GUARD_HARNESSES else "unsupported")
+                                                         for h in ("claude_code", "codex", "agcode", "gemini_cli", "agy")}}
 
     def session_stored(self, profile: str | None, session_id: str) -> bool | None:
         """Whether this host still holds the conversation to resume."""
@@ -707,7 +789,8 @@ class Executor:
                 f"This is a new attempt of the same run, continuing your conversation, but {session.get('reconstruct') or 'it may no longer hold its beginning'}: "
                 "what it said earlier may be summarized or missing. So the run's instructions follow in full, as a new "
                 "session gets them. Where they or the record differ from what you remember, they decide. Every earlier "
-                "attempt id in this conversation is ended, and processes you started in earlier attempts are gone.", "",
+                "attempt id in this conversation is ended, and processes you started in earlier attempts are gone, except durable "
+                "managed jobs (agdev core process), which the run's state lists with their handles.", "",
             ]
         intro = request_intro(claim)
         if intro:
@@ -741,7 +824,8 @@ class Executor:
             f"# This attempt: {attempt}", "", SPELLING_NOTE, "",
             f"This is a new attempt of the same run, continuing your conversation. Your attempt is now {attempt} "
             "(WFE_ATTEMPT in your environment); every earlier attempt id in this conversation is ended, and a "
-            "report carrying one is refused. Processes you started in earlier attempts are gone.",
+            "report carrying one is refused. Processes you started in earlier attempts are gone, except durable managed jobs "
+            "(agdev core process), which the state below lists with their handles.",
             "What you remember is context, not record: what was answered, accepted, held or completed is what "
             "the run's record says now.", "",
             claim["continuation"],
@@ -788,6 +872,12 @@ class Executor:
         # sits below the profile's and the run's own variables. Secrets of services never do.
         cluster_env = {k: v for k, v in (claim.get("serviceEnv") or {}).items() if isinstance(k, str) and isinstance(v, str)}
         env = {**os.environ, **cluster_env, **extra_env, **self.s.env, "WFE_ATTEMPT": attempt, "PWD": str(cwd), "NO_COLOR": "1"}
+        # fixes/stall p5: `agdev core process` starts managed processes through this host's supervisor.
+        env["AGDEV_PROCS_ROOT"] = str(self.s.procs_root)
+        env["AGDEV_PROCSUP"] = json.dumps([sys.executable, "-m", "agautolab.procsup"])
+        env["AGDEV_PROCSUP_RELEASE"] = str(AGAUTOLAB_ROOT)
+        if env.get("AGDEV_GUARD_MODE"):
+            env["AGDEV_GUARD_WORKER"] = str(claim.get("worker") or "")  # fixes/ch0010 p2: named in the check's records
         # better_git_strategy p1: the folder around the checkout (the run envelope:
         # declared run files, staged inputs, run-local outputs) and the project
         # workspace it came from; a remote worker's claim names its own envelope.
@@ -817,6 +907,7 @@ class Executor:
         self.hold(Running(attempt, proc, time.monotonic(), log=log, session_id=sid, attached=not sid, lane=str(claim.get("lane") or self.lane)))
         try:
             self.wfe("exec", "started", attempt, "--pid", str(proc.pid))
+            self.bind_attempt(claim, proc.pid)
             self.open_gate(gate_w)
         finally:
             os.close(gate_w)  # before `go`: EOF, and the gate exits without starting the harness
@@ -891,7 +982,29 @@ class Executor:
 
     # ---- one tick ----------------------------------------------------------------
 
+    def bind_attempt(self, claim: dict, gate_pid: int) -> None:
+        """fixes/ch0010 p2: the attempt's launch binding (gate identity, run creation UID, worker, run, node), written
+        before the gate opens. `agdev core process` verifies a caller against it; without it a managed start or stop
+        from this attempt is refused (never widened), so a failure here is raised: the attempt is not released."""
+        from agautolab import procsup
+        ref = claim.get("ref") or {}
+        procsup.bind_attempt(self.s.procs_root, claim["attempt"]["id"], gate_pid, {
+            "worker": claim.get("worker"), "runUid": claim.get("runUid"), "workspace": (claim.get("workspace") or {}).get("id"),
+            "workflow": ref.get("workflow"), "run": ref.get("run"), "node": (claim.get("attempt") or {}).get("node")})
+
+    def end_managed(self, attempt: str) -> None:
+        """fixes/stall p5: an attempt that ends takes its attempt-scope managed processes with it (a request
+        their supervisors carry out; durable jobs are untouched)."""
+        try:
+            from agautolab import procsup
+            for x in procsup.end_attempt(self.s.procs_root, attempt):
+                self.log(f"attempt {attempt}: managed process {x.get('id')} asked to stop (attempt ended)")
+        except Exception as error:  # noqa: BLE001 - the keeper's reconcile tries again
+            self.log(f"attempt {attempt}: managed processes not stopped yet: {error}")
+
     def stop_group(self, r: Running, why: str) -> None:
+        if r.term_sent is None:
+            self.end_managed(r.attempt)
         now = time.monotonic()
         try:
             if r.term_sent is None:
@@ -963,11 +1076,21 @@ class Executor:
                 self.log(f"agent login check: {'ok' if login['ok'] else 'FAILED'} ({login.get('detail')})")
             self.login = login
         if self.last_beat is None or beat - self.last_beat >= HEARTBEAT_SECONDS or detail != self.last_detail:
+            if self.last_beat is None and self._managed[0] == 0.0:
+                self.managed_pass()  # fixes/stall p7: a presentation just opened or stopped goes out with a fresh scan
             facts: dict = {"load": self.host_load()}
             if self.login is not None:
                 facts["agentLogin"] = {"claude": self.login}
-            self.wfe("exec", "heartbeat", "--pid", str(os.getpid()), "--detail", detail, "--facts-json", json.dumps(facts))
+            godot = self.godot_inventory()
+            if godot is not None:
+                facts["godot"] = godot
+            facts["managed"] = self.managed_facts()
+            facts["display"] = self.display_facts()
+            answer = self.wfe("exec", "heartbeat", "--pid", str(os.getpid()), "--detail", detail, "--facts-json", json.dumps(facts))
             self.last_beat, self.last_detail = beat, detail
+            self.take_repairs(answer)
+            self.take_presentations(answer)
+        self.managed_pass()
         # The keeper runs beside the ticks (p4): no reconcile judges a launch in
         # progress. Bounded, so a stuck claim cannot stop reconciliation for good.
         now = time.monotonic()
@@ -1061,6 +1184,332 @@ class Executor:
             if gpus:
                 out["gpu"] = gpus
         return out
+
+    def managed_pass(self) -> None:
+        """fixes/stall p5 (docs/workers.md *Managed processes*): reconcile this host's managed processes against
+        the attempts held now (an attempt-scope instance of an attempt that ended, or whose harness is gone, is
+        stopped; a lost supervisor's durable job is adopted), then report durable results to the coordinator and
+        carry out the stops it asks for. A failure is logged; the next pass retries."""
+        from agautolab import procsup
+        at, _ = self._managed
+        if time.monotonic() - at < MANAGED_RECONCILE_SECONDS:
+            return
+        root = self.s.procs_root
+        if not root.is_dir():
+            self._managed = (time.monotonic(), [])
+            return
+        holding = [r.attempt for ex in self.executors() for r in ex.held()]
+        stops: dict[str, str] = {}
+        pending = procsup.deliveries(root)
+        active = [x for x in self._managed[1] if x.get("scope") == "durable" and x.get("state") != "ended"]
+        # fixes/stall p6: an instance whose cleanup is not verified, an unreadable record and a repair the
+        # coordinator has not acknowledged keep the sync going after any result was delivered.
+        unsettled = [x for x in self._managed[1] if x.get("state") == "unreadable" or (x.get("state") == "ended" and ((x.get("cleanupNow") or x.get("cleanup") or {}).get("state") != "verified"))]
+        repaired = procsup.repairs_unacked(root)
+        if (pending or active or unsettled or repaired) and time.monotonic() - self.last_managed_sync >= MANAGED_SYNC_SECONDS:
+            try:
+                report = {"instances": [x for x in self._managed[1] if x.get("scope") == "durable" or x in unsettled], "results": pending, "repairs": repaired}
+                answer = self.wfe("exec", "process-sync", "--report-json", json.dumps(report))
+                self.last_managed_sync = time.monotonic()
+                for a in answer.get("acks", []) if isinstance(answer, dict) else []:
+                    procsup.ack(root, a["id"], a["receipt"])
+                    self.log(f"managed process {a['id']}: result recorded ({a['receipt']})")
+                for a in answer.get("repairAcks", []) if isinstance(answer, dict) else []:
+                    procsup.repair_ack(root, a["id"], a["receipt"])
+                    self.log(f"managed process {a['id']}: repair {a['receipt']} recorded by the coordinator")
+                # fixes/ch0010 p2: a coordinator of p2 answers structured obligations (handle, launch, run UID, cause,
+                # receipt), checked against the record before they apply; `stops` (handle → reason) is its lifecycle
+                # subset for workers before p2, read only when no obligation list came.
+                obl = answer.get("obligations") if isinstance(answer, dict) else None
+                if isinstance(obl, list):
+                    stops = {str(o["id"]): o for o in obl if isinstance(o, dict) and isinstance(o.get("id"), str)}
+                else:
+                    stops = {str(k): str(v) for k, v in ((answer.get("stops") or {}) if isinstance(answer, dict) else {}).items()}
+            except Exception as error:  # noqa: BLE001 - kept; retried at the next sync
+                self.log(f"managed processes: report not delivered yet: {error}")
+        started = time.time()
+        try:
+            summaries = procsup.reconcile(root, holding, self.managed_authoritative, stops=stops or None)
+        except Exception as error:  # noqa: BLE001 - said; the next pass retries
+            self.log(f"managed processes: reconcile failed: {error}")
+            # The last observations stay, under their own (older) inspection time; the failure is reported.
+            self.managed_scan.update(status="error", problem=type(error).__name__, failedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            self._managed = (time.monotonic(), self._managed[1])
+            return
+        complete = not any(x.get("state") == "unreadable" for x in summaries)
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))
+        self.managed_scan.update(at=at, generation=int(started * 1000), lastSuccess=at, complete=complete, status="ok" if complete else "incomplete",
+                                 problem=None if complete else "a record could not be read", failedAt=None)
+        self._managed = (time.monotonic(), summaries)
+        if time.monotonic() - getattr(self, "_managed_pruned", 0.0) > 3600:
+            self._managed_pruned = time.monotonic()
+            try:
+                for gone in procsup.prune(root):
+                    self.log(f"managed process {gone}: record removed (ended over 7 days ago, result recorded, cleanup verified)")
+                for gone in procsup.prune_bindings(root):
+                    self.log(f"attempt {gone}: launch binding removed (its gate is gone)")
+            except Exception as error:  # noqa: BLE001 - kept; the next hour retries
+                self.log(f"managed processes: prune failed: {error}")
+            self.prune_bundles()
+
+    def managed_facts(self) -> dict:
+        """What the heartbeat carries of managed processes: this host's capabilities and every instance not
+        ended or ended in the last hour (summaries: no command lines, paths or control data)."""
+        from agautolab import procsup
+        if self.managed_caps is None:
+            try:
+                self.managed_caps = procsup.capabilities(self.s.procs_root, release=str(AGAUTOLAB_ROOT))
+            except Exception as error:  # noqa: BLE001 - reported
+                self.managed_caps = {"durable": False, "error": str(error)}
+            if "selfTest" not in self.managed_caps:
+                threading.Thread(target=self.managed_self_test, daemon=True, name="procsup-selftest").start()
+        recent = time.time() - 3600
+        keep = []
+        for x in self._managed[1]:
+            ended = x.get("ended")
+            # fixes/stall p6: past the hour too while its cleanup is not verified, its record cannot be read, or a
+            # repair's receipt is not acknowledged: an obligation never leaves the report by age alone.
+            unsettled = x.get("state") == "unreadable" or ((x.get("cleanupNow") or x.get("cleanup") or {}).get("state") != "verified" and x.get("state") == "ended") \
+                or ((x.get("repair") or {}).get("receipt") and not (x.get("repair") or {}).get("acked"))
+            # A repair restarts the hour: Observer verifies it from a later inspection of the same launch, after the
+            # coordinator acknowledged the receipt (fixes/stall p6 step 5: an old end made it vanish at once).
+            last = max((v for v in (ended, (x.get("repair") or {}).get("at")) if v), default=None)
+            if x.get("state") != "ended" or not last or unsettled or calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ")) > recent:
+                keep.append(x)
+        scan = dict(self.managed_scan)
+        return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "status": "ok" if scan.get("status") == "ok" else scan.get("status"),
+                "capabilities": self.managed_caps, "inspection": {**scan, "everyMs": int(MANAGED_RECONCILE_SECONDS * 1000), "reportMs": int(HEARTBEAT_SECONDS * 1000)},
+                "instances": keep, "stopAuth": procsup.STOP_AUTH, "commandGuard": self.guard_facts(), "isolation": self.isolation_facts()}
+
+    def isolation_facts(self) -> dict:
+        """fixes/ch0010 p3: whether this worker can run attempts under leased execution identities (pool, launcher,
+        sudoers rule, protected paths), probed hourly and whenever isolation.json changes. Readiness only: no account
+        path, no credential."""
+        from agautolab import leases
+        conf = self.s.procs_root.parent / "isolation.json"
+        try:
+            mtime = conf.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if self.isolation is None or self.isolation[1] != mtime or time.monotonic() - self.isolation[0] > 3600:
+            try:
+                facts = leases.probe(self.s.procs_root)
+            except Exception as error:  # noqa: BLE001 - reported as a blocker
+                facts = {"schema": leases.FACTS_SCHEMA, "ready": False, "blockers": [f"probe failed: {error}"]}
+            self.isolation = (time.monotonic(), mtime, facts)
+        return self.isolation[2]
+
+    def take_repairs(self, answer: object) -> None:
+        """fixes/stall p6: guarded cleanup repairs the coordinator dispatched with its heartbeat answer. Each runs
+        once at a time in a thread of its own (it may wait for a supervisor); the same receipt again returns its
+        recorded outcome. A request past its validity is refused by procsup. Its outcome goes to the next sync."""
+        from agautolab import procsup
+        for r in (answer.get("cleanups") or []) if isinstance(answer, dict) else []:
+            receipt = str(r.get("receipt") or "")
+            with self.repair_lock:
+                if not receipt or receipt in self.repairs_running:
+                    continue
+                self.repairs_running.add(receipt)
+
+            def work(r=r, receipt=receipt) -> None:
+                try:
+                    out = procsup.repair(self.s.procs_root, str(r["handle"]), receipt=receipt, launch=str(r["launch"]), expect_revision=int(r["expectRevision"]),
+                                         incident=str(r.get("incident") or ""), reason=str(r.get("reason") or ""), valid_until=float(r["validUntil"]) if r.get("validUntil") else None,
+                                         generation=self.managed_scan.get("generation"))
+                    self.log(f"managed process {r['handle']}: repair {receipt}: {out.get('state')} {out.get('action') or ''} → {out.get('result') or ''}")
+                    report = {"instances": [], "results": [], "repairs": procsup.repairs_unacked(self.s.procs_root)}
+                except procsup.Refusal as error:
+                    self.log(f"managed process {r.get('handle')}: repair {receipt} refused: {error.code}: {error}")
+                    report = {"instances": [], "results": [], "repairs": [], "refusals": [{"id": r.get("handle"), "receipt": receipt, "code": error.code, "detail": str(error)[:300]}]}
+                except Exception as error:  # noqa: BLE001 - the claim (if any) is settled by reconciliation; the coordinator asks again
+                    self.log(f"managed process {r.get('handle')}: repair {receipt} failed here: {error}")
+                    report = None
+                if report is not None:
+                    try:
+                        answer2 = self.wfe("exec", "process-sync", "--report-json", json.dumps(report))
+                        for a in answer2.get("repairAcks", []) if isinstance(answer2, dict) else []:
+                            procsup.repair_ack(self.s.procs_root, a["id"], a["receipt"])
+                    except Exception as error:  # noqa: BLE001 - the next sync carries it
+                        self.log(f"managed processes: repair outcome not delivered yet: {error}")
+                self._managed = (0.0, self._managed[1])  # the next keeper pass scans again at once
+                with self.repair_lock:
+                    self.repairs_running.discard(receipt)
+            threading.Thread(target=work, daemon=True, name=f"procsup-repair-{receipt[-12:]}").start()
+
+    def display_facts(self) -> dict:
+        """fixes/stall p7: whether this keeper can open a window on a person's display: macOS's graphical (Aqua) session
+        of the keeper's own launchd domain, or an X11/Wayland display on Linux. A passing process self-test or an
+        available worker says nothing of this. `presentations.disabled` in the process root pauses new openings here."""
+        out: dict = {"platform": sys.platform, "session": None, "launch": False}
+        try:
+            if sys.platform == "darwin":
+                name = subprocess.run(["/bin/launchctl", "managername"], capture_output=True, text=True, timeout=3).stdout.strip()
+                out["session"] = "aqua" if name == "Aqua" else (name.lower() or None)
+            elif os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+                out["session"] = "wayland" if os.environ.get("WAYLAND_DISPLAY") else "x11"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        paused = (self.s.procs_root / "presentations.disabled").exists()
+        out["launch"] = out["session"] in ("aqua", "x11", "wayland") and not paused
+        if paused:
+            out["paused"] = True
+        return out
+
+    def take_presentations(self, answer: object) -> None:
+        """fixes/stall p7: native review windows WFE asks this display worker to open or stop (its heartbeat answer).
+        A start is the opening's receipt: the bundle is fetched and verified against the frozen hashes and modes,
+        then procsup starts the viewer under a presentation lifetime and returns once it acknowledged readiness.
+        The same receipt again returns the same instance; a stop is bound to the opening's launch. Outcomes reach WFE
+        in the next heartbeat's managed facts (the next beat is sent at once)."""
+        from agautolab import procsup
+        cmds = (answer.get("presentations") or {}) if isinstance(answer, dict) else {}
+        for kind in ("stops", "starts"):
+            for c in cmds.get(kind) or []:
+                key = f"{kind}:{c.get('handle')}:{c.get('launch')}"
+                with self.repair_lock:
+                    if not c.get("handle") or key in self.present_running:
+                        continue
+                    self.present_running.add(key)
+
+                def work(c=c, kind=kind, key=key) -> None:
+                    root = self.s.procs_root
+                    owner = dict(c.get("owner") or {})
+                    try:
+                        if kind == "stops":
+                            out = procsup.present_stop(root, str(c["handle"]), str(c["launch"]), str(c.get("receipt") or ""), owner, str(c.get("reason") or "stopped by WFE"))
+                            self.log(f"presentation {c['handle']}: stop ({c.get('reason')}): {out.get('state')}")
+                        else:
+                            out = self.present_start(c)
+                            self.log(f"presentation {c['handle']}: {out.get('state')} ready={bool(out.get('ready'))} {((out.get('outcome') or {}).get('detail') or '')[:200]}")
+                    except procsup.Refusal as error:
+                        self.log(f"presentation {c.get('handle')}: {kind[:-1]} refused: {error.code}: {error}")
+                    except Exception as error:  # noqa: BLE001 - WFE dispatches it again while it stands
+                        self.log(f"presentation {c.get('handle')}: {kind[:-1]} failed here: {error}")
+                    self._managed = (0.0, self._managed[1])  # scan again at once
+                    self.last_beat = None  # and report it with the next beat
+                    with self.repair_lock:
+                        self.present_running.discard(key)
+                threading.Thread(target=work, daemon=True, name=f"present-{kind}-{str(c.get('handle'))[-8:]}").start()
+
+    def present_start(self, c: dict) -> dict:
+        from agautolab import procsup
+        root = self.s.procs_root
+        handle, launch, receipt = str(c["handle"]), str(c["launch"]), str(c["receipt"])
+        owner = dict(c.get("owner") or {})
+        d = root / handle
+        if (d / "record.json").is_file():
+            return procsup.summary(procsup.read(d), d)  # the same opening again: never a second launch
+        disp = self.display_facts()
+        if not disp.get("launch"):
+            return procsup.present_refuse(root, handle, receipt, launch, owner, "display", f"no graphical session for this keeper (session {disp.get('session')}{', paused' if disp.get('paused') else ''})")
+        if time.time() > float(c.get("validUntil") or 0):
+            return procsup.present_refuse(root, handle, receipt, launch, owner, "expired", "the dispatch arrived after its validity")
+        try:
+            bundle = self.present_bundle(c)
+        except Exception as error:  # noqa: BLE001 - visible to WFE as the opening's failure
+            return procsup.present_refuse(root, handle, receipt, launch, owner, "bundle", str(error)[:300])
+        exe = bundle / str(c["launch_path"])
+        argv = [str(exe), *[str(a) for a in c.get("args") or []]]
+        resv = {"receipt": receipt, "launch": launch, "validUntil": float(c["validUntil"]), "expires": float(c["expires"]), "readySeconds": float(c.get("readySeconds") or procsup.READY_SECONDS)}
+        return procsup.start(root, ident=handle, receipt=receipt, scope="presentation", owner=owner, argv=argv, deadline=0, cwd=str(bundle),
+                             env={k: v for k, v in os.environ.items() if k not in ("WFE_ATTEMPT",)}, name=f"{owner.get('workflow')}/{owner.get('run')} {owner.get('node')}",
+                             resources={"display": 1}, reservation=resv, release=str(AGAUTOLAB_ROOT))
+
+    def prune_bundles(self) -> None:
+        """fixes/stall p7: a fetched presentation bundle is kept while any presentation instance runs from it or its
+        cleanup is not verified; otherwise removed a day after its last use (fetched again if it is opened again)."""
+        from agautolab import procsup
+        base = self.s.procs_root.parent / "present-bundles"
+        if not base.is_dir():
+            return
+        pinned: set[str] = set()
+        for d in procsup.instances(self.s.procs_root):
+            with contextlib.suppress(Exception):
+                rec = procsup.read(d)
+                if rec.get("scope") == "presentation" and (rec["state"] != "ended" or (procsup.cleanup_now(rec) or {}).get("state") != "verified"):
+                    pinned.add(str(Path((rec.get("params") or {}).get("cwd") or "")).rstrip("/"))
+        for b in base.iterdir():
+            with contextlib.suppress(OSError):
+                if str(b) not in pinned and time.time() - b.stat().st_mtime > 86400:
+                    shutil.rmtree(b, ignore_errors=True)
+                    self.log(f"presentation bundle {b.name}: removed (unused for a day)")
+
+    def present_bundle(self, c: dict) -> Path:
+        """The frozen bundle on this host, by revision: fetched from WFE once, verified file by file (hash, size and
+        executable mode) before any launch; a copy that no longer matches is fetched again, never used."""
+        files = c.get("files") or []
+        rev = str(c.get("revision") or "")
+        if not rev.startswith("sha256:") or not files:
+            raise RuntimeError("the dispatch names no frozen revision or files")
+        base = self.s.procs_root.parent / "present-bundles"
+        dest = base / rev[7:31]
+
+        def verify(where: Path) -> str | None:
+            for f in files:
+                p = where / f["path"]
+                if p.is_symlink() or not p.is_file():
+                    return f"{f['path']} is missing"
+                if p.stat().st_size != int(f["bytes"]):
+                    return f"{f['path']} has another size"
+                h = hashlib.sha256()
+                with p.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                if h.hexdigest() != f["sha256"]:
+                    return f"{f['path']} does not match its frozen hash"
+                if f.get("executable") and not os.access(p, os.X_OK):
+                    return f"{f['path']} lost its executable mode"
+            return None
+        if dest.is_dir() and verify(dest) is None:
+            os.utime(dest)  # its last use (prune_bundles)
+            return dest
+        base.mkdir(parents=True, exist_ok=True)
+        tmp = base / f".fetch-{rev[7:19]}-{os.getpid()}-{threading.get_ident()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        self.wfe("exec", "present-bundle", "--receipt", str(c["receipt"]), "--dest", str(tmp), timeout=1800)
+        for f in files:
+            if f.get("executable"):
+                p = tmp / f["path"]
+                if p.is_file():
+                    p.chmod(p.stat().st_mode | 0o755)
+        problem = verify(tmp)
+        if problem:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise RuntimeError(f"the fetched bundle does not match revision {rev[7:19]}: {problem}")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.replace(tmp, dest)
+        return dest
+
+    def managed_self_test(self) -> None:
+        """Once per boot and release: the supervisor's disposable self-test (sleep only); durable jobs are enabled
+        on this host only once it passed."""
+        from agautolab import procsup
+        try:
+            caps = procsup.capabilities(self.s.procs_root, self_test=True, release=str(AGAUTOLAB_ROOT))
+            self.log(f"managed processes: self-test {'passed' if caps.get('durable') else 'FAILED'}: {json.dumps(caps.get('selfTest'))[:600]}")
+        except Exception as error:  # noqa: BLE001 - reported as not enabled
+            caps = {"durable": False, "error": str(error)}
+            self.log(f"managed processes: self-test could not run: {error}")
+        self.managed_caps = caps
+        self.last_beat = None  # the result goes out with the next beat
+
+    def godot_inventory(self) -> dict | None:
+        """This host's Godot processes (fixes/stall p4; agautolab.godotps), at
+        most every GODOT_INVENTORY_SECONDS: read-only evidence with the
+        heartbeat; nothing is ever stopped from it. A failure is reported as
+        an unavailable inventory, never as an empty one."""
+        at, last = self._godot
+        if last is not None and time.monotonic() - at < GODOT_INVENTORY_SECONDS:
+            return last
+        from agautolab import godotps
+        attempts = {r.proc.pid: r.attempt for ex in self.executors() for r in ex.held() if r.proc is not None}
+        try:
+            report = godotps.inventory(attempts=attempts, services=self.service_pids)
+        except Exception as error:  # noqa: BLE001 - reported as unavailable
+            report = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "status": "unavailable", "detail": str(error), "processes": []}
+        self._godot = (time.monotonic(), report)
+        return report
 
     def tend(self, r: Running, due: dict) -> str:
         """One attempt's tick: stop or time out, read its session id, and end
@@ -1185,10 +1634,14 @@ class Executor:
         """The attempt's leader is gone: clear its group and record the end.
         A failure to record keeps the attempt current; the next tick retries."""
         code = r.proc.poll()
+        self.end_managed(r.attempt)
         try:  # the leader is gone; the group may still hold children
             os.killpg(r.proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+        with contextlib.suppress(Exception):
+            from agautolab import procsup
+            procsup.unbind_attempt(self.s.procs_root, r.attempt)
         args = ["exec", "finished", r.attempt]
         if getattr(r.proc, "lost", False):
             args += ["--lost"]  # an adopted process gone without an exit file
@@ -1257,6 +1710,7 @@ class Executor:
         except Exception as error:  # noqa: BLE001 - the reconcile handles it later
             self.log(f"adopt: not checked: {error}")
             return
+        self.managed_authoritative = isinstance(live, list)
         for a in live if isinstance(live, list) else []:
             lane = a.get("lane") or DEFAULT_LANE
             # An ordinary lane this process does not serve as a loop of its own
@@ -1321,6 +1775,8 @@ class Executor:
                     self.log(f"services: {line}")
                 if not answer.get("services"):
                     wait = SERVICES_IDLE_SECONDS
+                self.service_pids = {int(x["pid"]): f"{x.get('project')}/{x.get('service')}" for x in answer.get("services") or []
+                                     if isinstance(x, dict) and isinstance(x.get("pid"), int)}
                 failures.ok()
             except Exception as error:  # noqa: BLE001 - said; the next pass retries
                 wait = max(SERVICES_SECONDS, failures.failed(error))

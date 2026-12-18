@@ -100,7 +100,7 @@ export interface ReviewRound {
   // (agdev core review prepare --trial): a reference there is written by the service only for it.
   trial?: string
   state: ReviewState
-  starts: { n: number; at: string; by: string; via: string; seq: number }[]
+  starts: { n: number; at: string; by: string; via: string; seq: number; native?: { worker: string; hours: number } }[] // native: the display PC and lifetime this start authorized (fixes/stall p7)
   serving: SubjectServing[] // latest per subject
   decision: ReviewDecision | null
   // Cleanup after approval (or of a cancelled round); `owner` after requested
@@ -178,8 +178,16 @@ export function roundLine(r: ReviewRound): string {
 
 // A round as the views read it (server/reviews.ts view): each subject as it
 // is served now — a link resolved from the host's state, never replayed.
+// fixes/stall p7: a native subject's opening as WFE knows it now (recorded intent beside the display worker's evidence).
+export interface NativeSubjectView {
+  worker: string; state: string; expires: string | null; closer: string | null; requestedBy: string | null; ready: string | null
+  stop: { reason: string; at: string; dispatched: string | null } | null
+  closure: { at: string; reason: string; detail: string; launch: string } | null
+  evidence: { state: string | null; ready: boolean; workerAgeSeconds: number | null; fresh: boolean; why: string | null }
+  manual: string
+}
 export interface SubjectView extends ReviewSubject {
-  status: 'available' | 'failed' | 'not-started' | 'stopped' | 'kept' | 'handed' // kept / handed: cleanup left it serving (kept, or for its own unfinished run)
+  status: 'available' | 'failed' | 'not-started' | 'stopped' | 'kept' | 'handed' | 'closed' // kept / handed: cleanup left it serving (kept, or for its own unfinished run); closed: a native window that ended (fixes/stall p7)
   owner: string | null // who serves it on after cleanup (kept or handed)
   url: string | null // resolved from this host's state now, never replayed
   local: boolean
@@ -189,5 +197,6 @@ export interface SubjectView extends ReviewSubject {
   detail: string
   newer: string[] // later presentations of the owning run (shown beside it, never replacing it)
   usedBy: string[] // other rounds that use the same instance
+  native?: NativeSubjectView | null // fixes/stall p7: a desktop app opened on a display PC (no link)
 }
 export interface RoundView extends ReviewRound { text: string; subjectsNow: SubjectView[]; workspace: string; workflow: string; runId: string; page: string | null }

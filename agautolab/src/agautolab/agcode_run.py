@@ -81,5 +81,16 @@ def _run(*args, on_event=None, **kwargs):
 agcode.MessagesClient = _Client
 agcode.run = _run
 
+# fixes/ch0010 p2: the `run` tool behind the pre-execution command check (agautolab.cmdguard): a refused command
+# returns the refusal as its result and nothing of it runs. Every preset that offers `run` gets the wrapped one.
+if (os.environ.get("AGDEV_GUARD_MODE") or "off") != "off":
+    from agautolab.cmdguard import guard_tool_run
+
+    _guarded = guard_tool_run(agcode.tool_run)
+    agcode.tool_run = _guarded
+    for _name, _tools in list(agcode.TOOL_PRESETS.items()):
+        agcode.TOOL_PRESETS[_name] = tuple(agcode.Tool(t.spec, _guarded) if t.name == "run" else t for t in _tools)
+    agcode.DEFAULT_TOOLS = agcode.TOOL_PRESETS["default"]
+
 if __name__ == "__main__":
     sys.exit(agcode.main())

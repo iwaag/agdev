@@ -20,7 +20,10 @@ task is closed within the hour, so a cycle's review or question never reached th
 | `catalog` (ensure_notification p2) | a Catalog item (`shared/catalogItems.ts`) a producer bound as required (`agdev core person request require <ref>`) | the binding is open and the item is open and decidable as shown | `catalog:<ref>` |
 | `acceptance` (p2) | a manifest's open `acceptance` request (`agdev core manifest request-acceptance`) | the draft revision, hash and policy are still the ones asked about | `acceptance:<manifest>@r<revision>#<request>` |
 
-A publisher's scope question is a `question` row (its Catalog card is the same request). A room-only question whose
+A publisher's scope question is a `question` row (its Catalog card is the same request). fixes/stall p3: a question
+bound to a scope proposal — the publisher's own, or a parent's linked question relaying it (`run ask --relays`) —
+has `action.kind: scope-answer` and `action.scope`, the binding (version, digest, event, target, exact keys, and for a
+linked one its `origin`): it is answered with one structured choice on that binding, never words. A room-only question whose
 room closed stays listed (`state: handed-over`, same ID) until answered — a reply naming it reopens the room — unless
 the closer withdrew it with a reason (`close --withdraw-questions`). A reached reservation of a live run that no
 question to the person or review round names is a `fault` (`kind: assignment`) for the run's agent.
@@ -74,7 +77,7 @@ after a restart), `unavailable`, or `unconfigured` (not set up here: nothing can
 to its producer), `assignment` (a wait without its evidence, a reached reservation without a request).
 
 `action.native {ref, revision, opening}` names what the action is bound to: a Catalog item and its revision, a
-publisher proposal's version (`action.kind: scope-answer`), a manifest draft's hash and policy digest
+publisher proposal's version (`action.kind: scope-answer`, with `action.scope` the full binding), a manifest draft's hash and policy digest
 (`manifest-page`), a long task's cycle and the history seq that opened its decision (`task-page`). The owner refuses
 an action whose identity, revision or opening no longer matches; a page shows the replacement instead of acting.
 
@@ -349,7 +352,7 @@ Before anything waits for the person:
 | handoff | the run page (`action.url`): what `text` asks, then the run is resumed by its owner (`agdev core run resume`) |
 | manual | `action.kind: manual-close` (p3): the link (`action.url`) when there is one, and always the checked close `POST <action.api> {op: close, outcome: done|withdrawn, evidence, by, receipt}`; `action.label` is the completion condition. Done needs the evidence that shows it (no secret); withdrawn needs the reason. A manual request is for work the person can attest; a decision whose answer someone needs is a run question or review, answered there, never a manual Done |
 | catalog | the Catalog page at that item (`action.url`, `#/catalog?item=<ref>`); the answer names the suggestion, reading or proposal shown |
-| question with `action.kind: scope-answer` | the Catalog page's versioned selection (`POST api/catalog/publication/answer`); any other answer to that question is refused (409 `scope-answer-required`) |
+| question with `action.kind: scope-answer` | one structured decision on `action.scope` (the Catalog page, `POST api/catalog/publication/answer`, the run page, or `agdev core run answer … --scope`): `approve-all`, `decline-all` or `select`, naming the binding's version, digest and event; words are refused (409 `scope-answer-required`), a stale binding `stale-proposal`, a second decision `scope-answered`. The decider is the person; a linked question's decision is relayed unchanged by its agent (`delegate answer --scope-from`) |
 | acceptance | the manifest page (`action.url`): Accept sends the revision, hash and policy digest shown |
 | action / decision / question / review from a service (`source: service`) | the service's page (`action.url`, `action.kind: service-page`); it checks `action.native` (the opening and revision shown) and refuses a replaced one |
 | decision (p2) | as above; the task page sends `opening` (the seq shown) with Start / End, and a stale page is refused (409 `stale-decision`) |

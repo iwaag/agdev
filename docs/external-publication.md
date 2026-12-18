@@ -188,7 +188,8 @@ resolved against the parent's internal remote; its own contract is read at that 
 | `plan [--rev R]` | the graph: identities, pins, destinations, checkouts, last pairs, problems |
 | `build [--rev R] --out DIR` | every candidate in `DIR/<name>/` with its tree id, search findings, grounds and its **scope change** |
 | `runs [--rev R]` | the project's run records not yet judged (above, *Run records*) |
-| `stage [--rev R] --message M [--scope-answer RUN#Q]` | refused (code `scope`) when the candidate widens what is public and no answer is named; then, per repository, dependencies first: a first publication is a root commit; an update rebuilds the last published candidate, and applies the change from it to the new candidate onto the public head (fetched first). Refuses a checkout whose head is neither the remote nor the staged candidate |
+| `stage [--rev R] --message M [--owner O] [--scope-answer RUN#Q]` | refused (code `scope`) when the candidate widens what is public and no answer is named; with an answer, the decision is resolved and verified first (below, *One bound choice*); then, per repository, dependencies first: a first publication is a root commit; an update rebuilds the last published candidate, and applies the change from it to the new candidate onto the public head (fetched first). Refuses a checkout whose head is neither the remote nor the staged candidate |
+| `verify [--rev R] --owner O --scope-answer RUN#Q` | read only: `stage`'s checks, the decision's included, with nothing written (fixes/stall p3) |
 | `resolve --repo ID --note …` / `abort --repo ID` | after a conflict: accept the resolved checkout (re-searched as the actual candidate) or drop it |
 | `push [--stop-before ID]` | dependencies first; each push only after every gitlink's child commit is on its public branch; the remote is read before (already there → recorded as published, nothing pushed) and after (decides the outcome) |
 | `facts [--rev R] [--runs]` | read only: per repository what is public (the journal's last publication and its scope), every selection with its state (public, selected and not published yet, widening), each `[[local]]` with a known public commit that held it, the staged and conflicted work, the holds, and for a catalog each rule's public form; `--runs` adds `runs` |
@@ -223,9 +224,42 @@ a whole; a contract whose `because` is an adopted `project … publish` rule has
 answered by it, not its run records. A journal from before this records nothing: its last published
 contract counts as answered (`answer:before-improve_publish`).
 
+**One bound choice (fixes/stall p3).** `build` prints the scope change as one `scope_proposal`: stable item keys
+(`<repository> <selection>`), the short `version` (SHA-256 of Python `json.dumps(sort_keys=True)` over the
+repositories' id, candidate tree and source revision and the items' key, repository, selection, group, added files
+and ground), and since P3 the `target` and root revision, each repository's destination, place in the graph
+(`edges`), baseline (the answered basis, the last published revision and tree), `[[local]]` exclusions and
+gitlinks, each item's selection `detail`, and the `digest`: `sha256:` over the whole proposal without `digest` in
+one canonical encoding (sorted keys, no whitespace, UTF-8, no ASCII escaping), shared with WFE's `canonicalJson`.
+
+- **Asked once, bound.** The publisher asks with `agdev core run ask … --scope-proposal scope-proposal.json`. WFE
+  recomputes the version and digest, checks unique keys and a target, writes an immutable copy
+  `scope-proposal.<digest16>.json` in the run folder, and records the binding on the question (version, digest,
+  target, keys, the asking event). One bound question is open per run: a revised proposal withdraws the displaced
+  question first. A question asked before P3 cannot be settled (`scope-binding-legacy`): it is asked again.
+- **One structured decision.** `approve-all`, `decline-all` or `select` (both lists, every key in exactly one),
+  naming the version, digest and event shown; words never settle it. WFE records who decided (the person on a page,
+  the operator at a terminal, or the person's choice on a parent's linked question relayed by its agent: `delegate
+  answer --scope-from`), on what authority, and who transmitted it, and renders the answer's text. A request to
+  publish is no authority; an agent's own choice is refused (`scope-authority-insufficient`). One decision stands
+  (`scope-answered` names the winner); a retry is that decision.
+- **The lookup.** `GET api/catalog/publication/decision?ref=<run>#<q>` (`agdev core catalog publication decision`):
+  the binding, the immutable proposal, the decision with its receipt, and whether it applies; stable codes otherwise.
+- **Verified at staging.** `stage --owner <run> --scope-answer <run>#<q>` (and `verify`) resolve the decision
+  through the lookup (`$WFE_URL`, `127.0.0.1:$WFE_PORT`, or the installation's `[ports] wfe`) and, before the journal
+  or a checkout is touched, check every repository: target, graph, destinations, baselines; the scope change exactly
+  the approved items; the contract the decided one with only the declined items' entries removed and `[[local]]`
+  exclusions grounded on this answer added; the decided candidate rebuilt from its pinned input; the integrated files
+  equal to that permitted reconstruction (a different revision with equal output passes). `scope-decision`: the
+  decision cannot be used (lookup down, undecided, withdrawn, another run or owner). `scope-mismatch`: the candidate is
+  not what it permits. The verification is recorded on the stage operation (`scope_verification`), and each item it
+  approved records the question, receipt and event beside its `answer:<run>` ground. A full decline verifies the
+  exclusions and zero widening, and grants nothing.
+
 **Stop codes.** Every refusal prints `agdev-external-publish [<code>]: <reason>` and exits 1:
 `conflict`, `stale-public-head`, `unavailable-source`, `child-not-public`, `graph`, `contract`,
-`check-failed`, `checkout-state`, `owner`, `busy`, `infrastructure`, `usage`, `rule`, `scope`, `hold`. A workflow maps them to
+`check-failed`, `checkout-state`, `owner`, `busy`, `infrastructure`, `usage`, `rule`, `scope`, `scope-decision`,
+`scope-mismatch`, `hold`. A workflow maps them to
 its next action; the code is a category, the reason says what to look at.
 
 ## Procedures
@@ -430,16 +464,19 @@ at that commit, and the next publication removes it from the head. The public hi
 **Propose publication (widening).** Beside a kept-local item, on ticked unjudged run records, or in words
 (*Propose something else*): the page asks the publisher (`publish`, with the items and the words). Proposing
 approves nothing: the publisher judges the items against the owner's rules, prepares and assesses the candidate,
-and, if it widens the scope, attaches the build's `scope_proposal` (`scope-proposal.json`: the items with stable
-keys and a version over the candidate trees) and asks once.
+and, if it widens the scope, asks once bound to the build's `scope_proposal` (`run ask --scope-proposal`, above,
+*One bound choice*).
 
 **Answering, with exceptions.** The question appears under **Waiting for you** (and the project's row points to
-it) as one proposal: every item ticked; untick what should stay local; **Approve all** or **Approve N, keep M
-local**; optional words. The answer is one `question.answer` on the publisher's run in your name, with a block
-`agdev-scope-answer` (`version`, `approve`, `decline`); the publisher writes each declined item as a `[[local]]`
-(`because = "answer:<run>"`) and stages with `--scope-answer <run>#<question>`. A proposal that changed since the
-page read it is refused (*stale*), nothing is answered, and the ticks and words stay; the same answer sent twice
-is recorded once. A question without a proposal is answered in words.
+it) as one proposal, by repository, each item with the files it adds and its ground: **Approve all N**, **Approve
+selected (keep M local)** after unticking, or **Decline all**. The answer is one structured decision on the
+question's binding in your name (`POST api/catalog/publication/answer` with `mode`, `version`, `digest`, `event`
+and, for a selection, both lists); WFE renders its words (a line and the `agdev-scope-answer` block). The publisher
+writes each declined item as a grounded `[[local]]` and stages with `--scope-answer <run>#<question>`, which the tool
+verifies. A binding that changed since the page read it is refused (`stale-proposal`) and the page reads it again
+(pending ticks are kept per binding and cleared when it changes); a decision that won meanwhile is named; the same
+answer sent twice is recorded once. A question blocked by missing evidence or from before P3 says so and offers no
+words in its place. A question without a proposal is answered in words.
 
 **Resuming.** Requests are listed with their runs under the project (*Your requests*) after a reload or on another
 device; a failed send keeps what was typed on the page.

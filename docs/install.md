@@ -324,7 +324,8 @@ the kernel's NTP state (`ntp_adjtime`).
 
 Boundary: there is no account separation. Agents, WFE, the monitors and the builds share the
 user's account, its keychain (the model login) and its Docker. That is the accepted model of a
-personal workstation; an installation that needs separation belongs on Linux.
+personal workstation for the services. Attempts can be separated from it on a Mac too, by execution identities
+([Boundaries](#boundaries); fixes/ch0010 p3).
 
 `[tools]` names the user's Node, uv and Claude Code folders, and `python` a Python 3.11+ folder
 put first in `PATH` (the system `/usr/bin/python3` may be older). Persistence needs the user to
@@ -598,6 +599,15 @@ operator and the coordinator never reaches into the worker. A build that fails l
 its release, claiming, and is tried again only at the coordinator's next release (or by `update`);
 its log is `.local/worker/build-<commit>.log`. `switch` pins the release it chose: the follower leaves
 it until the next `update`. `follow = false` in `worker.toml` turns the follower off.
+
+**A follow hold** (fixes/stall p1) keeps one worker on its release until a condition holds, without
+touching the worker: `<area>/follow-holds.json` on the coordinator,
+`{"holds": [{"worker": "<id>", "reason": "…", "by": "…", "at": "…", "expires": "<ISO>", "until": {"url":
+"<agguild request API URL>", "participant": "local", "state": "delivered"}}]}`. While the named request's local
+participant has not reached that state (and before `expires`), `GET /api/version` answers requests from that
+worker's address with the worker's own release and a `followHold` field. Its follower then has nothing to follow:
+no build, no drain, no switch, in idle gaps too. An unreadable condition keeps the hold. The worker keeps claiming.
+When the hold ends, the next round follows as usual. Remove the entry to end it early.
 
 The worker reports its release with its heartbeat: `GET /api/workers` gives each worker's
 `release`, `coordinatorRelease`, `releaseDiffers` and `update` (its follower's state: `building`,
@@ -903,7 +913,16 @@ instance id (22 workspaces, 108 GB, 2.4 M files, 1411 attempts), on its own exis
   so they can read the Gitea token and this installation's bot credential, and could signal those
   processes (systemd restarts them). Because the core account owns the area, it could also rename
   `service/` or `bin/` inside it: their ownership stops accidents, not a hostile agent. Isolation
-  from other installations is the VM.
+  from other installations is the VM. A VM shared by several attempts still needs a boundary between them:
+  execution identities (below).
+- Execution identities (fixes/ch0010 p3, [workers.md](../core/docs/workers.md#execution-identities-fixesch0010-p3)):
+  a pool of non-admin accounts, one leased per concurrent attempt, so an attempt cannot signal or write the
+  services, the desktop or another attempt. Made once per host by its owner (root), on macOS and Linux alike:
+  `sudo install/runtime/agdev-lease-provision --worker-user <account> --procs-root <area>/.local/procs --pool <n>`
+  (`--plan` prints the changes without sudo; `--gpu` on Linux adds `render`; `--remove` undoes it when no lease is
+  held). It creates the accounts and their lease roots, a root-owned launcher and one sudoers rule (the worker may run
+  only that launcher, only as the pool); it never changes the worker account's home or credentials. The worker
+  reports readiness in `facts.managed.isolation`.
 - Whole-VM or parent loss: the watchdog runs on the same host and cannot report it.
   No independent availability check exists.
 - Shared hosts: all names and ports are scoped by the inputs; only the VM above has been tried.

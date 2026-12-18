@@ -77,6 +77,35 @@ async function stop(k: Kept): Promise<void> {
   if (pidAlive(pid)) { signal('SIGKILL'); for (let i = 0; i < 10 && pidAlive(pid); i++) await sleep(100) }
 }
 
+// fixes/stall p5: what a service started in a session of its own and recorded as a handle in its data folder
+// (`*handle.json`: {pid, ticks, …}; particlelives' bridges keep their renderer this way, P4). While the service runs
+// it owns them, and a restarted service adopts them on proof (P4). When this host ends the service for good (no longer
+// declared, its trial ended, a secret taken away) or it cannot be started again, nobody would: each is stopped here,
+// only if its identity still matches (Linux start ticks; without them the process is left alone and said so), and
+// the handle is removed. Called only after the service's own process is gone, so it never races an adoption.
+const startTicks = async (pid: number): Promise<number | null> => {
+  try { const t = await readFile(`/proc/${pid}/stat`, 'utf8'); return Number(t.slice(t.lastIndexOf(')') + 2).split(' ')[19]) } catch { return null }
+}
+export async function endOrphans(dataDir: string, what: string, log: (m: string) => void): Promise<void> {
+  if (!existsSync('/proc/self/stat')) return // no start identity on this host (macOS): handles and processes are left as they are
+  for (const name of (await readdir(dataDir).catch(() => [] as string[])).filter(n => n.endsWith('handle.json'))) {
+    const file = join(dataDir, name)
+    let h: { pid?: unknown; ticks?: unknown }
+    try { h = JSON.parse(await readFile(file, 'utf8')) } catch { continue }
+    const pid = typeof h.pid === 'number' ? h.pid : null
+    if (!pid) continue
+    if (typeof h.ticks !== 'number') { log(`${what}: ${name} names pid ${pid} without a start identity; left alone (not provably the service's)`); continue }
+    if ((await startTicks(pid)) !== h.ticks) { await rm(file, { force: true }); continue } // already gone (or the pid was reused): nothing of ours
+    const sig = (s: NodeJS.Signals) => { try { process.kill(-pid, s) } catch { try { process.kill(pid, s) } catch { /* gone */ } } }
+    sig('SIGTERM')
+    for (let i = 0; i < 25 && (await startTicks(pid)) === h.ticks; i++) await sleep(200)
+    if ((await startTicks(pid)) === h.ticks) { sig('SIGKILL'); for (let i = 0; i < 10 && (await startTicks(pid)) === h.ticks; i++) await sleep(100) }
+    if ((await startTicks(pid)) === h.ticks) { log(`${what}: the process of ${name} (pid ${pid}) survived SIGKILL; its handle is kept`); continue }
+    await rm(file, { force: true })
+    log(`${what}: stopped pid ${pid} from ${name}, left by a service that is not running again here`)
+  }
+}
+
 const accepts = (port: number): Promise<boolean> => new Promise(resolve => {
   const s = connect({ host: '127.0.0.1', port })
   const done = (v: boolean) => { s.destroy(); resolve(v) }
@@ -183,6 +212,7 @@ async function pass(desired: DesiredService[], o: HostOptions): Promise<ServiceR
       if (!k) continue
       names.push(service)
       if (await running(k)) { await stop(k); log(`${what}/${service}: stopped pid ${k.pid}`) }
+      await endOrphans(join(folder, service, 'data'), `${what}/${service}`, log)
     }
     return names
   }
@@ -208,6 +238,7 @@ async function pass(desired: DesiredService[], o: HostOptions): Promise<ServiceR
       const k = await readKeptAt(folder)
       if (!k) continue
       if (await running(k)) { await stop(k); log(`${project}/${entry}: no longer declared for this node; stopped pid ${k.pid}`) }
+      await endOrphans(join(folder, 'data'), `${project}/${entry}`, log)
       await rm(join(folder, 'state.json'), { force: true })
       report({ project, service: entry }, 'stopped', null, null, 'no longer declared for this node')
     }
@@ -261,6 +292,7 @@ async function pass(desired: DesiredService[], o: HostOptions): Promise<ServiceR
       if (missing.length) {
         // A declared secret without a value: not started (and stopped, when its value was taken away). Looked at again at every pass.
         if (alive) { await stop(k!); log(`${name}: stopped pid ${k!.pid} (${missing.join(', ')} not set)`) }
+        await endOrphans(dataDir, name, log)
         report(d, 'failed', k, head, `${secretMissing(d.project, `${d.service}${trial ? '@trial' : ''}`, missing)}; the service is not started${trial ? ' (a trial never gets the live service\'s secret)' : ''}`)
         continue
       }
@@ -302,7 +334,7 @@ async function pass(desired: DesiredService[], o: HostOptions): Promise<ServiceR
         }
         // The tail of its own log goes into the report: a secret the service printed there does not.
         const redact = (t: string) => names.reduce((s, n) => (given[n].length >= 4 ? s.split(given[n]).join(`<secret ${n}>`) : s), t)
-        if (!pidAlive(pid)) { report(d, 'failed', k, head, `it ended right after its start (${why || 'first start'}); ${logFile}: ${await tail(logFile, 3, redact) || 'nothing written'}`); continue }
+        if (!pidAlive(pid)) { await endOrphans(dataDir, name, log); report(d, 'failed', k, head, `it ended right after its start (${why || 'first start'}); ${logFile}: ${await tail(logFile, 3, redact) || 'nothing written'}`); continue }
         if (why) notes.unshift(`restarted: ${why}`)
       } else if (k!.started !== d.commit) {
         notes.push(`running from ${k!.started?.slice(0, 7)}: the paths it watches did not change since`)

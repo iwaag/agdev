@@ -59,3 +59,9 @@ and `--deadline-s` equal to the attempt timeout. The inference endpoint is the i
 models) are declared only in the core `agautolab/agents.toml` and used only when a task or a person names them: the
 overlay accepts `schema`, `local`, `roles` and `capabilities`, and a `[profiles.*]` table there fails every executor
 tick (`E_OVERLAY_SCOPE`).
+
+A model served at its own endpoint (not the provider's) declares `base_url` in its `[models."<id>"]` table; the agcode
+launch passes it as `AGCODE_BASE_URL` unless the overlay sets that provider's `base_url`. `local-mistral5`
+(`localllm/mistral5-flash`, pj-localllm's llama.cpp proxy on the author's workstation, `http://localhost:18136`, effort low) uses
+this; the first call after idle waits ~2 min for the model load, and a 503 `overloaded_error` means an ollama model is
+loaded (retry later).

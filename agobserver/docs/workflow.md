@@ -122,6 +122,171 @@ Settings: `[policy]` in `workflow.toml` (`enabled`, `api` — this installation'
 `agdevctl`; a malformed value stops the Observer at start; without it, legacy: the launcher's `WFE_PORT`, else 8098,
 noted in the log — and the numbers above). Health: `policy.last` (the last pass's coverage).
 
+## Delivery incidents (fixes/stall p2, `wfdelivery.py`)
+
+A transfer between two runs (an answer, instruction or correction a parent recorded for its delegated child) is
+watched beside the run classification and independently of it. The pass reads WFE's transfer evidence
+(`delegations[].evidence`, core [observation.md](../../core/docs/observation.md) *Transfer evidence*) and keys its
+findings by the transfer, never by the run. One parent can therefore have several incidents, and a busy sibling
+delegation cannot hide a blocked one. The scope is open, local delegations that WFE delivers directly. Peer
+delegations keep the agdev link's own freshness and acknowledgment rules.
+
+Every unresolved item gets one verdict (`delivery_findings`, one row per delegation, child and item, with an event
+when it changes):
+
+| Facts | Verdict |
+| --- | --- |
+| A refusal the journal classifies as permanent is still being retried. The parent was told an item was applied that the child does not hold. A refusal settled with nothing owed while the child's question still waits. | incident `inconsistent` (`permanent-retried`, `applied-not-held`, `no-actor`), after a second look (`CONFIRM_GRACE`, 60 s) |
+| The head item has no outcome past `relay_grace`, measured from its first blockage (or from its recording when it was never tried). The items behind it are listed in the head's finding. | incident `stalled-head` (`never-tried`, `retrying`) |
+| The head item is exhausted. | incident `exhausted`, at once |
+| A settled outcome is owed to the parent past `relay_grace` from when it became owed. | incident `relay-owed` |
+| An applied item that the child neither took up nor has a job, open attempt or hold for, past `relay_grace` | incident `wake-missing` |
+| The same refusal code was told twice for the same open question. | incident `repeated-refusal` (told to the owners, never repaired) |
+| A refusal the parent can correct | `allowed`: the parent's normal correction |
+| The child's (or, for a relay, the parent's) own run finding already owns the continuation: an attempt, queue, executor or continuation finding | `covered`, with the link to that incident; nothing competes with it |
+| A linked person question for the item's question, a person's stop or hand-off on either run, a cancelled run | `respected` |
+| The child cannot be read, is another run, or the journal is unavailable | `evidence-missing`: nothing is concluded, and the delegation's suspicions keep their first sight |
+
+**Episodes.** An incident is `(parent uid, delivery, <delegation uid>|<child uid>|<anchor receipt>)`. The anchor is
+the receipt of the item that first stalled. A correction of the same question (same question event) joins that
+episode while it is open, and its receipt is kept as the successor to verify (`delivery_episodes.receipts`, event
+`delivery-successor`). An unrelated question gets its own episode. Retries, a re-description, sibling progress,
+missing data and a restart neither close the episode nor reset its clock: the clock is the record's first blockage,
+and suspicions and incidents are durable.
+
+**Assignment.** A recoverable delivery incident goes to the recovery role through the same path as any other
+(`wfrecover`: journal, then `agdev core submit` under `submission:Observer:<incident>:<n>`, bounds, acknowledgement by
+the bound run). The request (`delivery_request_text`) names both runs, the delegation, the item and its blocking
+receipt, the journal facts and the `agdev core delegate inspect` command. It asks for the one repair `inspect`
+allows (`agdev core delegate repair`, core [delegation.md](../../core/docs/delegation.md) *Repairing a stalled
+transfer*) and to stop after it. Nothing is assigned while the executor is down, while assignments are paused, or for
+a condition not seen in this look. A covered finding never gets its own incident. **Action** is a repair recorded
+for this incident on one of the episode's items (`lrepairs`, read from the evidence or `inspect`). A repair is not a
+`run.recover`. The assignment becomes `performed` (its actor: the repair receipt, who, the operation and its outcome),
+and the incident becomes `verifying`. A recovery run that ends without a recorded repair is a hand-off, and one that
+takes too long gets the next assignment or goes to the owners, as for other families.
+
+**Verification** comes only from a later observation of the episode's current item (the anchor, or its latest
+successor). The item comes from the run's evidence while it is unresolved; once it is not, from `agdev core delegate
+inspect`.
+
+| Seen | Outcome |
+| --- | --- |
+| The child took up that answer, acknowledged that instruction, or took up or addressed that correction | `restored` (a repair of ours on the episode), else `resumed` |
+| The question was answered by anyone else (the Catalog page, another answer) | `settled-independently`: nothing is credited |
+| Withdrawn by the child, the child ended, the item retired, the delegation judged or closed, a run cancelled | `withdrawn`, `child-ended`, `delegation-settled`, `cancelled` |
+| A refusal with nothing owed | `refused-settled` |
+| A person's stop or hand-off on either run | `handed-off` |
+| A refusal the parent must correct | stays open (event `delivery-refusal-relayed`) until the corrected item, which becomes the successor to verify |
+| The run not observed, the child unreadable, the journal unavailable | stays open (event `delivery-verification-pending`) |
+
+An empty transfer list, a queued job or a recovery agent's report is never verification.
+
+**The owners.** A delivery incident that a repair cannot change (`repeated-refusal`, `applied-not-held`,
+`no-actor`), or one repaired but not verified within `verify_timeout`, is told to the owners once. The message names
+both runs, the blocking receipt, the assignments and repairs already made, and the inspection command for the
+decision left. It is filed through the failure-record flow (signature `delivery:<kind>:<project>/<workflow>`).
+
+**Alert ownership.** WFE's P1 owner alert for a blocked transfer (an item exhausted after 12 tries, or an outcome not
+told after 12 relays; event `delegation-delivery`, key the blocking receipt, `:relay` for the outcome) moves to Observer
+when `<area>/delivery.json` says `{"alerts": "observer"}`. WFE reads the same file and then writes nothing. Observer
+sends the alert from the evidence with the same event and key, once per blocking receipt. It skips a receipt whose
+WFE alert was sent (`journal.alerted = sent`) and keeps a failed or routeless one eligible.
+
+Status verification skips these incidents. The delivery pass assigns and verifies them itself. Settings:
+`[delivery]` in `workflow.toml` (`enabled`, default true; `assign`), overridden by `delivery.toml` beside it. The
+installer does not render that file, so a pause survives an activation. Health: `delivery` (`enabled`, `assign`, the
+last pass's verdicts).
+
+## Cleanup incidents (fixes/stall p6, `wfcleanup.py`)
+
+A pass beside the others reads `managedProcesses` (core `docs/observation.md` *Managed process cleanup*). An episode is
+`<worker>|<handle>|<launch>` (table `cleanup_episodes`, with the first due time and the scan generations that
+confirmed it), so a new revision of the same launch is the same incident and a reused handle is another. The first due
+time survives restarts and missing observations; a tracked episode missing from a look keeps its suspicion.
+
+| Evidence | Verdict |
+| --- | --- |
+| a live instance with no stop due (an attempt process, a durable job between attempts or held, a reservation) | `respected` |
+| a stop due within the worker's own window (its grace, two scans, one report) | `allowed` |
+| still due after it, on a scan made after the window and confirmed by a later scan of another generation | `stop-overdue` (recoverable) |
+| ended with cleanup failed or uncertain, survivors listed (0 or more) | `cleanup-failed` (recoverable at once) |
+| survivors unreadable, a record unreadable, evidence not `ok` (stale, unavailable, unsupported, incomplete) | `evidence-missing`: withheld; an incident after 15 min, told to the owners once |
+| ended with cleanup verified (whatever the work outcome) | `settled`: no assignment; result delivery stays its owner's |
+
+**Assignment** (`[cleanup] assign`, or `cleanup.toml` beside the settings; off by default; `workers = [...]` limits it to validated workers) uses the recovery path
+(one submission per incident, subject the owner run) with `cleanup_request_text`: inspect, request the one guarded
+repair once, report the receipt, stop. Only with `ok` evidence and a healthy executor.
+
+**Verification** needs a later inspection (a generation after the one the incident was opened on) of the same launch:
+
+| Later evidence | Outcome |
+| --- | --- |
+| the worker's `repair` for this incident, `done`, result `verified`, a scan after its generation | `restored` (credited) |
+| cleanup verified without our repair (reconciliation, an independent exit, a reboot) | `settled-independently` (nothing credited) |
+| no stop due any more (a live instance) | `settled-independently` |
+| a repair that ran but did not verify, a refused request (other than stale), no verification within `verify_timeout` | told to the owners once (signature `cleanup:<condition>:<worker>`), with the owner run, the instance, the evidence time, the blocker, what was tried and `agdev core process inspect <worker> <mp-id>`; never retried automatically |
+| the instance absent, another launch, evidence not `ok`, the same scan | stays open (`cleanup-verification-pending`) |
+
+A submitted request, an absent row, a repeated cached report or a finished recovery run closes nothing. Health:
+`cleanup` (`enabled`, `assign`, the last pass's verdicts).
+
+## Worker-transfer incidents (agdev ch-0012 p4, `wftransfer.py`)
+
+A pass beside the others reads `runs[].transfers` (core `docs/observation.md` *Worker transfers*): the record's
+obligation joined with the executor's index, source checkpoint, decisions, events, jobs, attempts and workers. Every
+open transfer is judged, whatever the run classification returned first (a queued job, an open attempt or a hold
+cannot hide it). It compares the obligation with those independent facts; the scheduler's own verdict
+(`store.awaitingDecision`) is only quoted. The run classification names a run with an open transfer `transferring`
+(quiet), so the transfer's continuation is never also an `unowned` continuation recovered by `run.recover`.
+
+| Phase / evidence | Finding (`condition`) | Clock start | Grace | Owner | Permitted operation | Proof of recovery |
+| --- | --- | --- | --- | --- | --- | --- |
+| yielding, launched (attempt open) | — quiet; a run finding of the attempt covers it | — | — | the attempt | — | — |
+| uncertain, held | — covered by the run's interruption incident (ordinary recovery resolves it) | | | | | |
+| uncertain or refused, not held | `resolution-owed` | phase entry | `transfer_resolution_grace` 1800 s | owner / recovery | none (told to the owners) | a resolution recorded (phase changes) |
+| yielded, source attempt still open in the store | — quiet | | | executor | | |
+| yielded, no checkpoint of the source attempt | `checkpoint-missing` | phase entry | `transfer_publication_grace` 300 s | WFE | `resubmit-checkpoint` | phase leaves `yielded` |
+| yielded, checkpoint pending (WFE's copy) | `publication-pending` | the later of phase entry and the checkpoint's creation | 300 s | WFE | `resubmit-checkpoint` | phase leaves `yielded` |
+| yielded, checkpoint pending on the source worker | `publication-pending` (quiet while the worker is unavailable or cannot take part) | renewed eligibility | 300 s | the source worker | none (told) | phase leaves `yielded` |
+| yielded, checkpoint failed / attention | covered by the run's `publication` incident when open; else `publication-failed` | the checkpoint's update | 300 s | WFE (worker: told) | `resubmit-checkpoint` (WFE's copy only) | phase leaves `yielded` |
+| yielded, `nothing` with an error (no copy) | `copy-unverified` | phase entry | 300 s | owner | none (only `transfer-resolve --proceed`, the owner's) | phase leaves `yielded` |
+| yielded, checkpoint verified | `publish-not-recorded` | the later of phase entry and the checkpoint's update | 300 s | WFE | `record-publication` | `transfer.publish` recorded |
+| published, coordination, a deferral not due or indefinite; a disposition naming the target | — quiet | | | coordination | | |
+| published, coordination, the index cannot show it (no row, another phase or uid) | `need-missing` | phase entry, or the deferral's due trigger | `transfer_need_grace` 300 s | WFE | `restore-need` | the index row and WFE's needs agree, or coordination decided |
+| published, coordination, the need visible and undecided | `decision-overdue` | phase entry, or the deferral's due trigger (`until`, or the first event it named, taken or not) | `coordination_grace` 600 s | coordination | none (told to the owners) | a decision (phase changes) |
+| published, no coordination | `assignment-missing`; `constraint-conflict` when a requirement names another worker | phase entry | `transfer_assign_grace` 300 s | WFE; owner | `derive-assignment`; none | `run.assign` to the target |
+| assigned, a hold | — a person's: respected; `transfer-untaken`: covered by the run's interruption incident | | | | | |
+| assigned, destination unavailable, not accepting or without transfer support | — quiet (legitimate outage) | (the clock restarts at renewed eligibility) | | the worker | | |
+| assigned, no open job, no open attempt | `continuation-missing` | the latest of phase entry and renewed eligibility | `transfer_continuation_grace` 300 s | WFE | `derive-continuation` | an eligible job of the run, or a destination attempt |
+| assigned, a job awaiting admission or deferred | — quiet (coordination's own findings own it) | | | coordination | | |
+| assigned, a job admitted and not claimed | `unclaimed` | the latest of phase entry, the job's creation and renewed eligibility | `queue_stall` 300 s | executor | none (told) | a destination attempt |
+| assigned, a job claimed and no attempt begun | `claim-without-begin` | the claim | `lost_grace` 180 s | executor | none (told) | a destination attempt |
+| taken-up, withdrawn, superseded, cancelled | — retired; verification closes by how it ended | | | | | |
+| a record unreadable or read while changing, the store unreadable, contradictory evidence | `evidence-missing`: nothing concluded, suspicions kept, no write | | | | | a consistent read |
+
+The total phase age is kept beside the clock (`evidence.clock.phaseAgeSeconds`). Without a placeable phase entry the
+first observation stands in (`first-observed`, table `transfer_clocks`). Renewed eligibility is the first look after
+a blocked one at which the worker is eligible again; it is per transfer, phase and generation.
+
+**Identity.** `(run uid, transfer, <transfer uid>|<effect>|g<generation>)`: the same across polls, notes, retries and
+restarts; a new launch generation or a retarget (a new uid) is a new episode. A covering run incident (attempt,
+queue, executor, continuation, publication, coordination) is linked (`transfer_findings.link`), never doubled.
+
+**Assignment** (`[transfer] assign`, or `transfer.toml` beside the settings; **off by default**) uses the recovery
+path (one submission per incident, subject the run) with `transfer_request_text`: inspect, the one guarded repair
+the inspection allows, report the receipt, stop. Only recoverable effects (`op` other than none) with a healthy
+executor. The others are told to the owners once, with the transfer, the clock, what was tried and the commands.
+
+**Verification** reads a later observation: a missing publication is restored when the phase leaves `yielded`; a need
+when the index and WFE's needs agree or coordination decided; a decision or assignment when the phase leaves
+`published`; a continuation when an eligible job is open or a destination attempt began. Outcomes: `restored` (a
+repair of this incident is recorded on the transfer) or `resumed` (without one); `transferred`, `withdrawn`,
+`superseded`, `cancelled` when the transfer closed first. A restored incident's take-up is followed apart
+(`transfer_followups`, event `transfer-taken-up` when the destination's `node.start` closes the transfer). A transient
+read failure or a run missing from a look closes nothing and opens nothing new. Health: `transfer` (`enabled`,
+`assign`, the last pass's verdicts).
+
 ## Failure records (failure_farming p3)
 
 When Observer tells the owners about a hand-off (one per run, or one per node for WFE's lost-login hand-offs), an
@@ -149,6 +314,7 @@ An incident is `(run uid, family, episode)`:
 | `integration` | the integration row id |
 | `executor` | the last heartbeat time seen before the outage |
 | `policy` | `wait:<P2 request id>`, or `delivery:<obligation>@<result seq>` (situation_aware_workflow p3) |
+| `delivery` | `<delegation uid>\|<child uid>\|<anchor receipt>`: the transfer that first stalled; a correction of the same question joins it (fixes/stall p2, *Delivery incidents*) |
 
 The kind and its description are attributes: `lost-attempt` becoming
 `unknown` after the executor's reconcile is the same incident, and so is a

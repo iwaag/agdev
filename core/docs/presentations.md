@@ -10,8 +10,10 @@ ordinary `do` node whose appearance marks it as presentation
 another `do` node (cleanup).
 
 Cloud storage, resource discovery, credential distribution and general
-service orchestration are not part of p7: the only serving kind is a local
-HTTP server for a bundle of files.
+service orchestration are not part of p7: the serving kind is a local
+HTTP server for a bundle of files. A desktop program is a native
+presentation, opened as a window on a display PC (*Native presentations*,
+fixes/stall p7).
 
 A presentation is one frozen revision of one run's result and ends at review
 or cleanup. A program that must stay available afterwards, at the project's
@@ -204,6 +206,90 @@ is a visible start failure of the round, never replaced. Under the record mode
 `documents` (controllable_run p4) only `review.md` and `manifest.json` of a
 presentation are committed; `content/` goes with the envelope, and a result to
 keep after review is published to a shared area by the run.
+
+## Native presentations (fixes/stall p7)
+
+A desktop program (a Godot export, any native viewer) is presented as a **native** presentation: the same frozen
+record, revision and review document, launched as a window on a person's chosen **display PC** (a worker whose keeper
+runs in that person's graphical session) instead of a page served here. `native` is the *ability* to launch there:
+registering it, completing the run, an agent's own smoke check or an earlier preference never opens a window. A window
+opens only on an explicit request — the person's Start review (with the PC and lifetime shown beside the button), the
+person's `agdev core present open`, or an agent's `open` with the person's current answer naming the PC and how long.
+Design and evidence: devdocs `fixes/stall/p7`.
+
+### Registration
+
+`agdev core present register <run> <node> --source <dir> --entry <file> --review <file.md> --title <text> --native
+--platform darwin|linux|windows (--launch <file or .app> [--arg <a>]… | --manual <how>) [--requires <what>]…`
+
+- Same copy rules as a page (regular files only, no symbolic links or dot-files), bounded at 5000 files and 2 GiB
+  (a Godot 4.7 macOS universal export is 7 files and 163 MiB, one executable, no link). Executable modes are kept and
+  listed (`executables`).
+- A macOS `.app` launch resolves to its `Contents/MacOS/<CFBundleExecutable>`, run directly (`open(1)` would hand it to
+  launchd, outside supervision).
+- The revision covers the launch: `sha256` of the canonical `{kind: "ag.wfe-presentation.native.v1", entry, review,
+  files, native: {platform, launch, args, requires, ready, manual?}, executables}`. Web revisions are computed exactly
+  as before.
+- **Manual fallback.** A package that cannot be frozen as files (links, size, an unsupported platform) is registered
+  with `--manual "<how the person starts it>"` (no `--launch`): it is never launched by WFE.
+  `agdev core present manual <run> <p>` prints the frozen folder, the command and the requirements for any native
+  presentation. A window launched by hand is the person's own process: WFE neither tracks, protects nor stops it.
+- **Readiness.** The viewer acknowledges its own window: once drawn, it writes its launch id (`$AGDEV_PRESENT_LAUNCH`)
+  to the file `$AGDEV_PRESENT_READY`. A live process alone is never "available". In Godot (an autoload):
+
+  ```gdscript
+  extends Node
+  var _n := 0
+  func _process(_d: float) -> void:
+      _n += 1
+      if _n == 5 and OS.get_environment("AGDEV_PRESENT_READY") != "":
+          var f := FileAccess.open(OS.get_environment("AGDEV_PRESENT_READY"), FileAccess.WRITE)
+          if f: f.store_string(OS.get_environment("AGDEV_PRESENT_LAUNCH")); f.close()
+          set_process(false)
+  ```
+
+### An opening
+
+`agdev core present open <run> <p> --on <worker> --hours <n> [--closer <who>] [--because answer:<q>]`
+(`POST …/presentations/<p>/open`; a review's Start review opens its native subjects the same way).
+
+- **Intent first.** WFE records the opening in `present.sqlite` (store version 3: `kind native`, the display worker,
+  a procsup handle and a **launch** `ln-…` it assigns, the opening's receipt, requester, closer, expiry, review round
+  and the person's words) before anything is dispatched. Existing rows stay `web`.
+- **Checks.** The run is not cancelled (a completed run's presentation opens only for a human review); the worker is in
+  `present.json` `native.hosts` (never redirected to another PC); openings are not paused; its last heartbeat (≤ 120 s)
+  reports a graphical session (`facts.display`: macOS `launchctl managername` = Aqua, or X11/Wayland) on the
+  presentation's platform; every frozen file still matches its hash; the lifetime is within `native.maxHours`.
+- **Deduplication.** The same receipt is the same opening (double clicks, retries, lost replies, a review's restarted
+  start). An open opening of the same presentation on the same worker, same revision, with over 5 minutes left is
+  reused (its expiry is never extended); another one is refused (`native-open`). A new Start review or `open` is a new
+  launch; a window the person closed is never reopened by itself.
+- **Delivery.** The worker's heartbeat answer carries `presentations.starts` (receipt, handle, launch, revision, file
+  hashes and modes, launch path and arguments, expiry, a 10-minute dispatch validity, the readiness bound) and
+  `presentations.stops`. Each is rechecked at dispatch (cancelled, expired, stopped) and on the worker. The keeper
+  fetches the bundle (`agdev core exec present-bundle`, `GET /api/workers/<id>/present-bundle` for a remote worker) into
+  `<worker>/.local/present-bundles/<revision>/`, verifies every hash, size and executable mode, then starts the viewer
+  with procsup's `presentation` lifetime ([workers.md](workers.md) *Native review windows*). A bundle stays while an
+  instance runs from it or its cleanup is unverified.
+- **Available** only when the worker reports the viewer's acknowledgment for that launch: then
+  `presentation.observe available` records `opening` `{receipt, worker, launch, requestedBy, closer, expires, review?,
+  because?}`. Without it within `native.readySeconds` (default 60) the app is stopped and the opening fails visibly.
+
+### How it ends
+
+| Event | Effect |
+| --- | --- |
+| The person closes the app | the exit is recorded against that launch: `stopped` with `closure.reason closed`; every usage released; the review and its answers stay; closing is never approval; nothing reopens it |
+| `agdev core present stop`, a review's cleanup | the stop obligation (reason, time) is persisted, delivered in the next heartbeat, carried out by the supervisor, and recorded `stopped` (`closure stopped`) once the worker reports the end with cleanup verified |
+| Expiry | enforced by the worker's supervisor even offline (`expired`); WFE also records the stop obligation |
+| Run cancellation | pending starts are not dispatched; open ones get the stop (`cancelled`); a cancelled run never reopens |
+| Display session gone | stop (`session-lost`); a paused worker keeps what is open |
+| Worker offline, restart | last verified state shown with its age; a stop awaiting delivery stays WFE's (shown so); nothing absent is recreated; a late readiness after a stop is ignored |
+| Cleanup not verified | the presentation stays `stop-failed` (cleanup pending), the bundle is kept, Observer's P6 retry may act on the due stop |
+
+`present.json` → `native`: `{hosts: [], paused: false, defaultHost: null, defaultHours: 2, maxHours: 12,
+readySeconds: 60}`. With no `hosts` nothing native opens. `agdev core present hosts` lists every worker's display and
+the open openings.
 
 ## Confirmation bound to a presentation
 

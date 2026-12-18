@@ -36,6 +36,16 @@ max_tokens = 32768
 max_tokens = 65536
 effort = "high"
 
+# Mistral 5 Flash Preview (MXFP4 GGUF, llama.cpp) on the author's workstation: pj-localllm project service `localllm/mistral5-flash`,
+# an Anthropic Messages API proxy (not ollama; the proxy rewrites the model field). `base_url` is this model's own
+# endpoint (read by the agcode launch, agautolab.wfexec). The first call after idle waits ~2 min for the model load
+# (request timeout is 1800 s); it answers 503 overloaded_error while an ollama model is loaded. Context 65536, one
+# slot. effort "low": plain answers in seconds instead of long thinking; sampling is forced by the server.
+[models."localllm/mistral5-flash"]
+base_url = "http://localhost:18136"
+max_tokens = 32768
+effort = "low"
+
 # The Claude Code alias: the newest Sonnet the installed CLI knows.
 [models."anthropic/sonnet"]
 
@@ -78,6 +88,11 @@ model = "ollama/flashnext-mlx-131k"
 [profiles.local-qwen4]
 harness = "agcode"
 model = "ollama/qwen4-r2"
+
+# Mistral 5 Flash Preview on the author's workstation (localllm service). Named only by a task or a person (docs/assignments.md).
+[profiles.local-mistral5]
+harness = "agcode"
+model = "localllm/mistral5-flash"
 
 [profiles.sonnet]
 harness = "claude_code"

@@ -298,12 +298,26 @@ decided.
   stops what earlier rounds handed over and nobody stopped. No round leaves
   an unowned serving process.
 
+- **Native subjects** (fixes/stall p7, [presentations.md](presentations.md)
+  *Native presentations*). Start review names the display PC and lifetime
+  (`--on`, `--hours`; the page shows them beside the button;
+  defaults `present.json` `native`), recorded with the start
+  (`starts[].native`). Each native subject opens there with the receipt
+  `open:<round uid>:s<start>:n<subject>` and is `available` only after its
+  app acknowledged its window (bounded by `native.readySeconds` plus the
+  dispatch). The person closing the app shows the subject `closed`; the
+  round and its answers stay, approval rules are unchanged (closing is not
+  approval), and another Start review opens it again. Cleanup stops a
+  native window through its worker and counts it stopped only when the
+  worker verified the end; until then the round's cleanup is `failed` and
+  retried, so completion happens once, after the cleanup is resolved.
+
 ## Operations
 
 | Operation (`shared/run.ts`) | Who | Effect |
 | --- | --- | --- |
 | `review.prepare` | the run's agent (attempt) | resolves and freezes the subjects (file layer), opens the round; the node waits |
-| `review.start` | person | a durable start request |
+| `review.start` | person | a durable start request (with `native {worker, hours}` when it opens native subjects) |
 | `review.serve` | WFE's host | what serves each subject for that start; `reviewing` or `start-failed` |
 | `review.decide` | person (or relayed words) | approved (cleanup pending) or changes (round closed, continuation owed) |
 | `review.cleanup` | WFE's host (or the responsible agent for handed instances) | what was stopped, kept or left (with `owner`); completes an approved round when verified, recording `release` (`release: true` entries) |

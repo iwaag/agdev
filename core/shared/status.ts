@@ -5,9 +5,9 @@
 // second status ledger: every word here is recomputed from those facts, and
 // the full sentences (a hold's reason, a wait's reason) stay available as
 // detail. Shared by the service, the CLI, the browser and the Front Desk.
-import type { Delegation } from './delegation.ts'
+import { isOpenDelegation, transferLines, type Delegation, type TransferLine } from './delegation.ts'
 import { isAwaitingPerson, reviewStateText } from './humanReview.ts'
-import { dueReason, expectationStates, type HoldCause, type RunState } from './run.ts'
+import { dueReason, expectationStates, relayLinks, transferNext, type HoldCause, type RunState } from './run.ts'
 
 export type StatusState =
   | 'working' | 'stopping' // an attempt is open
@@ -39,7 +39,12 @@ export interface RunStatus {
   waits: StatusWait[]
   hold?: { kind: string; cause: HoldCause | null; reason: string; since: string; by: string }
   detail: string | null // the full sentence behind the reason, when there is one
+  // fixes/stall p1: every open delegation whose next move is not simply the child's (an answer or correction owed
+  // by this run's agent, a delivery WFE owes, a person asked for it), whatever else the run is doing — a busy
+  // sibling never hides it. `delivery`: what the journal says of the item (attempts, cause, next retry).
+  transfers?: StatusTransfer[]
 }
+export interface StatusTransfer extends TransferLine { delivery?: { outcome: string; code: string | null; attempts: number | null; firstBlocked: string | null; nextRetry: string | null; blocker: string | null } | null }
 
 // What the reader knows beyond the record. `job`: the run's queued or
 // claimed job on its execution host (null: none; undefined: not known).
@@ -56,6 +61,10 @@ export interface StatusFacts {
   // fixes/run-status-gaps: a recovery run submitted about this run since its
   // hold (Observer through `agdev core submit --subject`), while it is still open.
   recovery?: { run: string; state: 'queued' | 'working'; since: string } | null
+  // fixes/stall p1: the delivery journal's facts of a delegation's items, keyed by delegation id and item.
+  deliveries?: Record<string, Record<string, NonNullable<StatusTransfer['delivery']>>>
+  // Whose agent the run is (for "owed by …"); the record's executor otherwise.
+  executor?: string
   // fixes/run-status-gaps: the run's saved work does not reach its target
   // branch (a checkpoint that keeps failing or a stuck integration) — read
   // from the execution host's journal (deliveryOf).
@@ -108,6 +117,7 @@ export function causeText(cause: HoldCause | null | undefined, reason = '', name
         if (cause.kind === 'timeout') { const n = /(\d+) s\b/.exec(cause.detail)?.[1]; return `Stopped at the time limit${n ? ` (${n} s)` : ''}` }
         return cap(short(cause.detail, 70))
       case 'lost': return 'Process lost; outcome unconfirmed'
+      case 'transfer-untaken': return `${nodes(cause.nodes, 'not taken up')} on the destination of transfer ${cause.transfer}`
     }
   }
   let m = /exited with (.+?) recorded as running/.exec(reason)
@@ -129,6 +139,7 @@ function childWords(state: string | null | undefined, hold?: string | null): str
     case 'awaiting-review': return 'awaiting a human review'
     case 'awaiting-delegation': return 'waiting for its own delegation'
     case 'awaiting-external': return 'waiting for an external result'
+    case 'transferring': return 'moving to another worker'
     case 'due': return 'continuing'
     case 'not-started': return 'queued to start'
     case 'completed': return 'done'
@@ -152,7 +163,7 @@ function relayedChild(d: Delegation): { hold: string | null } {
   return { hold }
 }
 
-export function waitsOf(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'input'> & Partial<Pick<RunState, 'reviews'>>, facts: StatusFacts = {}): StatusWait[] {
+export function waitsOf(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'input'> & Partial<Pick<RunState, 'reviews' | 'executor' | 'transfers'>>, facts: StatusFacts = {}): StatusWait[] {
   const person = facts.person ?? s.input.author ?? s.input.onBehalfOf ?? null
   const out: StatusWait[] = []
   for (const w of s.execution.waiting) {
@@ -168,6 +179,9 @@ export function waitsOf(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' 
       const now = d ? facts.children?.[d.id] : undefined
       const words = d ? childWords(now?.situation, now?.hold ?? relayedChild(d).hold) : null
       const troubled = !!words && /interrupted|paused|stopping|cancelled/.test(words)
+      // fixes/stall p1: a delivery pending, a correction owed or a person asked comes before "the child's result".
+      const t = d ? transfersOf(s, d, facts)[0] : undefined
+      if (t) { out.push({ node: w.node, kind: t.actor === 'person' ? 'person' : 'delegation', target: t.who, text: transferText(t, target), condition: t.actor === 'wfe' ? 'WFE delivers it to the child' : t.actor === 'person' ? `${t.who}'s answer, relayed to the child` : 'this run\'s agent answers the child', detail: `${detail}; ${t.text}${transferDelivery(t)}${words ? `; the child is ${words}` : ''}`, ...(d ? { child: { project: d.target.project, workflow: d.target.workflow, run: d.child?.run ?? null, state: words } } : {}) }); continue }
       out.push({
         node: w.node, kind: 'delegation', target, text: `${target} result${troubled ? ` (child ${words})` : ''}`,
         condition: 'the child\'s question or result continues it', detail: `${detail}${words ? `; the child is ${words}` : ''}`,
@@ -178,6 +192,10 @@ export function waitsOf(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' 
       const open = !r || isAwaitingPerson(r)
       const who = r?.reviewer ?? w.holder
       out.push({ node: w.node, kind: 'review', target: open ? who : 'WFE', text: open ? (person && who === person ? 'Your review' : `Review by ${who}`) : r ? reviewStateText(r) : 'Human review', condition: open ? 'the person starts the review and approves or requests changes' : 'WFE stops what the review started', detail: r ? `${r.id}: ${r.summary.replace(/\s+/g, ' ').slice(0, 160)}` : detail })
+    } else if ('transfer' in w.on) {
+      // ch-0012 p3: the node's work is moving to another worker (an external fact for the person: WFE holds it).
+      const t = s.transfers?.[w.on.transfer]
+      out.push({ node: w.node, kind: 'external', target: t ? `transfer ${t.id} to ${t.to}` : `transfer ${w.on.transfer}`, text: t ? `Moving to ${t.to} (${t.phase})` : 'Moving to another worker', condition: t ? `${transferNext(t).holder}: ${transferNext(t).text}` : 'the transfer continues it on its destination', detail: `${detail} (${w.holder})` })
     } else {
       const deadline = n?.wait?.deadline
       const over = deadline && Date.parse(deadline) < Date.now()
@@ -193,7 +211,25 @@ const heldDetail = (s: Partial<Pick<RunState, 'standing'>>): string | null => s.
 const status = (state: StatusState, label: string, reason: string, tone: RunStatus['tone'], waits: StatusWait[], extra: Partial<RunStatus> = {}): RunStatus =>
   ({ state, label, reason, text: `${label} · ${reason}`, tone, waits, detail: null, ...extra })
 
-export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'control' | 'cancelled' | 'decisions' | 'instructions' | 'input'> & Partial<Pick<RunState, 'reviews' | 'corrections' | 'standing' | 'definition' | 'handedBack'>>, facts: StatusFacts = {}): RunStatus {
+// fixes/stall p1: a delegation's transfers with the journal's facts of their items.
+function transfersOf(s: Pick<RunState, 'questions'> & { executor?: { name: string } }, d: Delegation, facts: StatusFacts): StatusTransfer[] {
+  const undelivered = new Set(Object.entries(facts.deliveries?.[d.id] ?? {}).filter(([, f]) => !f.outcome.startsWith('applied')).map(([k]) => k))
+  return transferLines(d, relayLinks(s), facts.executor ?? s.executor?.name ?? 'the run\'s agent', { undelivered }).map(t => ({ ...t, delivery: t.item ? facts.deliveries?.[d.id]?.[t.item] ?? null : null }))
+}
+function transferText(t: StatusTransfer, target: string): string {
+  const dl = t.delivery
+  if (t.actor === 'wfe') return dl?.outcome === 'exhausted' ? `Delivery to ${target} failed (${dl.code ?? 'no code'})` : dl?.outcome === 'retrying' ? `Delivery to ${target} retrying (${dl.code ?? 'no code'})` : dl?.blocker ? `Delivery to ${target} blocked by ${dl.blocker}` : `Delivery to ${target} pending`
+  if (t.actor === 'person') return person(t.who)
+  return t.why === 'correction-owed' ? `Correction owed to ${target}` : t.why === 'unread' ? `${target} asked ${t.question}` : `Answer owed to ${target}`
+  function person(w: string) { return `Answer from ${w} for ${target}` }
+}
+const transferDelivery = (t: StatusTransfer) => t.delivery ? ` (${t.delivery.outcome}${t.delivery.attempts ? `, ${t.delivery.attempts} attempt${t.delivery.attempts === 1 ? '' : 's'}` : ''}${t.delivery.firstBlocked ? `, blocked since ${t.delivery.firstBlocked}` : ''}${t.delivery.nextRetry ? `, next ${t.delivery.nextRetry}` : ''})` : ''
+export function runStatus(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'control' | 'cancelled' | 'decisions' | 'instructions' | 'input'> & Partial<Pick<RunState, 'reviews' | 'corrections' | 'standing' | 'definition' | 'handedBack' | 'executor'>>, facts: StatusFacts = {}): RunStatus {
+  const st = runStatusOf(s, facts)
+  const transfers = s.cancelled ? [] : Object.values(s.delegations ?? {}).filter(isOpenDelegation).flatMap(d => transfersOf(s, d, facts))
+  return transfers.length ? { ...st, transfers } : st
+}
+function runStatusOf(s: Pick<RunState, 'nodes' | 'questions' | 'delegations' | 'execution' | 'control' | 'cancelled' | 'decisions' | 'instructions' | 'input'> & Partial<Pick<RunState, 'reviews' | 'corrections' | 'standing' | 'definition' | 'handedBack' | 'executor'>>, facts: StatusFacts = {}): RunStatus {
   const waits = waitsOf(s, facts)
   const names = facts.names ?? {}
   const ctl = s.control

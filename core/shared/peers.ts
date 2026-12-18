@@ -172,7 +172,7 @@ export interface EventBody { receipt: string; event: Record<string, unknown> }
 // ---- peer/2 (improve_multinodes p2): operations, receipts, state, replay ------------
 // Operations from the requesting side to the run it was given; `run` is
 // that run's uid as accepted (null: a cancellation before acceptance).
-export interface AnswerBody { run: string; question: string; answer: number; text: string; from: string; by: string }
+export interface AnswerBody { run: string; question: string; answer: number; text: string; from: string; by: string; scope?: import('./scopeChoice.ts').ScopeDecisionRecord } // fixes/stall p3: a structured scope decision
 export interface InstructionBody { run: string; instruction: number; text: string; from: string; by: string }
 export interface CorrectionBody { run: string; revision: number; result: { seq: number; manifest: string | null }; instruction: string; reason: string; from: string; by: string }
 export interface CancelBody { run: string | null; reason: string; by: string }

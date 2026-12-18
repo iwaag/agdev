@@ -18,7 +18,7 @@ import { spawn } from 'node:child_process'
 import { copyFile, cp, lstat, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join, relative } from 'node:path'
 import { runFolder, type RunRef } from '../shared/run.ts'
-import { git, gitOk } from './git.ts'
+import { git, gitOk, TRUSTED_GIT } from './git.ts'
 import { readTextOrNull } from './files.ts'
 import { committedUnder, recordModeOfRun, SUMMARY_FILE, summarizeRun } from '../shared/runSummary.ts'
 import type { RunState } from '../shared/run.ts'
@@ -35,7 +35,7 @@ export const folderIn = (owner: string, ref: RunRef) => (owner === '.' ? runFold
 
 function gitInput(cwd: string, args: string[], input: string, env: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const p = spawn('git', args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } })
+    const p = spawn('git', [...TRUSTED_GIT, ...args], { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } })
     let stdout = '', stderr = ''
     p.stdout.on('data', d => { stdout += d }); p.stderr.on('data', d => { stderr += d })
     p.on('error', reject)

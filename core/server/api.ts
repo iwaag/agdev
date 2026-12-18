@@ -986,7 +986,13 @@ export function createHandler(config: ServiceConfig) {
       }
 
       // The code this service runs (an installed release names its agdev commit).
-      if (a === 'version' && !wsId && method === 'GET') return send(res, 200, { ...codeVersion(), instance: areaInstance(dirname(config.registryFile)), registry: config.registryFile, webOrigin: webOriginOf(area) })
+      if (a === 'version' && !wsId && method === 'GET') {
+        const v = { ...codeVersion(), instance: areaInstance(dirname(config.registryFile)), registry: config.registryFile, webOrigin: webOriginOf(area) }
+        // fixes/stall p1 step 6 (server/followHold.ts): a worker's follower kept on its release until a condition holds.
+        const x = config.exec
+        const held = x && v.release ? await (await import('./followHold.ts')).heldRelease(area, x.workersState(), Object.fromEntries(Object.values(x.workers().workers).map(w => [w.id, w.address ?? null])), req.socket.remoteAddress).catch(() => null) : null
+        return send(res, 200, held && v.release ? { ...v, release: { ...v.release, agdevworld: held.release }, followHold: { ...held, coordinator: v.release.agdevworld } } : v)
+      }
 
       // Machine submissions on this installation (cluster_teamwork p4,
       // server/submissions.ts): Observer's recovery requests, by receipt.
@@ -1410,6 +1416,8 @@ export function createHandler(config: ServiceConfig) {
           const q = await needExec().requestOnce({ workspace: r.workspace, workflow: r.workflow, text: r.text, author, receipt: r.receipt, via: 'browser' })
           return send(res, q.duplicate ? 200 : 201, { ...r, kind: 'publish', request: q, duplicate: q.duplicate, run: q.ref.run, href: `#/ws/${encodeURIComponent(r.workspace)}/run/${encodeURIComponent(q.ref.workflow)}/${encodeURIComponent(q.ref.run)}` })
         }
+        // fixes/stall p3: the publication tool's read-only decision lookup (server/scopeDecision.ts).
+        if (wsId === 'publication' && id === 'decision' && method === 'GET') return send(res, 200, await (await import('./scopeDecision.ts')).scopeDecisionLookup(ctx.registryFile, str(url.searchParams.get('ref'), 'ref'), { workspace: url.searchParams.get('workspace') ?? undefined }))
         if (wsId === 'publication' && id === 'check' && method === 'GET') return send(res, 200, await (await import('./catalogRules.ts')).publicationCheck(ctx, { maxAgeMs: fresh }))
         // improve_publish p3: per project what is public and why (server/publicationFacts.ts); the two requests; one batch answer.
         if (wsId === 'publication' && id.startsWith('facts/') && method === 'GET') return send(res, 200, await (await import('./publicationFacts.ts')).publicationFacts(ctx, id.slice(6), { refresh: fresh === 0, runs: url.searchParams.get('runs') === '1' }))
@@ -1421,17 +1429,23 @@ export function createHandler(config: ServiceConfig) {
           if (id === 'keep-local') return send(res, 200, await pf.keepLocal(ctx, { project: str(input.project, 'project'), repository: text(input.repository), path: str(input.path, 'path'), revision: text(input.revision), note: text(input.note), author, request }))
           if (id === 'withdraw') return send(res, 200, await pf.withdrawKeepLocal(ctx, { project: str(input.project, 'project'), id: str(input.id, 'id'), reason: str(input.reason, 'reason'), author }))
           if (id === 'propose') return send(res, 200, await pf.proposePublication(ctx, { project: str(input.project, 'project'), items: Array.isArray(input.items) ? input.items.map(String) : [], note: text(input.note), revision: text(input.revision), author, request }))
-          // One question.answer in the author's name, bound to the proposal's version; then the run resumes.
+          // fixes/stall p3: one structured decision on the question's binding (approve-all, decline-all or select, naming
+          // the version, digest and event the page showed), in the installation's person's name; then the run resumes.
+          // An unbound question takes words. One decision stands under the run's lock; a retry is that decision.
           const ws = await workspace(str(input.workspace, 'workspace'))
           const ref = { workflow: str(input.workflow, 'workflow'), run: str(input.run, 'run') }
           const question = str(input.question, 'question')
-          const answer = await pf.scopeAnswerText(ws, { ...ref, question, version: text(input.version), decline: Array.isArray(input.decline) ? input.decline.map(String) : [], text: text(input.text), author })
-          if (answer.duplicate) return send(res, 200, { ok: true, duplicate: true, message: `Already answered: ${ref.workflow}/${ref.run} ${question}.`, text: answer.text })
-          const receipt = `catalog-answer-${ref.run}-${question}-${text(input.version) ?? 'words'}`
-          const r = await runOp(ws, ref, { op: 'question.answer', question, text: answer.text, from: author, receipt } as unknown as OpInput, { by: author, via: 'browser' })
+          const answer = await pf.catalogAnswerOp(ws, { ...ref, question, mode: text(input.mode), version: text(input.version), digest: text(input.digest), event: typeof input.event === 'number' ? input.event : undefined, approve: input.approve, decline: input.decline, text: text(input.text), author })
+          let r: Awaited<ReturnType<typeof runOp>>
+          try { r = await runOp(ws, ref, answer.op as unknown as OpInput, { by: author, via: 'browser' }) } catch (e) {
+            const dt = e instanceof RequestError ? e.detail as { code?: string; same?: boolean } | undefined : undefined
+            if (dt?.code === 'scope-answered' && dt.same) return send(res, 200, { ok: true, duplicate: true, message: `Already answered with the same decision: ${ref.workflow}/${ref.run} ${question}.` })
+            throw e
+          }
           const x = config.exec
           const job = x && hostOf(r.record.executor) === x.executor ? (await x.continue(ws, ref)).job : null
-          return send(res, 200, { ok: true, duplicate: r.duplicate ?? false, message: `Answered ${ref.workflow}/${ref.run} ${question}${job ? '; the publisher resumes' : ''}.`, text: answer.text, job })
+          const settled = r.record.questions[question]?.answers.at(-1)
+          return send(res, 200, { ok: true, duplicate: r.duplicate ?? false, message: `Answered ${ref.workflow}/${ref.run} ${question}${job ? '; the publisher resumes' : ''}.`, text: settled?.text ?? '', decision: settled?.scope ?? null, job })
         }
         if (wsId === 'publication' && id === 'add' && method === 'POST') {
           const input = await body(req) as Record<string, unknown>
@@ -1911,6 +1925,22 @@ export function createHandler(config: ServiceConfig) {
           const r = await returnRequested(needExec().delegate, { workspace: ws.reg.id, ref }, { requester: str(input.requester, 'requester'), instruction: str(input.instruction, 'instruction'), reason: str(input.reason, 'reason'), ...(typeof input.evidence === 'string' ? { evidence: input.evidence } : {}), ...(typeof input.resultSeq === 'number' ? { resultSeq: input.resultSeq } : {}), ...(typeof input.attempt === 'string' ? { attempt: input.attempt } : {}), ...(typeof input.by === 'string' ? { by: input.by } : {}), ...(typeof input.receipt === 'string' ? { receipt: input.receipt } : {}), via: 'browser' })
           return send(res, 200, { ok: true, correction: r.correction, duplicate: r.duplicate, job: r.job })
         }
+        // fixes/stall p2: the transfer evidence (agdev core delegate inspect) and the recovery role's guarded repair of
+        // one item (agdev core delegate repair). The repair is accepted only from the open attempt of a recovery run
+        // Observer assigned this incident on this run (`attempt`); a name alone grants nothing.
+        if (sub === 'delegations' && parts[7] && parts[8] === 'inspect' && method === 'GET') {
+          const item = new URL(req.url ?? '', 'http://x').searchParams.get('item')
+          return send(res, 200, await needExec().delegate.inspect(ws, ref, parts[7], item ? { item } : {}))
+        }
+        if (sub === 'delegations' && parts[7] && parts[8] === 'repair' && method === 'POST') {
+          const input = await body(req) as Record<string, unknown>
+          const store = needExec().delegate
+          const incident = str(input.incident, 'incident')
+          const num = (k: string) => { const v = input[k]; if (typeof v !== 'number' || !Number.isInteger(v)) throw new RequestError(400, `${k} is the sequence number of the evidence acted on`); return v }
+          const actor = await store.recoveryActor(typeof input.attempt === 'string' ? input.attempt : undefined, incident, { workspace: ws.reg.id, ref })
+          const r = await store.repair(ws, ref, parts[7], { item: str(input.item, 'item'), incident, reason: str(input.reason, 'reason'), childUid: str(input.child, 'child'), receipt: str(input.receipt, 'receipt'), parentSeq: num('parentSeq'), childSeq: num('childSeq'), actor })
+          return send(res, r.state === 'refused' && !r.recorded ? 409 : 200, { ok: r.state !== 'refused', ...r })
+        }
         // fix6: one delegation's result assessment (reads only).
         if (sub === 'delegations' && parts[7] && parts[8] === 'assessment' && method === 'GET') {
           const store = needExec().delegate
@@ -1955,7 +1985,9 @@ export function createHandler(config: ServiceConfig) {
             const rec = (await runResponse(ws, ref)).record
             const v = rec ? (await host.view(ws, rec)).find(x => x.id === parts[7]) : undefined
             if (!v) throw new RequestError(404, `run ${ref.workflow}/${ref.run} has no review round ${parts[7]}`, { code: 'review-unknown' })
-            return send(res, 200, { review: v, run: { project: rec!.project, workflow: rec!.workflow, run: rec!.run, seq: rec!.seq, title: rec!.input.file } })
+            // fixes/stall p7: the display PCs and lifetime a Start review of native subjects may choose (shown beside the button).
+            const nc = host.presenter.config().native
+            return send(res, 200, { review: v, run: { project: rec!.project, workflow: rec!.workflow, run: rec!.run, seq: rec!.seq, title: rec!.input.file }, native: { hosts: nc.hosts, defaultHost: nc.defaultHost, defaultHours: nc.defaultHours, maxHours: nc.maxHours, paused: nc.paused } })
           }
           if (parts[7] && ['start', 'decide', 'cleanup'].includes(parts[8] ?? '') && method === 'POST') {
             const input = await body(req) as Record<string, unknown>
@@ -1964,7 +1996,8 @@ export function createHandler(config: ServiceConfig) {
             const receipt = typeof input.receipt === 'string' ? { receipt: input.receipt } : {}
             const id = parts[7]
             if (parts[8] === 'start') {
-              const r = await host.start(ws, ref, id, { by, via: 'browser', ...receipt }, { wait: input.wait === true })
+              // fixes/stall p7: the display PC and lifetime the page showed beside the button (native subjects).
+              const r = await host.start(ws, ref, id, { by, via: 'browser', ...receipt }, { wait: input.wait === true, display: typeof input.display === 'string' && input.display ? input.display : null, hours: typeof input.hours === 'number' ? input.hours : null })
               return send(res, 200, { ok: true, review: r.round })
             }
             if (parts[8] === 'decide') {
@@ -1986,6 +2019,17 @@ export function createHandler(config: ServiceConfig) {
             if (!rec?.presentations) return send(res, 200, { presentations: [] })
             const pr = new Presenter({ registryFile: config.registryFile, area })
             try { return send(res, 200, { presentations: await pr.view(ws, rec) }) } finally { pr.close() }
+          }
+          // fixes/stall p7: the person opens a native presentation on a display PC (explicit host and lifetime).
+          if (parts[7] && parts[8] === 'open' && method === 'POST') {
+            const input = await body(req) as Record<string, unknown>
+            const by = typeof input.by === 'string' && input.by.trim() ? input.by.trim() : ''
+            if (!by) throw new RequestError(400, 'by is required: the name of who asks for it')
+            const pr = new Presenter({ registryFile: config.registryFile, area, by })
+            try {
+              const opened = await pr.openNative(ws, ref, parts[7], { by, worker: typeof input.display === 'string' ? input.display : null, hours: typeof input.hours === 'number' ? input.hours : null, closer: typeof input.closer === 'string' ? input.closer : null, receipt: typeof input.receipt === 'string' ? input.receipt : null })
+              return send(res, 200, { ok: true, reused: opened.reused, native: pr.nativeView(opened.instance) })
+            } finally { pr.close() }
           }
           if (parts[7] && (parts[8] === 'start' || parts[8] === 'stop') && method === 'POST') {
             const input = await body(req) as Record<string, unknown>
@@ -2039,7 +2083,10 @@ export function createHandler(config: ServiceConfig) {
           // domain operations (target resolution, worker and process checks:
           // agdev core delegate, agdev core run assign|session), never as a bare record
           // (project_migration p8).
-          const offered = OPS.filter(o => o !== 'run.create' && !o.startsWith('attempt.') && !o.startsWith('presentation.') && !o.startsWith('input.') && !o.startsWith('output.') && !o.startsWith('delegation.') && !o.startsWith('review.') && !(['run.adjust', 'run.integrate', 'run.relocate', 'run.recover', 'run.assign', 'session.retire', 'run.look-over'] as string[]).includes(o))
+          // ch-0012 p3: a transfer's publication is WFE's and its refusal coordination's; request, withdraw and resolve go
+          // through execution management below.
+          const offered = OPS.filter(o => o !== 'run.create' && !o.startsWith('attempt.') && !o.startsWith('presentation.') && !o.startsWith('input.') && !o.startsWith('output.') && !o.startsWith('delegation.') && !o.startsWith('review.') && !(['run.adjust', 'run.integrate', 'run.relocate', 'run.recover', 'run.assign', 'session.retire', 'run.look-over', 'transfer.publish', 'transfer.refuse',
+            'process.register', 'process.observe', 'process.result', 'process.take-up'] as string[]).includes(o)) // fixes/ch0010 p2: the executor's and the worker's, not a page's
           if (!(offered as readonly string[]).includes(input.op as string)) throw new RequestError(400, `op must be one of ${offered.join(', ')} (attempts and presentation facts are the execution host's)`)
           const by = typeof input.by === 'string' ? input.by : ''
           if (!by.trim()) throw new RequestError(400, 'by is required: the name of who records this')
@@ -2053,6 +2100,19 @@ export function createHandler(config: ServiceConfig) {
           // which also terminates, queues or publishes as they require.
           if (x && op.op === 'run.stop') { const rec = await x.stop(ws, ref, by, reason, 'browser'); return send(res, 200, { ok: true, seq: rec.seq, record: rec }) }
           if (x && op.op === 'run.cancel') { const { record: rec, cleanup } = await x.cancel(ws, ref, by, reason, 'browser'); return send(res, 200, { ok: true, seq: rec.seq, record: rec, cleanup }) }
+          if (op.op === 'transfer.request' || op.op === 'transfer.withdraw' || op.op === 'transfer.resolve') {
+            if (!x) throw new RequestError(409, 'transfers are execution management\'s; this service has no executor', { code: 'transfer-unsupported' })
+            const s = (k: string) => typeof op[k] === 'string' ? op[k] as string : ''
+            if (op.op === 'transfer.request') {
+              const r = await x.requestTransfer(ws, ref, { node: s('node'), to: s('to'), reason, handoff: s('handoff'), inputs: Array.isArray(op.inputs) ? op.inputs as string[] : [], attempt: s('attempt'), by, via: 'browser', ...(s('receipt') ? { receipt: s('receipt') } : {}) })
+              return send(res, 200, { ok: true, seq: r.record.seq, record: r.record, transfer: r.transfer, duplicate: r.duplicate, notes: r.notes })
+            }
+            if (op.op === 'transfer.withdraw') { const rec = await x.withdrawTransfer(ws, ref, { transfer: s('transfer'), reason, attempt: s('attempt'), by, via: 'browser' }); return send(res, 200, { ok: true, seq: rec.seq, record: rec }) }
+            // The person's page: a person's resolution (the route's authority, never the caller's words).
+            const action = s('action') as 'withdraw' | 'proceed' | 'retarget'
+            const r = await x.resolveTransfer(ws, ref, { transfer: s('transfer'), action, ...(s('to') ? { to: s('to') } : {}), reason, by, via: 'browser', authority: s('attempt') ? null : 'person' })
+            return send(res, 200, { ok: true, seq: r.record.seq, record: r.record, notes: r.notes })
+          }
           if (x && op.op === 'run.resume') { const r = await x.resume(ws, ref, by, reason, 'browser', typeof op.receipt === 'string' ? op.receipt : undefined, typeof op.profile === 'string' && op.profile.trim() ? { profile: op.profile.trim() } : {}); return send(res, 200, { ok: true, seq: r.record.seq, record: r.record, job: r.job }) }
           // workflow_oriented p3 ex1: a choice's hand-back question is the service's on every route, as
           // `agdev core run choice` composes it; a question supplied here is refused.

@@ -50,12 +50,18 @@ Every round of the run: its state, who decided, its subjects.`,
 One round: the summary, each subject (owning run, presentation, revision,
 what serves it now, newer presentations of its run shown beside it), the
 starts, the decision, cleanup and the continuation after requested changes.`,
-  start: `agdev core review start <run> <rv>
+  start: `agdev core review start <run> <rv> [--on <worker>] [--hours <n>]
 
 The person's Start review: records the request, starts every subject through
 its owning run (an instance already serving is reused) and waits until each
 answered or failed. Repeating it while it starts records nothing more. A
-start is not a view and not an approval.`,
+start is not a view and not an approval.
+
+A native subject (a desktop app) opens on the display PC --on (default:
+present.json native.defaultHost) for --hours (default native.defaultHours):
+recorded with this start, shown on the review page. It is available once the
+app acknowledged its window there. Closing the app is not approval; it stays
+closed until a new Start review.`,
   approve: `agdev core review approve <run> <rv> [--feedback <text>] [--because instruction:<i>|answer:<q>] [--synthetic]
 
 Records the person's approval of exactly the round's frozen revisions, then
@@ -112,7 +118,7 @@ export const REVIEW_INDEX = `agdev core review <subcommand> — a person's revie
 
   prepare <run> <node> --summary … --subject …   hand finished work to the person's review
   list <run> | show <run> <rv>                   rounds and where they stand
-  start <run> <rv>                               the person's Start review (all subjects)
+  start <run> <rv> [--on <w>] [--hours <n>]      the person's Start review (all subjects)
   approve <run> <rv>                             the person's approval; WFE then cleans up
   request-changes <run> <rv> --feedback …        the person's feedback; the agent continues
   cleanup <run> <rv>                             stop what the round started
@@ -127,9 +133,10 @@ function roundText(v: RoundView | ReviewRound): string {
   for (const x of v.subjects) {
     const s = now?.find(y => y.n === x.n)
     lines.push(`  subject ${x.n}: ${subjectLabel(x)} "${x.title}", revision ${x.revision.slice(7, 19)}${x.delegation ? ` (delegation ${x.delegation}${x.result ? `, result event ${x.result.event}` : ''})` : ''}`)
+    if (s?.native) { const n = s.native; lines.push(`    window: ${n.closure && n.state === 'stopping' ? `ended (${n.closure.reason}: ${n.closure.detail}) — cleanup NOT VERIFIED on ${n.worker} yet` : n.closure ? `closed — ${n.closure.reason}: ${n.closure.detail}` : `${s.live ? 'OPEN' : n.state} on ${n.worker} until ${n.expires}`}; closes: ${n.closer}${n.stop ? `; stop ${n.stop.dispatched ? `delivered ${n.stop.dispatched}` : 'awaiting delivery'} (${n.stop.reason})` : ''}${n.evidence.why ? `; ${n.evidence.why}` : ''}`) }
     if (s) lines.push(`    now: ${s.status}${s.live && s.url ? ` — ${s.url}${s.local ? ' (this host only)' : ''}` : ''}${s.mode ? ` (${s.mode} by this review)` : ''}${s.detail ? `; ${s.detail}` : ''}${s.newer.length ? `; newer in its run: ${s.newer.join(', ')}` : ''}${s.usedBy.length ? `; also used by ${s.usedBy.join(', ')}` : ''}`)
   }
-  if (v.starts.length) lines.push(`  starts: ${v.starts.map(s => `${s.n} by ${s.by} (${s.via}) at ${s.at}`).join('; ')}`)
+  if (v.starts.length) lines.push(`  starts: ${v.starts.map(s => `${s.n} by ${s.by} (${s.via}) at ${s.at}${s.native ? ` [native on ${s.native.worker}, ${s.native.hours} h]` : ''}`).join('; ')}`)
   if (v.decision) lines.push(`  decision: ${v.decision.outcome === 'approved' ? 'approved' : 'changes requested'} by ${v.decision.by}${v.decision.synthetic ? ' (synthetic check actor)' : ''}${v.decision.relayed ? ` (relayed by ${v.decision.relayed.by})` : ''} at ${v.decision.at}${v.decision.feedback ? `: ${v.decision.feedback}` : ''}`)
   if (v.cleanup) lines.push(`  cleanup: ${v.cleanup.state} (owner ${v.cleanup.owner})${v.cleanup.results.length ? `: ${v.cleanup.results.map(c => `${c.instance} ${c.status}`).join(', ')}` : ''}${startedInstances(v).length && v.cleanup.state !== 'done' ? `; still serving: ${startedInstances(v).map(x => x.instance).join(', ')}` : ''}`)
   for (const c of stillServing(v)) lines.push(`  still serving: ${c.instance} (${c.status === 'left' ? `for ${c.owner ?? 'its run'}, which stops it` : `kept${c.owner ? ` for ${c.owner}` : ''}`})`)
@@ -221,7 +228,9 @@ export async function reviewCommand(c: RunCli): Promise<number> {
       const r = await ref()
       const id = rv()
       const rec = await record(r)
-      const res = await wrap(() => host.start(ws, r, id, { by: recorder(rec, true), via: 'cli', ...(receipt ? { receipt } : {}) }))
+      const hours = c.opt('hours')
+      if (hours !== undefined && !(Number(hours) > 0)) throw c.usage('--hours is a positive number')
+      const res = await wrap(() => host.start(ws, r, id, { by: recorder(rec, true), via: 'cli', ...(receipt ? { receipt } : {}) }, { display: c.opt('on') ?? null, hours: hours !== undefined ? Number(hours) : null }))
       const v = await show(r, id)
       c.out(roundText(v), { ok: res.round.state === 'reviewing', round: v })
       return res.round.state === 'reviewing' ? 0 : 1

@@ -41,6 +41,8 @@ export interface RequestAction {
   choices?: { value: string; label: string }[]
   // a room that mirrors the question and can still deliver a reply naming it
   room?: { conversation: string; message: number; open: boolean }
+  // fixes/stall p3: a scope-bound question (its own, or a child's it relays): the choice is structured on this binding
+  scope?: import('../shared/scopeChoice.ts').ScopeBinding
   actions?: string[]
   // ensure_notification p2: the native identity, revision and opening an action must name; the owner refuses it
   // when they no longer match (a stale tab cannot act on a replacement).
@@ -199,7 +201,7 @@ export function rowsOfRun(rec: RunRecord, o: { workspace: string; uid: string; p
       from: q.askedBy, since: q.asked, project: rec.project, run: place, task, state: 'open',
       work: { node: q.node, name: nameOf(q.node), waits: q.node ? `${q.node} waits on ${q.id}` : `${q.id} (asked outside a node)`, ...(reserved ? { reserved: { id: reserved[0], ...reserved[1] } } : {}), ...(cyc ? { cycle: cyc } : {}) },
       action: {
-        kind: 'answer', url: runUrl, api: `${runApi}/ops`, question: q.id,
+        kind: q.scope ? 'scope-answer' : 'answer', url: runUrl, api: `${runApi}/ops`, question: q.id, ...(q.scope ? { scope: q.scope } : {}),
         ...(q.handBack ? { choices: [{ value: 'there', label: `${q.handBack.project}/${q.handBack.workflow} で改めて依頼する (there)` }, { value: 'here', label: 'このまま続ける (here)' }] } : {}),
         ...(room ? { room } : rooms[0] ? { room: rooms[0] } : {}),
       },
@@ -546,7 +548,7 @@ export function withPublisher(it: PersonRequest, publisher: Map<string, import('
   const q = x.question!
   if (!q.version) return { ...it, action: { ...it.action, native: { ref: x.ref, revision: null } } }
   const catalogUrl = it.run?.url ? `${it.run.url.replace(/#.*$/, '')}#/catalog?item=${encodeURIComponent(x.ref)}` : it.action.url
-  return { ...it, action: { kind: 'scope-answer', url: catalogUrl, api: it.action.api, question: q.id, native: { ref: x.ref, revision: q.version }, ...(it.action.room ? { room: it.action.room } : {}) } }
+  return { ...it, action: { kind: 'scope-answer', url: catalogUrl, api: it.action.api, question: q.id, native: { ref: x.ref, revision: q.version }, ...(it.action.scope ? { scope: it.action.scope } : {}), ...(it.action.room ? { room: it.action.room } : {}) } }
 }
 
 function refreshContext(it: PersonRequest, taskOf: (names: string[]) => TaskPlace | null, mirrors: (run: string, q: string) => { conversation: string; message: number; open: boolean }[]): PersonRequest {

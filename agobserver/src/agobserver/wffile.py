@@ -34,6 +34,8 @@ def signature_for(kind: str, *, project: str = "", workflow: str = "", end: str 
         return f"unowned-stop:{project}/{workflow}"
     if kind == "repeated":
         return f"repeated:{cause}:{project}/{workflow}"
+    if kind == "delivery":
+        return f"delivery:{cause}:{project}/{workflow}"  # fixes/stall p2: a transfer that stopped for the same cause
     raise ValueError(kind)
 
 

@@ -80,9 +80,9 @@ async function read(ctx: CatalogContext): Promise<CatalogItemsView> {
       return [{ ref: `publication/${p.last?.sourceRev.slice(0, 12) ?? 'never'}..${snap.head.slice(0, 12)}`, reader: 'publication', kind: 'publication', title: 'The public list changed since the last publication', revision: snap.head, stale: null, by: null, at: p.last?.at ?? null, fact: true }]
     }),
     run('publisher', async () => (await (await import('./publicationFacts.ts')).publisherQuestions(ctx)).filter(q => q.uid).map(q => ({
-      ref: `question:${q.uid}/${q.question.id}`, reader: 'publisher', kind: 'publisher', title: `The publisher asks (${q.workflow}/${q.run} ${q.question.id})`, revision: q.proposal?.version ?? null,
+      ref: `question:${q.uid}/${q.question.id}`, reader: 'publisher', kind: 'publisher', title: `The publisher asks (${q.workflow}/${q.run} ${q.question.id})`, revision: q.binding ? `${q.binding.digest}@${q.binding.event}` : null,
       stale: q.proposalProblem ?? null, by: q.question.to ? 'publisher' : null, at: q.question.asked,
-      question: { id: q.question.id, uid: q.uid!, workspace: q.workspace, workflow: q.workflow, run: q.run, version: q.proposal?.version ?? null },
+      question: { id: q.question.id, uid: q.uid!, workspace: q.workspace, workflow: q.workflow, run: q.run, version: q.binding && q.proposal ? q.binding.version : null, ...(q.binding ? { digest: q.binding.digest, event: q.binding.event } : {}) },
     }))),
   ])
   items.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''))

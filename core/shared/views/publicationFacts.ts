@@ -68,4 +68,5 @@ export interface PublisherQuestion {
   uid?: string // ensure_notification p2: the run's identity; the person's request is question:<uid>/<question.id>
   question: { id: string; text: string; node: string | null; asked: string; to: string }
   proposal?: ScopeProposal; proposalProblem?: string
+  binding?: import('../scopeChoice.ts').ScopeBinding // fixes/stall p3: the question's binding (the choice names its version, digest and event)
 }

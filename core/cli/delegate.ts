@@ -2,11 +2,12 @@
 // delegate node's work to another managed workflow, reads what its child
 // asks and delivers, answers it and judges the result. Thin over
 // server/delegate.ts and the run operations; no command needs the service.
+import { bindingLines, decisionLines } from '../shared/scopeChoice.ts'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { delegationState, latestResult, originText, pendingEvents, type Delegation, type DelegationEvent } from '../shared/delegation.ts'
+import { delegationState, latestResult, originText, pendingEvents, transferLines, type Delegation, type DelegationEvent } from '../shared/delegation.ts'
 import { assessmentLines, type Assessment } from '../shared/assessment.ts'
-import { holderOf, profileFacts, profileLines, runKey, type BecauseRef, type RunRecord, type RunRef } from '../shared/run.ts'
+import { activeTransfer, holderOf, lastClosedTransfer, placementLine, transferProgress, placementOf, profileFacts, relayLinks, profileLines, runKey, type BecauseRef, type RunRecord, type RunRef } from '../shared/run.ts'
 import { readRun, resolveRef, runDir, runOp } from '../server/runs.ts'
 import { assessDelegation } from '../server/delegate.ts'
 import { runSpace } from '../server/runspace.ts'
@@ -21,7 +22,7 @@ const COMMON = `Common options: --by <name> (outside an attempt: who records; an
 delegation id (d1, d2, …).`
 
 export const DELEGATE_HELP: Record<string, string> = {
-  request: `agdev core delegate request <run> <node> --request <file|-> [--original <file>] [--replaces <d>] [--run-profile <name>]
+  request: `agdev core delegate request <run> <node> --request <file|-> [--original <file>] [--replaces <d>] [--run-profile <name>] [--node <worker>]
 
 Entrusts the running delegate node's work to the workflow it names
 (project/workflow in the run's definition). Before anything is written the
@@ -60,6 +61,19 @@ assessed against that snapshot when it comes back (agdev core delegate show).
 One delegation per delegate node at a time. To replace a failed or rejected
 child, judge it first (dispose), then --replaces <d>. A retransmission of
 the same request is recorded once.
+--node <worker> (ch-0012 p1; docs/delegation.md *Requiring the child's worker*)
+requires the execution node (worker) of this installation the child must be
+performed on, as agdev core request --node does for a plain request. <node>
+(the second argument) is the delegate node of this run's graph; --node is a
+worker id (agdev core coordinate view lists them). Checked before anything is
+written: an unknown worker, a delegate node targeting another installation,
+or a target declared execution.copy: none with a remote worker is refused.
+Recorded on the dispatch, frozen into the child's input.placement, kept by its
+retries; coordination never moves the child elsewhere (only the owner amends
+it: agdev core run assign … --amend). Not inherited by grandchildren, a
+hand-back or a replacement (--replaces gets one only when given again).
+Independent of --run-profile. A delivery that can no longer honour it (the
+worker left the configuration) is refused and told to this run.
 --run-profile <name> (agdev_core_redesign p12; docs/delegation.md *Choosing the
 child's profile*) chooses the execution profile of this child alone: recorded
 on the dispatch (and agdev core delegate show), frozen into the child's
@@ -96,15 +110,22 @@ old, said as "recent".`,
   list: `agdev core delegate list <run>
 
 The run's delegations: node, target, state (dispatching, working,
-attention, result, stopped, satisfied, rejected, abandoned, orphaned), the
-child, and the facts not yet taken up. Reads only.`,
+attention, answer-owed, delivering, awaiting-person, result, correcting,
+stopped, satisfied, rejected, abandoned, orphaned), the child, and the facts
+not yet taken up — or who has the next move when it is not simply the
+child's (an answer or correction you owe, a delivery WFE owes with its cause
+and age, a person asked for it). \`working\` says only that the child has the
+move: its own record (agdev core run state <run> --workspace <its workspace>)
+says what it does. Reads only.`,
   show: `agdev core delegate show <run> <d>
 
 One delegation in full: the request and original by hash, the child (its
-run, request topic and run view), every relayed fact (questions with the
-documents or deliverables they present, the result manifest, failures,
-holds), your answers, instructions and correction requests, and the
-disposition. Reads only.
+run and workspace), every relayed fact (questions with the documents or
+deliverables they present, the result manifest, failures, holds, refusals),
+your answers, instructions and correction requests each with what became of
+it (applied at the child's seq, refused and why, pending or retrying with its
+first blockage and next retry), the next moves that are not the child's, and
+the disposition. Reads only.
 With a result, its assessment (workflow_editor fix6): what the child's
 records show as of that result beside what its frozen node catalog expects —
 whether what it produced was presented, whether the person's own answer
@@ -127,11 +148,31 @@ the facts; answering and disposing do not wait for it. An attempt that ends
 with a fact it was started for not taken up is held as interrupted, like
 work left ready, so recovery or the person looks at it.`,
   answer: `agdev core delegate answer <run> <d> <question> --answer <text> [--because answer:<q>[:<n>]]
+agdev core delegate answer <run> <d> <question> --scope-from <your linked question>
+agdev core delegate answer <run> <d> <question> --scope approve-all|decline-all|select --version <v> --digest <d> --event <seq> [--approve <key>]... [--decline <key>]...
 
-Answers the child's question (its id, as the child asked it). The answer is
-posted in the child's request topic and recorded there as the child's
-answer, from you (or from the person whose words you relay with --because).
-The delegate node waits again.
+fixes/stall p3: a child question bound to a scope proposal (delegate show lists
+its exact keys, version, digest and event) is answered with a structured
+decision, never words. From an agent's attempt, only a person's decision is
+relayed: ask them with agdev core run ask <run> --relays <d>:<question> (the
+same binding), then --scope-from that question once they chose; the person
+stays the decider. --scope records the operator's own decision (no attempt).
+The outcome is P1's: applied, refused (scope-answered: another decision won,
+nothing owed; stale-proposal or scope-question-retired: the publisher asked
+again, so withdraw your linked question and relay the new one; never resend),
+or recorded and not yet confirmed.
+
+Answers the child's question (its id, as the child asked it). A local child's
+question is checked first, with the child's own validation: a question it
+closed, a decided scope question, or a scope answer that is not one JSON block
+naming every item of the current proposal by its exact key is refused, and
+nothing is recorded. Otherwise the answer is recorded here and WFE applies it
+to the child as the child's answer, from you (or from the person whose words
+you relay with --because). The output says what became of it: applied (the
+child's seq), refused by the child (why; exit status 1; a corrected answer is
+owed when the question is still open), or recorded and not yet confirmed. The
+delegate node waits again. When only a person can decide, ask them instead
+(agdev core run ask <run> --to <person> --relays <d>:<question>).
   A question that agrees the child's plan, or anything else within this
   run's request, is yours to answer.
   A question that confirms the child's result (it presents deliverables) is
@@ -139,7 +180,7 @@ The delegate node waits again.
   with your person's taken-up answer (--because answer:<q>); ask your person
   first with agdev core run ask. With accepts: parent you may accept it yourself.
   Read what a question presents first: agdev core delegate file <run> <d> <path>.
-A question the child already closed is refused; nothing is sent.`,
+A retry with the same --receipt returns the recorded answer's current outcome.`,
   instruct: `agdev core delegate instruct <run> <d> --instruction <text> [--because answer:<q>[:<n>]|instruction:<i>]
 
 Sends the child a further instruction (it is recorded as the child's
@@ -235,11 +276,44 @@ nothing could be fetched. The manifest's digest alone is never verification.`,
 Prints a file of the child's working copy (a path of the child's project,
 as its questions and result name it), or copies it to --out. Says whether
 its bytes are the ones the delegation's facts recorded (by hash).`,
-  sync: `agdev core delegate sync
+  inspect: `agdev core delegate inspect <run> <d> [--item <answer:N|instruction:N|revision:N>] [--json]
+
+The transfer evidence of one delegation as Observer sees it (fixes/stall p2,
+docs/observation.md *Transfer evidence*): both runs' UIDs and sequence
+numbers, the child's binding, both runs' jobs and holds, linked person
+questions, and per item its receipt, queue place, journal facts, application
+on the child, the outcome told to the parent, the child's take-up and any
+independent settlement — and the one repair the evidence allows
+(journal-from-child, relay, retry, continue-child, continue-parent or none,
+with what remains). Reads only. No item's words.`,
+  repair: `agdev core delegate repair <run> <d> --item <item> --incident <id> --reason <text>
+      --child <child uid> --receipt <item receipt> --parent-seq <n> --child-seq <n> [--json]
+
+The recovery role's guarded repair of ONE item (fixes/stall p2,
+docs/delegation.md *Repairing a stalled transfer*). Only the open attempt of a
+recovery run that Observer assigned this incident on this run may repair
+(WFE_ATTEMPT, or --attempt); a name alone grants nothing. Under the
+delegation's lock both records and the journal are read again; a changed
+binding, receipt or sequence number returns the fresh evidence and writes
+nothing. Then the one operation the evidence allows: rebuild the journal from
+the child's receipt, tell the parent a settled outcome under its existing
+receipt, retry the same payload under its receipt (the child validates it),
+or ask the scheduler to continue the child or the parent. Anything else
+(a settled question, a competing decision, a hold, an ambiguous effect) is
+refused with the evidence. Recorded under repair:<incident>:<receipt>; a
+repeat returns the recorded outcome. It never writes an answer, lifts a hold
+or publishes anything. Stop after it: Observer verifies the outcome.`,
+  sync: `agdev core delegate sync [--retry]
 
 Relays what every bound child recorded to its parent now, delivers what
 open local delegations owe their children (the executor's reconcile does
-both by itself) and queues the parents' continuations. Safe to repeat.`,
+both by itself) and queues the parents' continuations. Safe to repeat.
+An item the child cannot apply for a reason that does not change (a closed
+question, an invalid choice) is refused, told to the parent, and the next
+item goes on; any other failure is retried in order with backoff (the
+items after it wait) and, after 12 attempts, left for a person: --retry
+tries waiting and exhausted items now (fixes/stall p1). agdev core delegate
+show <run> <d> says each item's outcome.`,
 }
 
 export const DELEGATE_INDEX = `agdev core delegate <subcommand> … (p10: entrusting a delegate node's work to another workflow)
@@ -256,6 +330,8 @@ export const DELEGATE_INDEX = `agdev core delegate <subcommand> … (p10: entrus
   attribute <run> <d> <n> --origin …      correct later whose finding correction request <n> was
   file <run> <d> <path>                   read a file the child presents
   verify <run> <d> [--event <n>]          a remote result: fetch its commit and check the manifest's hashes
+  inspect <run> <d> [--item <item>]       the transfer evidence Observer sees, and the repair it allows
+  repair <run> <d> --item … --incident …  the recovery role's guarded repair of one item
   targets [<project>[/<workflow>]]        published workflows a delegation can reach, and whether each is ready
   sync                                    relay children's facts now
 
@@ -302,9 +378,21 @@ async function peerLink(store: import('../server/delegate.ts').DelegateStore, d:
   try { return s.linkOf(d, self) } finally { s.close() }
 }
 
-export function describeDelegation(d: Delegation, rec: RunRecord, assessment?: Assessment | null): string[] {
+function outcomeWords(o: import('../server/delegate.ts').ItemOutcome): string {
+  switch (o.outcome) {
+    case 'applied': return `applied at child seq ${o.childSeq}${o.relay === 'pending' ? ' (not yet told here)' : ''}`
+    case 'refused': return `REFUSED by the child${o.code ? ` (${o.code})` : ''}${o.correction === true ? ', a correction is owed' : o.correction === false ? ', settled' : ''}`
+    case 'retired': return `not delivered (${o.reason ?? 'settled first'})`
+    case 'pending': return o.blocker ? `pending, blocked by ${o.blocker.item}` : 'pending (not attempted yet)'
+    default: return `${o.outcome.toUpperCase()}: ${o.attempts} attempt(s) since ${o.firstBlocked} (${o.code ?? 'no code'})${o.nextRetry ? `, next ${o.nextRetry}` : ''}`
+  }
+}
+export function describeDelegation(d: Delegation, rec: RunRecord, assessment?: Assessment | null, outcomes: import('../server/delegate.ts').ItemOutcome[] = []): string[] {
+  const oc = (item: string) => { const o = outcomes.find(x => x.item === item); return o ? ` — ${outcomeWords(o)}` : '' }
+  const undelivered = new Set(outcomes.filter(o => ['retrying', 'exhausted'].includes(o.outcome) || (o.outcome === 'pending' && !!o.blocker)).map(o => o.item))
+  const lines = transferLines(d, relayLinks(rec), rec.executor.name, { undelivered })
   return [
-    `Delegation ${d.id} (${d.uid}) from node ${d.node} to ${d.target.project}/${d.target.workflow}${d.target.source ? ` at ${d.target.source.repository}@${d.target.source.commit.slice(0, 10)}` : ''} (${d.target.instance ? `installation ${d.target.instance}` : `workspace ${d.target.workspace}`}): ${delegationState(d)}`,
+    `Delegation ${d.id} (${d.uid}) from node ${d.node} to ${d.target.project}/${d.target.workflow}${d.target.source ? ` at ${d.target.source.repository}@${d.target.source.commit.slice(0, 10)}` : ''} (${d.target.instance ? `installation ${d.target.instance}` : `workspace ${d.target.workspace}`}): ${delegationState(d, relayLinks(rec), { undelivered })}`,
     `  request: ${d.request.path} (${d.request.sha256.slice(0, 12)})${d.original ? `; original: ${d.original.path}` : ''}; requester ${d.requester}${d.onBehalfOf ? ` for ${d.onBehalfOf}` : ''}; result acceptance: ${d.accepts === 'parent' ? 'this run\'s agent may accept' : 'the person\'s (relay their answer)'}`,
     `  dispatched ${d.dispatched.at} by ${d.dispatched.by}${d.predecessor ? `, replacing ${d.predecessor}` : ''}`,
     d.child?.instance ? `  child: ${d.child.project} ${d.child.workflow}/${d.child.run} (${d.child.uid}) on installation ${d.child.instance}${d.child.url ? ` — ${d.child.url}` : ''}; its record is that installation's` : d.target.instance ? '  child: none yet (agdev core peer status shows the delivery and whether it was accepted)' : d.child ? `  child: ${d.child.project} ${d.child.workflow}/${d.child.run} (${d.child.uid}) in workspace ${d.child.workspace}${d.transport && 'route' in d.transport && d.transport.route === 'direct' ? `; created directly by WFE (receipt ${d.transport.delivery})` : d.transport && !('route' in d.transport) ? `; bound from Zulip request post ${d.transport.message} in #${d.transport.stream} › ${d.transport.topic} (retired route)` : ''}` : d.delivery === 'direct' ? '  child: none yet (WFE delivers it directly: the next reconcile, or agdev core delegate sync)' : '  child: none — dispatched on the retired notifier → intake route; nothing delivers it now (judge or abandon it)',
@@ -313,12 +401,14 @@ export function describeDelegation(d: Delegation, rec: RunRecord, assessment?: A
     ...(d.target.instance ? [] : [`  delivery: ${d.rerouted ? `notifier post → intake (retired) until seq ${d.rerouted.seq}, then direct (WFE; rerouted ${d.rerouted.at} by ${d.rerouted.by}: ${d.rerouted.reason.replace(/\s+/g, ' ').slice(0, 120)})` : d.delivery === 'direct' ? 'direct (WFE)' : 'notifier post → intake (the retired route it was dispatched on; nothing is delivered for it now)'}`]),
     ...(d.events.length ? ['  facts relayed:', ...d.events.flatMap(eventLines)] : ['  facts relayed: none yet']),
     ...(() => { const m = latestResult(d)?.manifest?.remote; return m ? [`  remote result: ${m.repository ?? 'repository unknown'} @ ${m.commit ?? 'commit unknown'} — ${m.published === true ? 'published on its run branch' : m.published === false ? 'NOT on its published run branch' : 'publication unknown'}; ${m.integrated ? 'integrated there' : 'not integrated there'}; accepting it here is this run's disposition`] : [] })(),
-    ...d.answers.map(a => `  answer ${a.n} to ${a.question} from ${a.from}${a.from !== a.by ? ` (relayed by ${a.by})` : ''} at ${a.at}: ${a.text.replace(/\s+/g, ' ').slice(0, 200)}`),
-    ...d.instructions.map(a => `  instruction ${a.n} from ${a.from} at ${a.at}: ${a.text.replace(/\s+/g, ' ').slice(0, 200)}`),
-    ...(d.revisions ?? []).map(r => `  correction request ${r.n} (returns result event ${r.event}${r.manifest ? `, manifest ${r.manifest.slice(7, 19)}` : ''}) at ${r.at}, ${originText(r, d)}: ${r.instruction.replace(/\s+/g, ' ').slice(0, 200)} — because: ${r.reason.replace(/\s+/g, ' ').slice(0, 160)}`),
+    ...d.answers.map(a => `  answer ${a.n} to ${a.question} from ${a.from}${a.from !== a.by ? ` (relayed by ${a.by})` : ''} at ${a.at}${oc(`answer:${a.n}`)}: ${a.text.replace(/\s+/g, ' ').slice(0, 200)}`),
+    ...d.instructions.map(a => `  instruction ${a.n} from ${a.from} at ${a.at}${oc(`instruction:${a.n}`)}: ${a.text.replace(/\s+/g, ' ').slice(0, 200)}`),
+    ...(d.revisions ?? []).map(r => `  correction request ${r.n} (returns result event ${r.event}${r.manifest ? `, manifest ${r.manifest.slice(7, 19)}` : ''}) at ${r.at}${oc(`revision:${r.n}`)}, ${originText(r, d)}: ${r.instruction.replace(/\s+/g, ' ').slice(0, 200)} — because: ${r.reason.replace(/\s+/g, ' ').slice(0, 160)}`),
     ...(d.reopened ?? []).map(x => `  reopened at ${x.at} by ${x.by}: the ${x.disposition.kind} judgement of event ${x.disposition.event ?? '—'} (${x.disposition.by}) set aside — ${x.review ? `human review ${x.review} asked for changes` : x.because ? `${x.because.from}'s words` : `${x.by}'s own finding${x.evidence ? ` (checked: ${x.evidence.replace(/\s+/g, ' ').slice(0, 160)})` : ''}`}`),
     d.disposition ? `  judged ${d.disposition.kind} by ${d.disposition.by} at ${d.disposition.at}${d.disposition.manifest ? ` (manifest ${d.disposition.manifest.slice(7, 19)})` : ''}: ${d.disposition.note}` : d.closed ? `  closed: ${d.closed.reason}` : '',
-    ...(rec.nodes[d.node] ? [`  node ${d.node}: ${rec.nodes[d.node].state}${rec.nodes[d.node].wait ? `; next move: ${holderOf(rec, d.node)}` : ''}`] : []),
+    ...(rec.nodes[d.node] ? [`  node ${d.node}: ${rec.nodes[d.node].state}${rec.nodes[d.node].wait ? `; next move: ${lines[0] && !pendingEvents(d).length ? `${lines[0].who} (${lines[0].text})` : holderOf(rec, d.node)}` : ''}`] : []),
+    // fixes/stall p1: who acts next on what is not simply the child's (a busy sibling never hides it).
+    ...(lines.length ? ['  next moves:', ...lines.map(t => `   - ${t.who}: ${t.text} (since ${t.since})${t.item ? oc(t.item) : ''}`)] : []),
     ...(assessment ? assessmentLines(assessment) : []),
   ].filter(Boolean)
 }
@@ -374,7 +464,7 @@ export async function delegateCommand(c: RunCli): Promise<number> {
   }
   if (sub === 'sync') {
     // cluster_teamwork p4: and what open direct delegations owe their children.
-    const notes = await wrap(async () => [...await store.rebuild(), ...await store.relay(), ...await store.deliver()])
+    const notes = await wrap(async () => [...await store.rebuild(), ...await store.relay(), ...await store.deliver({ manual: c.flag('retry'), quiet: false })])
     c.out(notes.join('\n') || 'Nothing new to relay or deliver.', { ok: true, notes })
     return 0
   }
@@ -417,10 +507,25 @@ export async function delegateCommand(c: RunCli): Promise<number> {
     if (!d) throw c.refused(`run ${rec.workflow}/${rec.run} has no delegation ${id}${rec.delegations ? ` (it has ${Object.keys(rec.delegations).join(', ')})` : ''}`)
     return d
   }
-  const after = (rec: RunRecord, d: Delegation, what: string) => {
+  const after = (rec: RunRecord, d: Delegation, what: string, outcome?: import('../server/delegate.ts').ItemOutcome) => {
     const n = rec.nodes[d.node]
-    c.out([what, `Delegation ${d.id}: ${delegationState(d)}; node ${d.node} is ${n?.state}${n?.wait ? ` (next move: ${holderOf(rec, d.node)})` : ''}.`].join('\n'), { ok: true, ref: runKey(rec), seq: rec.seq, delegation: d })
-    return 0
+    const refused = outcome?.outcome === 'refused'
+    c.out([what, `Delegation ${d.id}: ${delegationState(d, relayLinks(rec))}; node ${d.node} is ${n?.state}${n?.wait ? ` (next move: ${holderOf(rec, d.node)})` : ''}.`].join('\n'), { ok: !refused, ref: runKey(rec), seq: rec.seq, delegation: d, ...(outcome ? { outcome } : {}) })
+    return refused ? 1 : 0
+  }
+  // fixes/stall p1: what became of the item just recorded, read again after its immediate delivery — applied (with
+  // the child's seq), refused (why, and whether a correction is owed), or recorded and not yet confirmed. Never more.
+  const itemResult = async (r: RunRef, d: Delegation, item: string, what: string, checked?: string): Promise<number> => {
+    const rec = await record(r)
+    const nd = rec.delegations![d.id]
+    if (nd.target.instance) return after(rec, nd, `${what}; it goes to ${nd.target.instance} over the agdev link, which records it on its run and says so (agdev core delegate show: link operations). Refused there, it comes back as answer-refused.`)
+    const o = store.outcomeOf(nd, item)
+    const child = nd.child ? `${nd.child.workflow}/${nd.child.run}` : 'the child'
+    const text = o.outcome === 'applied' ? `${what}; applied to ${child} at its seq ${o.childSeq} (receipt ${o.receipt}). The child's executor takes it up; its own record says when.`
+      : o.outcome === 'refused' ? `${what}, but the child refused it${o.code ? ` (${o.code})` : ''}: ${(o.reason ?? '').replace(/^.*? was not applied to the child: /, '')}\nNothing was applied. ${o.correction === false ? 'Nothing more is needed for it: the question is settled on the child.' : 'A corrected item is owed: send it again in the form the refusal names.'}`
+      : o.outcome === 'retired' ? `${what}; not delivered: ${o.reason}`
+      : `${what}; recorded, not yet confirmed on ${child}: ${o.outcome === 'pending' ? (o.blocker ? `${o.blocker.item} blocks it (${o.blocker.code ?? 'no code'}, since ${o.blocker.since})` : 'WFE delivers it at the next reconcile') : `${o.outcome}, ${o.attempts} attempt(s) since ${o.firstBlocked} (${o.code ?? 'no code'}); ${o.next}`}. agdev core delegate show ${runKey(r)} ${d.id} says what became of it.`
+    return after(rec, nd, `${text}${checked ? `\n(${checked}.)` : ''}`, o)
   }
   switch (sub) {
     case 'request': {
@@ -433,8 +538,12 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       // agdev_core_redesign p12: the child's own execution profile, checked before anything is written.
       let runProfile: string | undefined
       try { runProfile = (await import('./common.ts')).runProfileOf(c.opts('run-profile')) } catch (e) { throw c.usage((e as Error).message) }
+      // ch-0012 p1: the worker the child must run on (a worker id, not a graph node).
+      const workers = c.opts('node') ?? []
+      if (workers.length > 1) throw c.usage('--node is given once: the worker the child must be performed on')
+      const worker = workers[0]?.trim() || undefined
       const rec = await record(r)
-      const res = await wrap(() => store.dispatch(ws, r, node, { request: text, original, predecessor: c.opt('replaces'), by: recorder(rec), via: 'cli', ...(runProfile ? { runProfile } : {}), ...meta() }))
+      const res = await wrap(() => store.dispatch(ws, r, node, { request: text, original, predecessor: c.opt('replaces'), by: recorder(rec), via: 'cli', ...(runProfile ? { runProfile } : {}), ...(worker ? { worker } : {}), ...meta() }))
       const context = res.duplicate ? [] : await dispatchContext(store, res.delegation)
       // workflow_oriented p1: what the chosen workflow serves, and the target project's others.
       const access = store.ctx.exec?.ctx.gitea ? store.ctx.exec.accessContext() : undefined
@@ -452,7 +561,13 @@ export async function delegateCommand(c: RunCli): Promise<number> {
     case 'list': {
       const rec = await record(await ref())
       const all = Object.values(rec.delegations ?? {})
-      c.out(all.length ? all.map(d => `${d.id}  ${d.node.padEnd(16)} → ${`${d.target.project}/${d.target.workflow}`.padEnd(24)} ${delegationState(d).padEnd(11)} ${d.child ? `${d.child.workflow}/${d.child.run}` : '(no child yet)'}${pendingEvents(d).length ? `  — ${pendingEvents(d).map(e => `${e.type} #${e.n}`).join(', ')} not taken up` : ''}`).join('\n') : 'No delegations.', { ref: runKey(rec), delegations: all.map(d => ({ ...d, state: delegationState(d) })) })
+      // fixes/stall p1: the state says who has the move (answer-owed, delivering, awaiting-person); a failing
+      // delivery is named with its cause and age — `working` alone never stands for a stuck transfer.
+      const links = relayLinks(rec)
+      const facts = (() => { try { return store.deliveryFacts(rec) } catch { return {} as ReturnType<typeof store.deliveryFacts> } })()
+      const { undeliveredOf } = await import('../server/delegate.ts')
+      const note = (d: Delegation) => { const t = transferLines(d, links, rec.executor.name, { undelivered: undeliveredOf(facts, d.id) })[0]; if (!t) return ''; const f = t.item ? facts[d.id]?.[t.item] : undefined; return `  — ${t.who}: ${t.text}${f && f.outcome !== 'pending' ? ` [${f.outcome}${f.code ? ` ${f.code}` : ''}${f.firstBlocked ? ` since ${f.firstBlocked}` : ''}]` : ''}` }
+      c.out(all.length ? all.map(d => `${d.id}  ${d.node.padEnd(16)} → ${`${d.target.project}/${d.target.workflow}`.padEnd(24)} ${delegationState(d, links, { undelivered: undeliveredOf(facts, d.id) }).padEnd(15)} ${d.child ? `${d.child.workflow}/${d.child.run}` : '(no child yet)'}${pendingEvents(d).length ? `  — ${pendingEvents(d).map(e => `${e.type} #${e.n}`).join(', ')} not taken up` : note(d)}`).join('\n') : 'No delegations.', { ref: runKey(rec), delegations: all.map(d => ({ ...d, state: delegationState(d, links, { undelivered: undeliveredOf(facts, d.id) }), transfers: transferLines(d, links, rec.executor.name, { undelivered: undeliveredOf(facts, d.id) }), deliveries: facts[d.id] ?? {} })) })
       return 0
     }
     case 'show': {
@@ -467,10 +582,53 @@ export async function delegateCommand(c: RunCli): Promise<number> {
         const crec = (await readRun(await runSpace(cws, cref), cref)).record
         return crec ? profileFacts(crec) : null
       })().catch(() => null) : null
-      const profileText = [...(d.runProfile ? [`  run profile requested for the child: ${d.runProfile} (by ${d.dispatched.by} at ${d.dispatched.at}; the child's alone)`] : d.target.instance ? [] : ['  run profile requested for the child: none (the child follows its task, workflow or host default)']),
+      // ch-0012 p1: the worker required for the child, and where the child is (constraint and current worker).
+      const childPlacement = d.child && !d.child.instance ? await (async () => {
+        const cws = await store.workspace(d.child!.workspace)
+        const cref = { workflow: d.child!.workflow, run: d.child!.run }
+        const crec = (await readRun(await runSpace(cws, cref), cref)).record
+        return crec ? placementOf(crec) : null
+      })().catch(() => null) : null
+      // ch-0012 p4: the child's transfer, if it moves (never rebinds the child: the delegation stays with the same run).
+      const childTransfer = d.child && !d.child.instance ? await (async () => {
+        const cws = await store.workspace(d.child!.workspace)
+        const cref = { workflow: d.child!.workflow, run: d.child!.run }
+        const crec = (await readRun(await runSpace(cws, cref), cref)).record
+        const t = crec ? activeTransfer(crec) ?? lastClosedTransfer(crec) : null
+        return crec && t ? transferProgress(crec, t) : null
+      })().catch(() => null) : null
+      const placementText = [...(d.worker ? [`  worker required for the child: ${d.worker} (by ${d.dispatched.by} at ${d.dispatched.at}; the child's alone)`] : d.target.instance ? [] : ['  worker required for the child: none (the installation places it; coordination may move it)']),
+        ...(childPlacement ? [`  child: ${placementLine(childPlacement)}`] : []),
+        ...(childTransfer ? [`  child transfer ${childTransfer.id}: ${childTransfer.node} ${childTransfer.from} → ${childTransfer.to} — ${childTransfer.phase.toUpperCase()}${childTransfer.since ? ` since ${childTransfer.since}` : ''}; ${childTransfer.open ? `waits for: ${childTransfer.blocker}; next: ${childTransfer.next}` : childTransfer.confirmed}`] : [])]
+      const profileText = [...placementText, ...(d.runProfile ? [`  run profile requested for the child: ${d.runProfile} (by ${d.dispatched.by} at ${d.dispatched.at}; the child's alone)`] : d.target.instance ? [] : ['  run profile requested for the child: none (the child follows its task, workflow or host default)']),
         ...(childProfile ? profileLines(childProfile).filter(l => !l.startsWith('Run profile requested')).map(l => `  child: ${l}`) : [])]
-      c.out([...describeDelegation(d, rec, a), ...profileText, ...(link ? linkLines(link) : [])].join('\n'), { ref: runKey(rec), delegation: { ...d, state: delegationState(d) }, assessment: a, ...(childProfile ? { childProfile } : {}), ...(link ? { link } : {}) })
+      const { itemsOf } = await import('../server/delegate.ts')
+      const outcomes = d.delivery === 'direct' && !d.target.instance ? itemsOf(d).map(it => store.outcomeOf(d, it.item)) : []
+      // fixes/stall p3: each bound child question's exact choices, and the decision recorded here for it.
+      const bound = [...new Map(d.events.filter(e => e.type === 'question' && e.scope).map(e => [e.question!, e])).values()]
+      const scopeText = bound.flatMap(e => [`  ${e.question} is bound:`, ...bindingLines(e.scope!, '    '), ...d.answers.filter(x => x.question === e.question && x.scope).flatMap(x => [`    answer ${x.n}:`, ...decisionLines(x.scope!, '      ')])])
+      c.out([...describeDelegation(d, rec, a, outcomes), ...scopeText, ...profileText, ...(link ? linkLines(link) : [])].join('\n'), { ref: runKey(rec), delegation: { ...d, state: delegationState(d, relayLinks(rec)) }, transfers: transferLines(d, relayLinks(rec), rec.executor.name), items: outcomes, assessment: a, ...(childProfile ? { childProfile } : {}), ...(childPlacement ? { childPlacement } : {}), ...(childTransfer ? { childTransfer } : {}), ...(link ? { link } : {}) })
       return 0
+    }
+    case 'inspect': {
+      const r = await ref()
+      const id = args[1]
+      if (!id) throw c.usage('<d> is required (d1, d2, …; agdev core delegate list <run>)')
+      const ev = await wrap(() => store.inspect(ws, r, id, { ...(c.opt('item') ? { item: c.opt('item')! } : {}) }))
+      c.out(inspectLines(ev).join('\n'), { ok: true, ref: runKey(r), delegation: id, ...ev })
+      return 0
+    }
+    case 'repair': {
+      const r = await ref()
+      const id = args[1]
+      if (!id) throw c.usage('<d> is required')
+      const incident = need('incident', 'the Observer incident you were assigned')
+      const seq = (k: string) => { const v = Number(need(k, 'the sequence number of the evidence you acted on')); if (!Number.isInteger(v)) throw c.usage(`--${k} is a sequence number`); return v }
+      const actor = await wrap(() => store.recoveryActor(attempt, incident, { workspace: ws.reg.id, ref: r }))
+      const res = await wrap(() => store.repair(ws, r, id, { item: need('item', 'answer:N, instruction:N or revision:N'), incident, reason: need('reason', 'what you checked'), childUid: need('child', 'the bound child\'s uid'), receipt: need('receipt', 'the item\'s receipt'), parentSeq: seq('parent-seq'), childSeq: seq('child-seq'), actor }))
+      const head = res.recorded && !res.written && res.state !== 'refused' ? `Repair ${res.receipt} was already recorded: ${res.operation} → ${res.outcome}.` : res.state === 'refused' && !res.recorded ? `Nothing was written (${res.outcome}): ${res.detail}` : `Repair ${res.receipt}: ${res.operation} → ${res.outcome}.`
+      c.out([head, ...(res.recorded ? res.detail.split('\n').map(l => `  ${l}`) : []), ...(res.remaining ? [`Remaining: ${res.remaining}`] : []), 'Fresh evidence:', ...inspectLines(res.evidence).map(l => `  ${l}`), 'Stop here: Observer verifies the outcome from a later observation.'].join('\n'), { ok: res.state !== 'refused', ...res })
+      return res.state === 'refused' ? 1 : 0
     }
     case 'take-up': {
       const r = await ref()
@@ -486,9 +644,13 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       // workflow_oriented p2 (from ponderer's conduct guide; cluster_building p1, agdev-PC conduct/run-077):
       // said where it happens, to every parent, instead of in one project's guide.
       const { owedAnswers } = await import('../shared/delegation.ts')
-      const asked = owedAnswers(nd).filter(o => ns.includes(o.event)).map(o => o.question)
+      const { relayLinks } = await import('../shared/run.ts')
+      const owedNow = owedAnswers(nd, relayLinks(res.record))
+      const asked = owedNow.filter(o => !o.refused && ns.includes(o.event)).map(o => o.question)
+      const corrections = owedNow.filter(o => o.refused && nd.events.some(e => ns.includes(e.n) && e.type === 'answer-refused' && e.answer === o.refused!.answer))
       const questionLine = asked.length && !res.duplicate ? [`${asked.join(', ')} ${asked.length === 1 ? 'is a question' : 'are questions'} of the child: taking it up does not answer it. Answer with agdev core delegate answer ${runKey(r)} ${d.id} <q> --answer … (also when the child only presents its graph and says it proceeds: "agreed, go on" is an answer). While the answer is owed your node is running; an attempt that ends so is held interrupted, and the child's next question then wakes nobody. Once answered, the node waits again and you may end the attempt.`] : []
-      return after(res.record, nd, [res.duplicate ? 'Already recorded (same receipt); nothing changed.' : `Taken up: ${ns.map(n => `#${n}`).join(', ')} of ${d.id}.`, ...questionLine, ...(a ? [`Result event ${result!.n} of ${d.id}:`, ...assessmentLines(a), nextAfterAssessment(rec, d, a)] : [])].join('\n'))
+      const correctionLine = corrections.length && !res.duplicate ? corrections.map(o => `Your answer ${o.refused!.answer} to ${o.question} was refused${o.refused!.code ? ` (${o.refused!.code})` : ''} and ${o.question} is still open on the child: a corrected answer is owed. Answer again in the form the refusal names (agdev core delegate answer ${runKey(r)} ${d.id} ${o.question} --answer …), or ask the person with agdev core run ask ${runKey(r)} --to <person> --relays ${d.id}:${o.question}. Until then your node is running.`) : []
+      return after(res.record, nd, [res.duplicate ? 'Already recorded (same receipt); nothing changed.' : `Taken up: ${ns.map(n => `#${n}`).join(', ')} of ${d.id}.`, ...questionLine, ...correctionLine, ...(a ? [`Result event ${result!.n} of ${d.id}:`, ...assessmentLines(a), nextAfterAssessment(rec, d, a)] : [])].join('\n'))
     }
     case 'answer': {
       const r = await ref()
@@ -496,8 +658,13 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       const d = delegation(rec, args[1])
       const q = args[2]
       if (!q) throw c.usage('<question> is required: the child\'s question id (q1, q2, …)')
-      const res = await wrap(() => store.answer(ws, r, d.id, q, need('answer', 'the answer text'), { by: recorder(rec), via: 'cli', because: because(), ...meta() }))
-      return after(res.record, res.record.delegations![d.id], res.duplicate ? 'Already recorded (same receipt); nothing changed.' : d.target.instance ? `Answered ${q} of ${d.id}; it goes to ${d.target.instance} over the agdev link, which records it on its run and says so (agdev core delegate show: link operations). A question closed there comes back as answer-refused.` : `Answered ${q} of ${d.id}; it is posted in the child's request topic and recorded there.`)
+      // fixes/stall p3: a bound question takes a structured decision: the person's, relayed (--scope-from), or the operator's.
+      const scopeFrom = c.opt('scope-from'), scopeMode = c.opt('scope')
+      const scope = scopeMode !== undefined ? { mode: scopeMode, version: c.opt('version'), digest: c.opt('digest'), event: c.opt('event') !== undefined ? Number(c.opt('event')) : undefined, ...(scopeMode === 'select' ? { approve: c.opts('approve'), decline: c.opts('decline') } : {}) } : undefined
+      const text = scopeFrom || scope ? '' : need('answer', 'the answer text')
+      const res = await wrap(() => store.answer(ws, r, d.id, q, text, { by: recorder(rec), via: 'cli', because: because(), ...meta(), ...(scopeFrom ? { scopeFrom } : {}), ...(scope ? { scope } : {}) }))
+      const a = (scopeFrom || scope ? res.record.delegations![d.id].answers.filter(x => x.question === q).at(-1) : [...res.record.delegations![d.id].answers].reverse().find(x => x.question === q && x.text === text)) ?? res.record.delegations![d.id].answers.at(-1)!
+      return itemResult(r, d, `answer:${a.n}`, `${res.duplicate ? 'Already recorded (same receipt): answer' : 'Answer'} ${a.n} to ${q} of ${d.id}`, res.checked)
     }
     case 'instruct': {
       const r = await ref()
@@ -505,7 +672,8 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       const d = delegation(rec, args[1])
       const why = because()
       const res = await wrap(() => store.instruct(ws, r, d.id, need('instruction', 'the instruction'), { by: recorder(rec), via: 'cli', ...(why ? { because: why } : {}), ...meta() }))
-      return after(res.record, res.record.delegations![d.id], res.duplicate ? 'Already recorded (same receipt); nothing changed.' : d.target.instance ? `Instruction for ${d.id} recorded; it goes to ${d.target.instance} over the agdev link (its receipt shows in agdev core delegate show).` : `Instruction for ${d.id} recorded; it is posted in the child's request topic.`)
+      const ni = res.record.delegations![d.id].instructions.at(-1)!
+      return itemResult(r, d, `instruction:${ni.n}`, `${res.duplicate ? 'Already recorded (same receipt): instruction' : 'Instruction'} ${ni.n} for ${d.id}`)
     }
     case 'dispose': {
       const r = await ref()
@@ -523,7 +691,7 @@ export async function delegateCommand(c: RunCli): Promise<number> {
       const ev = c.opt('event') !== undefined ? Number(c.opt('event')) : undefined
       const res = await wrap(() => store.revise(ws, r, d.id, { instruction: need('instruction', 'what the child is to add or change'), reason: need('reason', 'why the result is returned'), event: ev, manifest: c.opt('manifest'), because: because(), ...(c.opt('follow-up') ? { followUp: c.opt('follow-up') } : {}), ...(c.flag('reopen') ? { reopen: true } : {}), ...(c.opt('evidence') ? { evidence: c.opt('evidence') } : {}) }, { by: recorder(rec), via: 'cli', ...meta() }))
       const rv = res.record.delegations![d.id].revisions?.at(-1)
-      return after(res.record, res.record.delegations![d.id], res.duplicate ? 'Already recorded (same receipt); nothing changed.' : `Returned result event ${rv?.event} of ${d.id} to the child ${d.child?.workflow}/${d.child?.run} for correction (request ${rv?.n}). It is posted in the child's request topic; the child reopens, adds the work and completes again — its new result resumes this run. End your attempt when only the child's work remains.`)
+      return itemResult(r, d, `revision:${rv!.n}`, `${res.duplicate ? 'Already recorded (same receipt): ' : ''}Result event ${rv?.event} of ${d.id} returned to the child for correction (request ${rv?.n}); once applied the child reopens, adds the work and completes again — its new result resumes this run. End your attempt when only the child's work remains`)
     }
     case 'attribute': {
       const r = await ref()
@@ -617,3 +785,19 @@ function nextAfterAssessment(rec: RunRecord, d: Delegation, a: Assessment): stri
 
 // Where a parent's delegation files are (for messages and the browser).
 export const delegationDir = (r: RunRef, d: string) => `${runDir(r)}/delegations/${d}`
+
+// fixes/stall p2: the transfer evidence in words (agdev core delegate inspect, and after a repair).
+function inspectLines(ev: import('../server/delegate.ts').DeliveryEvidence & { proposals?: Record<string, import('../server/delegate.ts').RepairProposal> }): string[] {
+  const out = [`scope ${ev.scope}; parent ${ev.parentUid} at seq ${ev.seqs.parent}; child ${ev.binding.childUid ?? 'none'} (${ev.binding.state}${ev.binding.problem ? `: ${ev.binding.problem}` : ''})${ev.seqs.child !== null ? ` at seq ${ev.seqs.child}` : ''}; journal ${ev.store}`,
+    `jobs: parent ${ev.jobs.parent ? `${ev.jobs.parent.id} ${ev.jobs.parent.kind} ${ev.jobs.parent.state}` : 'none'}, child ${ev.jobs.child ? `${ev.jobs.child.id} ${ev.jobs.child.kind} ${ev.jobs.child.state}` : 'none'}; holds: parent ${ev.parent.hold?.kind ?? 'none'}, child ${ev.child?.hold?.kind ?? 'none'}; open attempts: parent ${ev.parent.attempt ?? 'none'}, child ${ev.child?.attempt ?? 'none'}`,
+    `${ev.queued} item(s) without a delivery outcome${ev.head ? `, head ${ev.head}` : ''}${ev.personWaits.length ? `; asked of a person: ${ev.personWaits.map(w => `${w.childQuestion} in ${w.question} (${w.to})`).join(', ')}` : ''}`]
+  for (const it of ev.items) {
+    const j = it.journal
+    out.push(`${it.item}${it.question ? ` (${it.question}, event ${it.questionEvent})` : ''}: receipt ${it.receipt}; recorded at parent seq ${it.recorded.parentSeq}${it.queue ? `, queue #${it.queue.position}${it.queue.head ? ' (head)' : ` behind ${it.queue.behind}`}` : ''}`,
+      `    journal ${j.state}${j.attempts ? ` ×${j.attempts}` : ''}${j.code ? ` ${j.code}${j.permanent ? ' (permanent)' : ''}` : ''}${j.firstBlocked ? `, first blocked ${j.firstBlocked}` : ''}${j.nextRetry ? `, next ${j.nextRetry}` : ''}${j.exhausted ? ', EXHAUSTED' : ''}${j.relay ? `, relay ${j.relay}` : ''}${j.alerted ? `, owner alert ${j.alerted}` : ''}`,
+      `    child: ${it.application.state}${it.application.childSeq ? ` at seq ${it.application.childSeq}` : ''}, take-up ${it.takeUp.state}; parent told: ${it.outcome.type ?? 'nothing'}${it.outcome.code ? ` (${it.outcome.code}${it.outcome.correction ? ', correction owed' : ''})` : ''}; settlement ${it.settlement.state}${it.obligation ? `; next: ${it.obligation.actor} (${it.obligation.why})` : ''}${it.resolved ? '; RESOLVED' : ''}`,
+      ...it.repairs.map(r => `    repair ${r.receipt} by ${r.by}: ${r.operation} → ${r.outcome} (${r.at})`),
+      ...(ev.proposals?.[it.item] ? [`    repair allowed: ${ev.proposals[it.item].operation} — ${ev.proposals[it.item].why}${ev.proposals[it.item].remaining ? `; remaining: ${ev.proposals[it.item].remaining}` : ''}`] : []))
+  }
+  return out
+}

@@ -44,12 +44,19 @@ TIMING = {
     # decision while something awaits one (WFE's own reconcile wakes and retries within a minute).
     "coordination_grace": 600,
     "coordination_stall": 900,  # jobs awaiting a decision this long with no coordination turn open or opening
+    # agdev ch-0012 p4 (worker transfers, wftransfer): WFE's reconcile advances a transfer every minute; a remote
+    # source publishes from its own due path; an unresolved refusal or uncertain yield is the owner's.
+    "transfer_publication_grace": 300,
+    "transfer_need_grace": 300,
+    "transfer_assign_grace": 300,
+    "transfer_continuation_grace": 300,
+    "transfer_resolution_grace": 1800,
 }
 
 #: Conditions that need nobody (the record says whose move it is).
 #: `idle-input` (workflow_editor p18): a conversation's standing conductor at
 #: rest between turns; the conversation's next event continues it.
-QUIET = ("respected-hold", "awaiting-person", "awaiting-external", "awaiting-delegation", "working", "queued", "terminal", "idle-input")
+QUIET = ("respected-hold", "awaiting-person", "awaiting-external", "awaiting-delegation", "working", "queued", "terminal", "idle-input", "transferring")
 #: Families a recovery agent is asked about; the others go to the owners.
 RECOVERABLE = ("attempt", "continuation", "publication", "integration")
 #: Conditions a queued job may be in (improve_wfrun p4): how WFE admits it.
@@ -324,6 +331,12 @@ def classify_run(run: dict, now: float, timing: dict[str, float], prev_cpu: dict
         return Finding(**base, condition="queued", kind=QUEUED_KINDS.get(admission, job.get("kind", "job")), fact=f"{job.get('kind')} job {job.get('id')} {words}",
                        since=ts(job.get("created")), evidence=evidence)
     responsible = str(waiting.get("responsible") or "")
+    # agdev ch-0012 p4: an open worker transfer is the transfer pass's (wftransfer), whatever phase it is in — its
+    # continuation included (owed `transfer` input, `responsible: executor`). One incident per missing effect, keyed by
+    # the transfer, never a second `unowned` continuation recovered by run.recover.
+    open_transfer = next((t for t in run.get("transfers") or [] if t.get("open")), None)
+    if responsible.startswith("transfer:") or (open_transfer and responsible == "executor" and open_transfer.get("phase") in ("assigned", "published", "yielded", "refused", "uncertain")):
+        return Finding(**base, condition="transferring", kind=str((open_transfer or {}).get("phase") or "transfer"), fact=str(waiting.get("reason")), evidence=evidence)
     if responsible.startswith("conversation:"):
         return Finding(**base, condition="idle-input", kind=str(execution.get("state")), fact=str(waiting.get("reason")), evidence=evidence)
     if responsible.startswith("delegation:") or responsible.startswith("delegation-unbound:"):

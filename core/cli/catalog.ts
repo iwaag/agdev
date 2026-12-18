@@ -61,6 +61,7 @@ agdev core catalog disclosure [<project>]
 agdev core catalog disclosure runs <project> [--source <folder>]
 agdev core catalog disclosure agree|decline (<n> | licence) --author <who>
 agdev core catalog publication facts <project | mycatalog> [--runs] [--refresh]
+agdev core catalog publication decision <project>/<workflow>/<run>#<question> [--workspace <ws>]
 agdev core catalog rules retire <id> --author <who>
 agdev core catalog rules share <id> never|default --author <who>
 agdev core catalog review show <path>
@@ -839,6 +840,18 @@ export async function catalogCommand(c: CatalogCli): Promise<number> {
     }
     if (sub === 'publication') {
       if (a1 === 'use') { if (!a2) throw c.usage('agdev core catalog publication use <folder>'); const r = await m.setPublicationWorkspace(ctx, a2); c.out(r.message, r); return 0 }
+      // fixes/stall p3: the publication tool's decision lookup (read-only): binding, evidence, the one decision, authority.
+      if (a1 === 'decision') {
+        if (!a2) throw c.usage('agdev core catalog publication decision <project>/<workflow>/<run>#<question> [--workspace <ws>]')
+        const { scopeDecisionLookup } = await import('../server/scopeDecision.ts')
+        const x = await scopeDecisionLookup(ctx.registryFile, a2, { workspace: c.opt('workspace') })
+        const d = x.decision
+        c.out([`${x.ref} (${x.run.uid}): asked of ${x.question.to} at event ${x.question.event}; proposal ${x.binding.version} ${x.binding.digest}, target ${x.binding.target}`,
+          `  decision ${d.mode} by ${d.decider} (${d.authority.kind}: ${d.authority.ref}; transmitted by ${d.transmitter}) at seq ${d.seq}${d.receipt ? `, receipt ${d.receipt}` : ''}`,
+          `  approve ${d.approve.length}: ${d.approve.join(', ') || '—'}`, `  decline ${d.decline.length}: ${d.decline.join(', ') || '—'}`,
+          `  ${x.applicable ? 'applies' : 'does not apply'}: ${x.why}`].join('\n'), x)
+        return x.applicable ? 0 : 1
+      }
       const rr = await import('../server/catalogRules.ts')
       if (a1 === 'check') {
         const x = await rr.publicationCheck(ctx, { source: c.opt('source'), maxAgeMs: 0 })

@@ -377,12 +377,14 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
     case 'session': return (await call(c, 'POST', 'session', { body: { attempt: arg, ...(opt(p, 'attached') ? { attached: opt(p, 'attached') } : { missing: opt(p, 'detail') ?? '' }) } })).json
     case 'context': return (await call(c, 'POST', 'context', { body: { attempt: arg, delivered: p.flags.has('delivered'), detail: opt(p, 'detail') } })).json
     case 'stops': return (await call(c, 'GET', 'stops')).json
+    // fixes/stall p5: durable managed processes and their results, to the coordinator; it answers acks and stops.
+    case 'process-sync': return (await call(c, 'POST', 'processes', { body: JSON.parse(opt(p, 'report-json') ?? '{}') })).json
     case 'storage-tick': return storageTick(c, s)
     case 'heartbeat': {
       // --facts-json (improve_wfrun p4): the executor's measured load joins this host's facts.
       let extra: Record<string, unknown> = {}
       try { extra = JSON.parse(opt(p, 'facts-json') ?? '{}') as Record<string, unknown> } catch { extra = {} }
-      const beat = await call(c, 'POST', 'heartbeat', { body: { pid: Number(opt(p, 'pid')) || process.pid, detail: opt(p, 'detail') ?? '', offer: s.offer, facts: { label: c.label, root: copiesRoot(c), address: c.address, servicesRoot: join(c.area, 'services'), layout: WORKER_LAYOUT, host: c.facts, release: codeVersion().release?.agdevworld ?? null, update: updateState(c), ...extra } } })
+      const beat = await call(c, 'POST', 'heartbeat', { body: { pid: Number(opt(p, 'pid')) || process.pid, detail: opt(p, 'detail') ?? '', offer: s.offer, facts: { label: c.label, root: copiesRoot(c), address: c.address, servicesRoot: join(c.area, 'services'), layout: WORKER_LAYOUT, host: c.facts, release: codeVersion().release?.agdevworld ?? null, update: updateState(c), transfer: 'v1', ...extra } } }) // transfer (ch-0012 p3): this release publishes and takes up transfers
       // Logs are shipped outside the lock (it can take a while); each offset
       // is then recorded against the state as it is now.
       for (const [id, h] of Object.entries(s.attempts)) {
@@ -390,6 +392,16 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
         if (at !== null) await mutateState(c, st => { if (st.attempts[id]) st.attempts[id].shipped = Math.max(st.attempts[id].shipped, at) })
       }
       if ((beat.json as { storageTasks?: number }).storageTasks) startStorageTick(c)
+      // fixes/stall p6: guarded cleanup repairs the coordinator asks this worker to carry out (none from an older one).
+      return { ok: true, cleanups: (beat.json as { cleanups?: unknown[] }).cleanups ?? [], presentations: (beat.json as { presentations?: unknown }).presentations ?? { starts: [], stops: [] } }
+    }
+    // fixes/stall p7: a native opening's frozen bundle, extracted into --dest (the keeper verifies every file after).
+    case 'present-bundle': {
+      const dest = opt(p, 'dest'), receipt = opt(p, 'receipt')
+      if (!dest || !receipt) throw new Failure('present-bundle --receipt <opening> --dest <dir>')
+      const got = await call(c, 'GET', 'present-bundle', { query: { receipt } })
+      const x = await run('tar', ['-xf', '-', '-C', dest], dest, got.bytes ?? Buffer.alloc(0))
+      if (x.code !== 0) throw new Failure(`tar failed: ${x.stderr.trim()}`)
       return { ok: true }
     }
     // Project services (fixes/project-services, docs/services.md): this
@@ -413,8 +425,13 @@ async function execCommand(c: WorkerConfig, p: Parsed): Promise<unknown> {
       return due.attempts.filter(a => a.state === 'running' && pidAlive(a.pid) && s.attempts[a.id]).map(a => ({ id: a.id, pid: a.pid, log: s.attempts[a.id].log, lane: a.lane ?? 'default' }))
     }
     case 'status': case 'workers': return (await fetch(new URL('api/workers', c.coordinator)).then(r => r.json()))
+    case 'processes': {
+      const { processesView } = await import('./processes.ts')
+      const w = (await fetch(new URL('api/workers', c.coordinator)).then(r => r.json())) as { workers?: unknown[] }
+      return processesView((w.workers ?? []) as never, p.positional[1])
+    }
   }
-  throw new Failure('agdev core exec claim|started|session|context|finished|stops|heartbeat|reconcile|adopt|services|status (on a worker)')
+  throw new Failure('agdev core exec claim|started|session|context|finished|stops|heartbeat|reconcile|adopt|services|status|processes (on a worker)')
 }
 
 // ---- this worker's copies of deleted runs (fixes/longtask_board p3, docs/storage.md) ------------
@@ -440,8 +457,12 @@ async function storageTick(c: WorkerConfig, s: State): Promise<unknown> {
     const body = { workspace: t.workspace, workflow: t.workflow, run: t.run }
     const tree = workerTree(copiesRoot(c), t.workspace, t)
     try {
+      const jobs = t.action === 'remove' ? await openJobsOf(c, t) : []
       if (Object.values(s.attempts).some(h => h.workspace === t.workspace && h.workflow === t.workflow && h.run === t.run)) {
         await call(c, 'POST', 'storage-report', { body: { ...body, state: 'refused', detail: 'an attempt of this run is open here' } })
+      } else if (jobs.length) {
+        // fixes/stall p5: a deleted run's durable jobs are asked to stop first; the copy goes at a later tick.
+        await call(c, 'POST', 'storage-report', { body: { ...body, state: 'refused', detail: `managed process(es) ${jobs.join(', ')} of this run are not ended here; asked to stop` } })
       } else if (t.action !== 'remove') {
         await call(c, 'POST', 'storage-report', { body: { ...body, state: 'ignored', detail: `unknown action ${t.action}` } })
       } else {
@@ -452,6 +473,22 @@ async function storageTick(c: WorkerConfig, s: State): Promise<unknown> {
     } catch (e) { done.push(`${t.action} ${t.workflow}/${t.run} failed: ${(e as Error).message}`) }
   }
   return { ok: true, done }
+}
+
+// fixes/stall p5: the durable managed processes of a run that are not ended on this worker; each is asked to stop
+// (its supervisor carries it out; agautolab/procsup.py). Their outputs live outside the copy, in the job's folder.
+async function openJobsOf(c: WorkerConfig, t: { workspace: string; workflow: string; run: string }): Promise<string[]> {
+  const root = join(c.area, '.local', 'procs')
+  const out: string[] = []
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith('mp-')) continue
+    const rec = await readFile(join(root, name, 'record.json'), 'utf8').then(x => JSON.parse(x) as { state?: string; scope?: string; owner?: { workspace?: string; workflow?: string; run?: string } }).catch(() => null)
+    if (!rec || rec.state === 'ended' || rec.scope !== 'durable' || rec.owner?.workspace !== t.workspace || rec.owner?.workflow !== t.workflow || rec.owner?.run !== t.run) continue
+    const stop = join(root, name, 'control', 'stop.json')
+    if (!existsSync(stop)) await atomicWrite(stop, JSON.stringify({ reason: 'run-deleted', at: new Date().toISOString() }))
+    out.push(name)
+  }
+  return out
 }
 
 // What this worker holds of an attempt it has no bookkeeping for (its state
@@ -694,6 +731,8 @@ export async function remoteMain(argv: string[], local: (argv: string[]) => Prom
       }
     }
     if (cmd === 'share') return await local(argv)
+    // fixes/stall p5: managed processes run on this worker; their run records are the coordinator's (cmd-process.ts asks it).
+    if (cmd === 'process') return await local(argv)
     // Challenges (challenge p3) go to the coordinator's HTTP routes from
     // here: the files a write names are read on this node and `--out`
     // writes on this node, never in the coordinator's copy.

@@ -64,6 +64,10 @@ class Settings:
     judge: bool = True
     roles: str | None = None  # <area>/roles.json: when present, the recovery role there is [recovery] (summoner p5)
     policy: dict[str, Any] = field(default_factory=dict)  # situation_aware_workflow p3: [policy] (wfpolicy.DEFAULTS, api, enabled)
+    delivery: dict[str, Any] = field(default_factory=dict)  # fixes/stall p2: [delivery] (enabled, assign); delivery.toml beside it overrides
+    cleanup: dict[str, Any] = field(default_factory=dict)  # fixes/stall p6: [cleanup] (enabled, assign); cleanup.toml beside it overrides
+    transfer: dict[str, Any] = field(default_factory=dict)  # agdev ch-0012 p4: [transfer] (enabled, assign = false); transfer.toml beside it overrides
+    path: Path | None = None
 
     @staticmethod
     def load(path: Path) -> "Settings":
@@ -80,7 +84,8 @@ class Settings:
                         interval=float(data.get("interval_seconds") or 60), enabled=bool(data.get("enabled", True)),
                         timing={k: float(v) for k, v in (data.get("timing") or {}).items()}, recovery=dict(data.get("recovery") or {}),
                         judge=bool(data.get("judge", True)), roles=str(data["roles"]) if data.get("roles") else None,
-                        policy=dict(data.get("policy") or {}))
+                        policy=dict(data.get("policy") or {}), delivery=dict(data.get("delivery") or {}), cleanup=dict(data.get("cleanup") or {}),
+                        transfer=dict(data.get("transfer") or {}), path=path)
 
     @property
     def recovery_workflows(self) -> tuple[str, ...]:
@@ -245,6 +250,21 @@ class WorkflowMonitor:
             else:
                 # agdev_core_redesign p6: no port is guessed; the installer writes [policy] api.
                 log("policy: off — workflow.toml has no [policy] api; `agdevctl services-config` writes it (or set [policy] enabled = false)")
+        # fixes/stall p2 (docs/workflow.md *Delivery incidents*): transfers between runs, keyed by the transfer.
+        self.delivery = None
+        if settings.delivery.get("enabled", True):
+            from .wfdelivery import DeliveryWatch
+            self.delivery = DeliveryWatch(settings.delivery, settings.path, log=log)
+        # fixes/stall p6 (docs/workflow.md *Cleanup incidents*): missed cleanup of managed processes, keyed by launch.
+        self.cleanup = None
+        if settings.cleanup.get("enabled", True):
+            from .wfcleanup import CleanupWatch
+            self.cleanup = CleanupWatch(settings.cleanup, settings.path, log=log)
+        # agdev ch-0012 p4 (docs/workflow.md *Worker-transfer incidents*): a worker transfer's missing effect, keyed by the transfer.
+        self.transfer = None
+        if settings.transfer.get("enabled", True):
+            from .wftransfer import TransferWatch
+            self.transfer = TransferWatch(settings.transfer, settings.path, log=log)
         # failure_farming p3: failure records filed for what the owners are told (wffile.py).
         from agobserver.wffile import Filer
         self.filer = Filer(settings.wfe, store, log, clock)
@@ -368,10 +388,33 @@ class WorkflowMonitor:
             findings = [self._defer(f) for f in findings]
         by_uid = {f.uid: f for f in findings}
         self.last_findings = by_uid
-        suspicious = [f for f in findings + ([executor] if executor else []) + ([coordination] if coordination else []) if f.key]
+        delivered: list[wc.Finding] = []
+        if self.delivery is not None:
+            try:
+                delivered = self.delivery.detect(self, doc, by_uid, now)
+            except Exception as error:  # noqa: BLE001 - never stops the look; its suspicions are kept
+                self.log(f"delivery pass failed: {error!r}")
+                self.delivery.kept = {r[0] for r in self.store.db.execute("SELECT key FROM suspects WHERE family = 'delivery'").fetchall()}
+        cleaned: list[wc.Finding] = []
+        if self.cleanup is not None:
+            try:
+                cleaned = self.cleanup.detect(self, doc, now)
+            except Exception as error:  # noqa: BLE001 - never stops the look; its suspicions are kept
+                self.log(f"cleanup pass failed: {error!r}")
+                self.cleanup.kept = {r[0] for r in self.store.db.execute("SELECT key FROM suspects WHERE family = 'cleanup'").fetchall()}
+        moved: list[wc.Finding] = []
+        if self.transfer is not None:
+            try:
+                moved = self.transfer.detect(self, doc, by_uid, now)
+            except Exception as error:  # noqa: BLE001 - never stops the look; its suspicions are kept
+                self.log(f"transfer pass failed: {error!r}")
+                self.transfer.kept = {r[0] for r in self.store.db.execute("SELECT key FROM suspects WHERE family = 'transfer'").fetchall()}
+        suspicious = [f for f in findings + ([executor] if executor else []) + ([coordination] if coordination else []) + delivered + cleaned + moved if f.key]
         for f in suspicious:
             self.suspect(f, now)
-        self.store.forget_suspects({f.key for f in suspicious if f.key})
+        self.store.forget_suspects({f.key for f in suspicious if f.key} | (getattr(self.delivery, "kept", set()) if self.delivery is not None else set())
+                                   | (getattr(self.cleanup, "kept", set()) if self.cleanup is not None else set())
+                                   | (getattr(self.transfer, "kept", set()) if self.transfer is not None else set()))
         self.relay_handoffs(findings, doc, now)
         self.repeat_standing(findings, now)
         for inc in self.store.open_incidents():
@@ -382,6 +425,21 @@ class WorkflowMonitor:
         if self.policy is not None:
             # situation_aware_workflow p3: review policy findings, independent of the status classification above.
             self.policy.step(self, now)
+        if self.delivery is not None:
+            try:
+                self.delivery.step(self, doc, by_uid, executor, now)
+            except Exception as error:  # noqa: BLE001
+                self.log(f"delivery follow-up failed: {error!r}")
+        if self.cleanup is not None:
+            try:
+                self.cleanup.step(self, doc, executor, now)
+            except Exception as error:  # noqa: BLE001
+                self.log(f"cleanup follow-up failed: {error!r}")
+        if self.transfer is not None:
+            try:
+                self.transfer.step(self, doc, by_uid, executor, now)
+            except Exception as error:  # noqa: BLE001
+                self.log(f"transfer follow-up failed: {error!r}")
         self.flush(now)
         conditions: dict[str, int] = {}
         for f in findings:
@@ -568,6 +626,8 @@ class WorkflowMonitor:
         iid = inc["id"]
         if inc["state"] not in ("open", "escalated"):
             return
+        if f.family in ("delivery", "cleanup", "transfer"):
+            return  # fixes/stall p2/p6, ch-0012 p4: the delivery, cleanup and transfer passes assign, escalate and verify their own
         age = now - float(inc["first_suspected"])
         if f.family == "attempt" and f.condition == "uncertain":
             if inc["escalated"]:
@@ -673,8 +733,8 @@ class WorkflowMonitor:
 
     def verify(self, inc, by_uid: dict[str, wc.Finding], executor: wc.Finding | None, doc: dict, now: float) -> None:
         iid = inc["id"]
-        if inc["family"] == "policy":
-            return  # situation_aware_workflow p3: verified from its source records by wfpolicy, never by run status
+        if inc["family"] in ("policy", "delivery", "cleanup", "transfer"):
+            return  # verified from its own records by wfpolicy / wfdelivery / wfcleanup / wftransfer, never by run status
         if inc["family"] == "executor":
             if executor is None and doc.get("executor", {}).get("state") == "available":
                 self.close(inc, "resumed", {"executor": doc.get("executor")}, now)
@@ -757,6 +817,9 @@ class WorkflowMonitor:
             "recovery": {"enabled": self.recoverer is not None, "unacknowledged": owed[0], "oldest_unacknowledged_seconds": (now - float(owed[1])) if owed[1] else None},
             "outbox": outbox_summary(self.store), "spent": dict(self.spent), "timing": self.timing,
             "policy": {"enabled": self.policy is not None, "last": self.policy.coverage if self.policy is not None else None},
+            "delivery": {"enabled": self.delivery is not None, "assign": bool(self.delivery.switch().get("assign")) if self.delivery is not None else False, "last": self.delivery.last if self.delivery is not None else None},
+            "cleanup": {"enabled": self.cleanup is not None, "assign": bool(self.cleanup.switch().get("assign")) if self.cleanup is not None else False, "last": self.cleanup.last if self.cleanup is not None else None},
+            "transfer": {"enabled": self.transfer is not None, "assign": bool(self.transfer.switch().get("assign")) if self.transfer is not None else False, "last": self.transfer.last if self.transfer is not None else None},
         }
 
     def write_status(self, now: float) -> None:

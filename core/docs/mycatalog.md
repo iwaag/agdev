@@ -923,7 +923,8 @@ kept private and by which sentence, and what is not decided.
 records, workflows, code and other files, each item with *Why* (the owner's sentence or answer → the
 contract's selection → the publication commit) and its request: *Keep local* (at once, through a hold; the
 owning agent then writes the `[[local]]`) or *Propose publication* (the publisher asks once on the exact
-change; the answer is given as one proposal with optional exceptions under *Waiting for you*). The reading
+change, bound to its proposal; the answer is one explicit choice — approve all, approve selected, decline all — under
+*Waiting for you*, fixes/stall p3, [external publication](../../docs/external-publication.md) *One bound choice*). The reading
 distinguishes public (journaled) from selected, kept local from never decided, and previously public (in
 history, with a known public commit) from public now. For the catalog, Detail lists each rule's public form —
 present, or why not (`share: never`, it names a private project, its braindump is not in the public list) —
@@ -1352,7 +1353,8 @@ commit that adds the item to `bound` of the plan itself (above `entries`); `agde
 | `agdev core catalog publication facts <project \| mycatalog> [--runs] [--refresh]` | `GET api/catalog/publication/facts/<project>[?runs=1&refresh=1]` | improve_publish p3: per repository what is public, selected, local and pending, with grounds resolved; requests and holds |
 | | `POST api/catalog/publication/keep-local {project, repository?, path, revision?, note?, author}` | a hold first, then the owning agent's `publication-edit`; `duplicate` for the same path |
 | | `POST api/catalog/publication/propose {project, items, note?, revision?, author}` | the publisher's `publish` with the items; the same proposal while open is that run |
-| | `POST api/catalog/publication/answer {workspace, workflow, run, question, version?, decline, text?, author}` | one answer bound to `scope-proposal.json`'s version; 409 `stale-proposal`, `answered` |
+| | `POST api/catalog/publication/answer {workspace, workflow, run, question, mode, version, digest, event, approve?, decline?, author}` (an unbound question: `{…, text, author}`) | fixes/stall p3: one structured decision on the question's binding (`approve-all`, `decline-all`, or `select` with both lists naming every key), recorded as the installation's person's; 409 `stale-proposal`, `scope-answered` (with the winner), `scope-question-retired`, `scope-answer-invalid`, `scope-binding-legacy`, `scope-evidence-unavailable`; the same choice retried is that decision |
+| | `GET api/catalog/publication/decision?ref=<project>/<workflow>/<run>#<q>[&workspace=]` | read only (the publication tool's lookup; `agdev core catalog publication decision`): run identity, question and event, binding, the immutable proposal, the decision (mode, partition, decider, authority, transmitter, seq, receipt) and whether it applies; refusals `lookup-*`, `scope-unbound`, `scope-binding-legacy`, `scope-question-retired`, `scope-undecided`, `scope-evidence-unavailable` |
 | | `POST api/catalog/publication/withdraw {project, id, reason, author}` | ends a hold; a written `[[local]]` stays |
 | `agdev core catalog rules share <id> never\|default` | `POST api/catalog/rules/share {id, share, author}` | one commit of `rules.yaml` |
 | `agdev core catalog publication use <folder>` | | the folder the catalog is published from |

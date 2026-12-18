@@ -510,6 +510,8 @@ when a job continues it, a receipt.
 | `release` | an approval made work ready and no attempt began since | the review cleanup | `review-approved:<ws>/<round uid>@<seq>` |
 | `start` | the run is not started and no attempt ever began | `run.create` | `start:<ws>/<run>` (only when the run has no job at all) |
 | `work` | nodes ready (nothing waiting), recorded as running, or examples not specialized | an attempt that left them | none: a reading, not scheduled (an attempt that left work is recovery's) |
+| `process` (fixes/stall p5) | a durable managed process's result is recorded (`process.result`, by its worker), not taken up, and its node still waits on it; never on a cancelled run | the worker's sync (`agdev core exec process-sync`) | `process:<ws>/<run>/<mp-id>` |
+| `transfer` (ch-0012 p3) | an open transfer is `assigned` to its target and not launched; first in the list, and while a transfer is open but not assigned nothing is owed at all | `run.assign` to the transfer's target ([*Transfers*](#transfers-ch-0012-p3)) | `transfer:<ws>/<run>/<t>@<launches>` |
 | `node` (doer p2) | a run whose method has `attempt.scope: node`: the node recorded as running, else the first ready node in graph order (replaces `work` for them) | the end of the attempt before it, a resume | `node:<ws>/<run>/<node>@<seq>`: `<seq>` is the last entry that changed the node or a predecessor, or resumed the run ([execution-methods.md](execution-methods.md) *Scope node*) |
 
 A **standing conductor's words** are its answers to questions no node waits
@@ -555,6 +557,147 @@ person answers); `handover-missing` — it completed its node without `--handove
 continue`, doer p3). Both name the attempt's node and what to do instead. Every refusal of an operation that
 carries an open attempt's id is counted in the exec store (`refusals`: attempt, time, op, node, code; no
 text) and read by `agdev core run adherence` ([execution-methods.md](execution-methods.md) *Adherence*).
+
+### Transfers (ch-0012 p3)
+
+A running attempt that finds, after its work began, that its node must continue on another worker of this
+installation (a GPU, a display, a tool only that worker has) asks for a **transfer** instead of ending and
+leaving the rest to coordination's guesses or a person's instruction:
+
+```sh
+agdev core run transfer <run> <node> --to <worker> --reason "<why>" --handoff "<remaining work>|@file" [--input <ref>]…
+```
+
+It is not `run handoff` (a person's part on a held run) and not `run assign` (a move between attempts by a
+person, an operator or coordination). One transfer is open per run, since an assignment covers the whole run.
+Its id is `t<seq>` of the opening entry; with the run's creation identity it is unique across records
+(`<project>/<workflow>/<run>#<creation>~t<seq>`, the coordination view's `uid`).
+
+**What the record holds.** `transfers.<id>`: node, source attempt and worker, target, reason, hand-off, the
+references it names, the placement revision at intent, and the facts of each transition below. Ordered run
+history is the authority. The exec store's `transfers` table is a rebuildable index (reconcile rewrites it), the
+`transfer` coordination event says something changed, and neither settles anything.
+
+| Phase | Durable evidence | Next actor and what it may do |
+| --- | --- | --- |
+| `yielding` | `transfer.request` by the open attempt; the node waits on `{transfer: t<n>}` | the source attempt finishes its hand-off (progress, artifacts) and ends normally; nothing else begins (`transfer-yielding`, `transfer-pending`); the attempt may withdraw it (`transfer.withdraw`) |
+| `uncertain` | `attempt.end` interrupted, lost or killed | the owner, a person or a recovery: `transfer-resolve --proceed` (accept the end as a yield) or `--withdraw`; never inferred |
+| `yielded` | `attempt.end` exited (or stopped by a person after the request) with nothing else abnormal | WFE (local copy) or the source worker (its own copy) publishes the **exact** checkpoint of that attempt; no claim, no assignment |
+| `published` | `transfer.publish` by WFE: that checkpoint `published`, or `nothing` without an error (verified unchanged) | coordination: `assign`/`start --worker <target>` (approval), `defer`, `refuse`; without coordination WFE assigns it itself (`via: transfer`, movable — no person's pin) |
+| `refused` | `transfer.refuse` by coordination | the owner, a person or a recovery resolves it; a delegating parent is woken (`needs-person`) |
+| `assigned` | `run.assign` to the target (its first such entry is the approval) | WFE owes one continuation there: owed input `transfer`, receipt `transfer:<ws>/<run>/<t>@<launches>`; admission, holds, stops and the worker gate still apply |
+| `launched` | `attempt.begin` carrying `transfer: <id>` (the claim's evidence, re-read under the run's lock) | the destination attempt starts the node first (`transfer-first` otherwise) |
+| `taken-up` | `node.start` of the node by that attempt — consumed in the same entry | normal scheduling resumes; other owed input comes after |
+| `withdrawn`, `superseded`, `cancelled` | `transfer.withdraw`, `transfer.resolve`, `run.cancel` | closed; late effects (a publication, a begin, a start) are refused; the entries stay |
+
+**Refused before anything is written** (code): the same worker (`transfer-same-worker`: no move is needed, the
+node stays running); a worker the run must not leave — a required, amended or pinned worker
+(`placement-required`; P1's constraint binds, a running agent cannot amend it); another transfer open
+(`transfer-open`); a node not running; another node running, a question of the node open or answered and not
+taken up, a delegation fact not taken up, a managed process or presentation of the node still holding the source
+(`transfer-blocked`, naming each with its remedy); an unknown worker, a copyless run to a remote worker
+(`copyless-remote`), a missing copy (`copy-missing`), a lane the target does not offer (`transfer-lane`), a
+worker whose release does not report transfer support (`transfer-unsupported`: remote workers send
+`facts.transfer`). A known but offline target is accepted: the move waits for it. A `--receipt` is bound to its
+content: the same content answers the recorded transfer, even after it closed; other content is refused.
+
+**The run-wide fence.** From intent on, `attempt.begin` refuses every start that does not carry the transfer's
+evidence in phase `assigned` — a recovery's or a resume's job, a standing permission for the old worker
+(decision 1444), a direct start — and `run.assign` refuses any assignment before publication and any destination
+but the target. Queued jobs of the run are held back (`dropped`, note `transfer-held: …`); their inputs were never
+consumed, so once the transfer no longer blocks them (taken up or withdrawn) `continue` queues such a job again
+when its input is still owed (one job per run at a time, as always). Incoming facts
+(answers, instructions, children's facts) are recorded as always; they are owed again after the take-up.
+`continue` queues nothing between intent and assignment (`situation: transferring`); the views say who holds
+the move (`transferNext`).
+
+**Clean yield and publication.** The source's end is clean when it exited normally and the reducer found nothing
+else abnormal (work left running, a missed fact, an owed answer), or when a person stopped it after the request
+(the stop suspends the move: the run stays held until resumed; the copy is still verified). The source
+checkpoint is the one made after that attempt — never an earlier one, never the destination's dispatch
+checkpoint. A local copy is published by `ExecStore.finished`; if the service stopped between the end and the
+checkpoint, `reconcile` makes it once from the attempt's baseline. A remote copy is published by its worker
+(`agdev core exec finished`, or its `reconcile` retrying due checkpoints) and counts only when the coordinator's
+record copy is aligned with the pushed heads, submodules included. A worker that holds no copy reports `nothing`
+with an error: that verifies nothing, and only an authorized `transfer-resolve --proceed` accepts it.
+
+**What the destination receives.** A copy materialized from the published heads (a remote destination's claim
+dispatches it; a local one works in the coordinator's copy, which the alignment brought up to date), and a brief
+that opens with the transfer: from where and which attempt, why, the hand-off and the references it names, how
+the source copy was verified, and the instruction to start the node first. A session is not carried to another
+worker (sessions follow their existing replacement rules); the model profile is the run's, unchanged.
+Worker-local files outside the copy (ignored folders, `/tmp`, the run envelope) are not carried: the source
+publishes them (artifact, output) or the hand-off says how to rebuild them.
+
+**Failures before take-up.** A launch fenced before it began (`placement-changed`, `transfer-*`) puts the job
+back in the queue. A destination attempt that ends without starting the node holds the run interrupted
+(`transfer-untaken`) and the transfer returns to `assigned`; only an authorized recovery or a person's resume
+lifts the hold, and the next continuation has a new receipt (`@<launches>`), so a scheduler tick never relaunches
+it. After the take-up an interruption is an ordinary one.
+
+**Partial writes and restarts.** `ExecStore.advanceTransfer` is one idempotent step from the last durable fact;
+the end of an attempt, a worker's checkpoint report, a decision, an assignment and every `reconcile` call it.
+
+| Last durable fact | Reconciliation |
+| --- | --- |
+| intent only | the source attempt's end is awaited; a lost source is recorded by the existing attempt reconciliation and reads `uncertain` — never inferred as a clean yield |
+| clean end, checkpoint missing or unconfirmed | publish it once (local) or wait for the worker's report (remote); a failure stays visible with its owner |
+| published, no decision | the coordination need is derived again from the index (a taken event cannot erase it); without coordination, the automatic assignment |
+| assigned, no job | the owed input queues one job (or returns the queued one) |
+| claim recorded, begin unconfirmed | the existing claim protocol (`claim` receipt, launch window) decides before another launch |
+| attempt ended before take-up | held `transfer-untaken`; no automatic retry |
+| node start recorded, acknowledgement lost | the record shows the take-up; nothing further is owed by the transfer |
+
+**Resolution** (`agdev core run transfer-resolve <run> <t> --withdraw|--proceed|--retarget <worker> --reason …`):
+from the owner's shell on the coordinator, a recovering agent's attempt of another run, or a person's page;
+never the run's own attempt and never a command a worker forwarded. `--retarget` closes the transfer as
+`superseded` and opens a new one tied to it (`previous`), whose publication is verified again and which needs a
+fresh approval; it does not amend a requirement.
+
+**The phase clock** (ch-0012 p4). A transfer's `since` (index, views, observation) is the history entry whose change
+put it in its current phase (`transferPhaseEntry`), not a field's timestamp: a failed launch back to `assigned`, an
+authorized `--proceed` and a retarget each begin a new phase at their own entry; notes, unrelated entries, index
+refreshes and repeated permissions never move it. The index rewrites a row whose identity differs from the record's
+(a reused run name) and retires (`retired`) rows no transfer of the record names any more.
+
+**Coordination's need** (ch-0012 p4) is answered only by a disposition of the transfer: a deferral of the run (until
+it is due; an indefinite one until a later decision), or an assignment, start or refusal naming its target. A standing
+start for the worker the run is on, an assignment to where it already is, or a note leaves it awaiting a decision. A
+deferral's named event counts once it happened, whether or not a turn took it.
+
+#### Repairing a stalled transfer (ch-0012 p4)
+
+Observer reports a missing effect of a transfer as a worker-transfer incident (agobserver `docs/workflow.md`). The
+recovery role assigned to it inspects and may ask WFE to restore that one effect:
+
+- `agdev core run transfer-inspect <run>`: the transfer as the observation joins it (docs/observation.md *Worker
+  transfers*) and the one effect the evidence allows now, with its basis (transfer uid, phase entry seq, launch
+  generation, placement revision) and the prerequisites that must still hold. Reads only.
+- `agdev core run transfer-repair <run> --incident <id> --effect <effect> --transfer <uid> --phase-seq <n>
+  --generation <n> --revision <rev> --reason …`: only the open attempt of a recovery run Observer assigned this
+  incident on this run (`DelegateStore.recoveryActor`: the recovery role's workflow, a submission whose subject is the
+  run and whose request names the incident); a supplied name grants nothing.
+
+Under the transfer's own lock the record and the store are read again. A different phase entry, generation or
+placement revision (`stale`), a hold, a stop, an open attempt, a cancellation, contradictory evidence or another
+allowed effect (`other-effect`) returns the fresh inspection and writes nothing. The effects, each through the normal
+routine for that phase only (never a broad advance that could apply a later effect):
+
+| Effect | Allowed when | Does |
+| --- | --- | --- |
+| `resubmit-checkpoint` | `yielded`; no checkpoint of the ended source attempt, or WFE's own checkpoint pending/failed | makes it (local: publishes; remote: the worker-mode row its due path publishes from) or publishes it again |
+| `record-publication` | `yielded`; the source checkpoint verified | `transfer.publish` (the receipt the normal path uses) |
+| `restore-need` | `published` with coordination; the index row missing or not this transfer's | rewrites the row from the record, a `reconsider` event, a coordination turn if one is owed |
+| `derive-assignment` | `published` without coordination; no requirement naming another worker | WFE's automatic `run.assign` (`transfer-assign:<t>`) |
+| `derive-continuation` | `assigned`; no open job, no open attempt | `continue`: the owed `transfer:…@<generation>` job (admission still applies) |
+
+Never: a synthetic instruction, a manual start, a forced or other assignment, a new child, a fabricated publication,
+an approval, a refusal, a retarget, accepting a missing copy (`--proceed` on `yielded`, the owner's) or lifting a hold.
+The journal (`transfer_repairs` in the exec store, created on first use; the store version stays 14) keys each repair
+`transfer-repair:<incident>:<transfer uid>:<effect>:<phase seq>:g<generation>`: a repeat returns the recorded outcome;
+a repair interrupted after its effect (a `started` row) is settled from the effect's durable proof (the checkpoint, the
+recorded phase, the index row, the open job). The observation carries the repairs (`store.repairs`) so Observer
+verifies the effect from a later look.
 
 ### Status in short (project_migration p8 ex1)
 
@@ -684,13 +827,17 @@ comes earlier and a completion that comes too soon is answered with it.
 ### Waiting
 
 A waiting node records `wait: {reason, holder, on}` where `on` is
-`{question: "q1"}`, `{external: "<reference>"}`, (p10) `{delegation: "d1"}` or (p17) `{review: "rv1"}` (a human review round, [reviews.md](reviews.md)), and `holder` names who or
+`{question: "q1"}`, `{external: "<reference>"}`, (p10) `{delegation: "d1"}`, (p17) `{review: "rv1"}` (a human review round, [reviews.md](reviews.md)) or (ch-0012 p3) `{transfer: "t30"}` (the node's work moving to another worker; only `agdev core run transfer` records it, [*Transfers*](#transfers-ch-0012-p3)), and `holder` names who or
 what holds the next move: the person a question is addressed to or the named
 external party. An external wait may declare a `deadline` (observer p3,
 `agdev core run wait … --deadline`): when the result is expected at the latest. It
 is a statement for monitors ([observation.md](observation.md)), not a timer. The view derives the
 current holder: once a question has an answer that is not yet taken up, the
-holder is the executor.
+holder is the executor. On a delegation wait (fixes/stall p1) the holder follows
+the delegation's questions ([delegation.md](delegation.md) *Who acts next on a
+delegated question*): the executor while a fact is unread or an answer or
+correction is owed, `WFE (delivery …)` while an answer is recorded and not yet
+applied, the named person for a linked question, otherwise the child.
 
 ### Questions
 

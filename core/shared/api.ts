@@ -227,6 +227,13 @@ export interface RunResponse {
   predecessor?: RelatedRun
   artifacts: { path: string; exists: boolean }[]
   catalog?: RunCatalog // what the run was given of the person's node catalog (p7/ex1)
+  // ch-0012 p1 (docs/workers.md *Placement*): the required worker, what chose it otherwise, the current assignment,
+  // the constraint in force and its revision, from the one calculation every path to execution uses.
+  placement?: import('./run.ts').PlacementFacts
+  // ch-0012 p3 (docs/runs.md *Transfers*): the run's open transfer, with who holds its next move and what it waits for.
+  transfer?: import('./run.ts').Transfer & { next: { holder: string; text: string }; progress?: import('./run.ts').TransferProgress }
+  // ch-0012 p4: once nothing is open, the last closed transfer's compact outcome (how it ended, where, when).
+  lastTransfer?: import('./run.ts').TransferProgress
   // Where the run's files are (p9, docs/storage.md): its own working copy
   // (with its branch), or the project workspace.
   place?: { kind: 'run-copy'; branch: string | null } | { kind: 'project' }

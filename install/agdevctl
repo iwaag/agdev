@@ -3597,10 +3597,29 @@ def worker_switch(w: WorkerHost, sha: str, wait: int, at_once: bool = False) -> 
     write_json(w.installed, {**(read_json(w.installed, {}) or {}), "release": sha, "previous": previous if previous != sha else (read_json(w.installed, {}) or {}).get("previous"), "switched": now()})
     keep = {sha, previous, (read_json(w.installed, {}) or {}).get("previous")}
     built = sorted((p for p in (w.service / "releases").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+    in_use = supervised_releases(w)
     for old in [p for p in built if p.name not in keep][max(0, WORKER_RELEASES_KEPT - len(keep - {None})):]:
+        if any(u == str(old) or u.startswith(str(old) + os.sep) for u in in_use):
+            say(f"keeping release {old.name[:12]}: a managed process's supervisor still runs from it")
+            continue
         shutil.rmtree(old, ignore_errors=True)
     say(f"current: {sha[:12]} (was {previous[:12] if previous else 'none'}); {w.unit} restarted")
     worker_seen(w, sha)
+
+
+def supervised_releases(w: WorkerHost) -> set[str]:
+    """fixes/stall p5: the releases that live managed-process supervisors run from (their record's `release`, the
+    agautolab folder of the release that started them). A switch never stops a supervisor (each runs in a session of
+    its own, outside the executor's unit); their release is kept until they end."""
+    out: set[str] = set()
+    for rec in (w.root / ".local" / "procs").glob("mp-*/record.json"):
+        try:
+            data = json.loads(rec.read_text())
+        except Exception:  # noqa: BLE001 - an unreadable record names no release
+            continue
+        if data.get("state") != "ended" and data.get("release"):
+            out.add(os.path.realpath(str(data["release"])))
+    return out
 
 
 def envelope_copies(w: WorkerHost) -> list[str]:

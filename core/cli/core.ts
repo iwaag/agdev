@@ -20,6 +20,7 @@ import { COMMANDS as RUNADMIN_COMMANDS } from './cmd-runAdmin.ts'
 import { COMMANDS as PEERS_COMMANDS } from './cmd-peers.ts'
 import { COMMANDS as ADMIN_COMMANDS } from './cmd-admin.ts'
 import { COMMANDS as COMMAND_COMMANDS } from './cmd-commands.ts'
+import { COMMANDS as PROCESS_COMMANDS } from './cmd-process.ts'
 
 
 // Help topics that are not a command of their own.
@@ -27,7 +28,7 @@ const EXTRA_HELP: Record<string, string> = {
 
 }
 // One table of command definitions: the dispatch and the help come from it (agdev_core_redesign p7).
-const DEFS: CommandDef[] = [...EXEC_COMMANDS, ...SERVICES_COMMANDS, ...AUTHORING_COMMANDS, ...RUNADMIN_COMMANDS, ...PEERS_COMMANDS, ...ADMIN_COMMANDS, ...COMMAND_COMMANDS]
+const DEFS: CommandDef[] = [...EXEC_COMMANDS, ...SERVICES_COMMANDS, ...AUTHORING_COMMANDS, ...RUNADMIN_COMMANDS, ...PEERS_COMMANDS, ...ADMIN_COMMANDS, ...COMMAND_COMMANDS, ...PROCESS_COMMANDS]
 const COMMANDS: Record<string, (p: Parsed) => Promise<number>> = Object.fromEntries(DEFS.map(d => [d.name, d.run]))
 const HELP: Record<string, string> = { ...EXTRA_HELP, ...Object.fromEntries(DEFS.filter(d => d.help !== undefined).map(d => [d.name, d.help as string])) }
 
@@ -79,6 +80,8 @@ Projects and workspaces
   observe                   a read-only snapshot of every run for monitors (observer p3)
   services                  project services: what each node runs from the projects' main (docs/services.md)
   rename-project <a> <b>    rename a managed project on this host, with a preview and a journal (rename/warden)
+  process <subcommand>      managed processes on this worker instead of detached shells: start (an attempt's,
+                            or --durable beyond it), status, wait, logs, stop, take-up, collect (fixes/stall p5)
   present <subcommand>      presentations of a run's result: register, start, status, stop, reconcile
   share <subcommand>        shared areas on this host: list, resolve, ls, find, verify (docs/shares.md)
   boast [status] <project>  a project's Boast page (boast/index.html): published or previewed; reference

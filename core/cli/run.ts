@@ -7,6 +7,8 @@ import type { RunResponse } from '../shared/api.ts'
 import { accessAt } from '../shared/access.ts'
 import { normalizeRepoPath, sessionPolicyOf } from '../shared/model.ts'
 import { docStepsOf, hasDocSteps, splitCounts } from '../shared/compile.ts'
+import { bindingLines, decisionLines } from '../shared/scopeChoice.ts'
+import { placementLine, placementOf, transferOpen, transferProgress } from '../shared/run.ts'
 import { givenMoments, profileFacts, profileLines, type NodeGiven, requestFrom, assessmentWords, describeSteps, droppedNode, effectiveOf, ATTEMPT_OPS, expectationStates, holderOf, knowledgeHistory, hostOf, notableEvents, questionState, runKey, type BecauseRef, type Correction, type EntrustRef, type HistoryEntry, type Instruction, type OpInput, type RunRecord, type RunRef } from '../shared/run.ts'
 import {
   adjustRun, checkRun, createRun, listRuns, newestRuns, readRun, recordDone, resolveRef, runDir, runOp, runResponse, usableRun, type AdjustResult, type CreateRunOptions,
@@ -174,6 +176,20 @@ brief also carries the node catalog and the fragments.`,
 
 Prints a node's brief, as agdev core run start answers with it, without recording
 anything: to read a node before it is reached, or again.`,
+  // fixes/stall p5: the run's side of a durable managed process (docs/workers.md *Managed processes*); an agent
+  // uses agdev core process, which records these itself.
+  'process-register': `agdev core run process-register <run> <node> --process <mp-id> --worker <id> --digest sha256:<hex> --name <text> --deadline <ISO> [--resources-json <obj>] [--receipt <r>]
+
+The reservation of a durable managed process and its node's wait, in one entry (agdev core process start
+--durable records it before the worker releases the job). The same receipt with the same content is the
+same entry.`,
+  'process-take-up': `agdev core run process-take-up <run> <process> [--note <text>]
+
+Records that this attempt collected the managed process's result: its node runs again (agdev core
+process take-up).`,
+  'process-stop': `agdev core run process-stop <run> <process> --reason <text> [--launch <ln-…>] [--by <name>]
+
+Asks the owning worker to stop a durable managed process (the worker carries it out at its next sync).`,
   progress: `agdev core run progress <run> <node> --note <text>
 
 Adds a progress note to a running or waiting node; its state stays. Writes run.json.`,
@@ -262,7 +278,7 @@ the same words; a delegating run's delegate node follows it) or "here" (the run 
 answer arrives as their instruction). Until then no node starts: end your turn.
 Nothing serves it? That is not a hand-back: freework, and an adjustment of this run.
 Record it from the node you are at (a node must be running). Writes run.json.`,
-  ask: `agdev core run ask <run> [<node>] --question <text> --to <who> [--id q<n>] [--about-plan] [--about-adjustment <name>] [--subject <path>]... [--presentation <p>] [--output <o>]
+  ask: `agdev core run ask <run> [<node>] --question <text> --to <who> [--id q<n>] [--about-plan] [--about-adjustment <name>] [--subject <path>]... [--presentation <p>] [--output <o>] [--relays <d>:<q>] [--scope-proposal <file>]
 
 Records a question (ids q1, q2, … unless --id). With <node>, the running node
 then waits on it and <who> holds the next move. A question from _plan needs
@@ -278,6 +294,24 @@ revision; the answer then binds that revision only. --output <o> presents an
 external output (a delivery the run recorded, docs/shares.md): its bytes are verified against
 its manifest in full, and the manifest is recorded as a subject, alone or
 with a presentation (a preview of it). Writes run.json.
+--relays <d>:<q> (fixes/stall p1, docs/delegation.md *Who acts next on a
+delegated question*): this question asks <who> on behalf of delegation <d>'s
+child question <q>, which only that person can decide. While it is open the
+person holds the move: the delegate node waits and the attempt may end without
+answering <q>. Their answer wakes this run; relay it with agdev core delegate
+answer <run> <d> <q> --answer "…" --because answer:<this question>. Withdrawn,
+the answer is yours to give again. A progress word answers neither question.
+When <q> is bound to a scope proposal, this question carries the same binding:
+the person chooses on it (the Catalog page, or run answer --scope), and you
+relay their exact choice with delegate answer … --scope-from <this question>.
+--scope-proposal <file> (fixes/stall p3, docs/external-publication.md *One bound
+choice*): the question asks about that scope proposal (the build's
+scope_proposal, written to a JSON file in the run folder). WFE checks it (its
+version and digest recomputed, unique keys, a target) and keeps an immutable
+copy (scope-proposal.<digest>.json) with the question; the answer is then one
+structured choice on exactly that proposal (run answer --scope), never words.
+One bound question is open at a time: withdraw the displaced one first
+(run withdraw <q> --reason "replaced by a revised proposal").
 ${REMINDERS}`,
   reserve: `agdev core run reserve <run> (--point <id> | --kind milestone|reserved --clause "<the manifest's words>") --needs "<what needs the person's judgment>" [--node <n>] [--ask "<question>" --to <person>]
 
@@ -288,10 +322,21 @@ a routine review: WFE then keeps that review required (prepare it as usual) inst
 question is asked from --node (running), and that node waits for the answer; work that does not depend on it goes on.
 Once per point: a retry finds the same record and question. Writes run.json.`,
   answer: `agdev core run answer <run> <question> --answer <text> [--from <person>] [--source-message <conversation>:<id>]
+agdev core run answer <run> <question> --scope approve-all|decline-all|select --version <v> --digest <sha256:…> --event <seq> [--approve <key>]... [--decline <key>]... [--from <person>]
 
 Records an answer to that question. The waiting node stays waiting until the
 answer is taken up (take-up). --from names who gave the answer when someone
-else records it (default --by). Writes run.json.`,
+else records it (default --by). Writes run.json.
+A question bound to a scope proposal (fixes/stall p3) takes one structured
+decision instead of words: --scope with the version, digest and question event
+shown (run state, delegate show, the Catalog page). select names every item key
+in --approve or --decline. The decider is the person on a page, or the operator
+at this terminal; an agent's attempt is refused (scope-authority-insufficient).
+One decision stands: a second is refused (scope-answered, naming the winner);
+the same one retried is that decision. WFE renders the answer's words.
+stale-proposal or scope-question-retired: the publisher asked again on a revised
+proposal. Read the question again (run show, delegate show, the Catalog page) and
+choose on the binding shown now; never resend the old choice.`,
   'take-up': `agdev core run take-up <run> <question> [--index <n>]
 
 Records that the executor took up the latest answer (or answer --index, from
@@ -479,13 +524,95 @@ commits are not merged in; the brief names them). Refused after cancellation.
 run to another of the execution host's profiles (which model serves it) for
 every later attempt; the agent, guides and access stay the definition's, and
 a profile the host does not offer makes the next job wait. Writes run.json.`,
-  assign: `agdev core run assign <run> --node <worker> --reason <why> --by <name>
+  assign: `agdev core run assign <run> --node <worker> --reason <why> --by <name> [--amend]
 
 The run is performed by another execution node (worker) from its next attempt
-on (docs/workers.md). Refused while an attempt is open. Recorded with who and
-why; nothing moves a run by itself. Its queued job waits for that worker. A
-session (execution.session: run) is not carried to another node: its next
-attempt starts a new one from the records. Writes run.json.`,
+on (docs/workers.md *Placement*). Refused while an attempt is open. Recorded with
+who and why; nothing moves a run by itself. Its queued job waits for that
+worker; a start admitted for the earlier placement no longer holds (the job
+awaits a decision again, unless a standing decision for the new placement
+admits it). A session (execution.session: run) is not carried to another node:
+its next attempt starts a new one from the records. Writes run.json.
+
+A run whose request required a worker (agdev core request --node, agdev core
+delegate request --node) moves elsewhere only with --amend, and only from the
+owner's own shell on the coordinator: inside an executing attempt or through a
+worker the amendment is refused (placement-authority), whatever --by names.
+Without --amend the conflict is refused (placement-required), naming who set
+the requirement. An amendment is kept as the run's constraint from then on.
+agdev core run show prints the placement (required, preferred, current,
+constraint, revision); its JSON has "placement".`,
+  transfer: `agdev core run transfer <run> <node> --to <worker> --reason <why> --handoff <text|@file> [--input <ref>]… [--receipt <key>]
+
+From the attempt executing <node> (WFE_ATTEMPT; docs/runs.md *Transfers*): the
+node's work must continue on another worker of this installation (a GPU, a
+display, a tool only it has), discovered after the work began. This is not
+"run handoff" (a person's part on a held run).
+
+Accepted, <node> waits on the transfer and the run is fenced: nothing else of it
+begins until the move is assigned. Then end your turn normally — that is the
+clean yield; nothing else is recorded meanwhile except finishing touches
+(progress, artifacts). WFE verifies your copy's publication, coordination (or
+the automatic policy) assigns the run to <worker>, and one continuation starts
+there, told your --reason, --handoff and --input references; it starts <node>
+first. No instruction is needed for it.
+
+Before: commit or record what the destination needs; worker-local files that
+are not in the copy (ignored folders, /tmp, the run envelope) are not carried —
+publish them (artifact, output) or name how to rebuild them in --handoff.
+Refused, with nothing recorded: the same worker (no move needed: go on here), a
+worker the run must not leave (a required or pinned worker — the owner amends
+it), another node still running, a question of <node> open or answered and not
+taken up, a delegation fact not taken up, a managed process or presentation of
+<node> still holding the source worker, a worker without transfer support, a
+copyless run to a remote worker, a missing copy. The same --receipt with the
+same content answers the recorded transfer; other content is refused.`,
+  'transfer-withdraw': `agdev core run transfer-withdraw <run> <transfer> --reason <why>
+
+From the source attempt, before it ends: keep the work here; <node> is running
+again and the held jobs come back.`,
+  'transfer-resolve': `agdev core run transfer-resolve <run> <transfer> --withdraw|--proceed|--retarget <worker> --reason <why> [--by <name>]
+
+An authorized resolution of a transfer that cannot go on by itself (the owner's
+shell on the coordinator, or a recovering agent's attempt of another run; never
+the run's own attempt):
+  --withdraw   the work stays where the run is placed; <node> is running again
+               and one continuation is queued there (a held run first needs
+               run resume or recover)
+  --proceed    an uncertain yield (the source ended interrupted or lost) is
+               accepted as a yield — its copy is still verified; an unverified
+               publication (a worker without the copy) is accepted as it is; a
+               refusal goes back to coordination
+  --retarget   another destination: a new transfer tied to this one, whose
+               publication is verified again and which needs approval again
+agdev core run show <run> prints the transfer, its phase and who acts next.`,
+  'transfer-inspect': `agdev core run transfer-inspect <run> [--json]
+
+The run's open transfer (or its last closed one) as Observer sees it (ch-0012 p4,
+docs/observation.md *Worker transfers*): identity, phase and the entry that began
+it, the source checkpoint, the index row, decisions, jobs, attempts, both workers,
+what is absent or contradictory — and the one repair the evidence allows now
+(resubmit-checkpoint, record-publication, restore-need, derive-assignment,
+derive-continuation, or none with why), with its basis: --transfer, --phase-seq,
+--generation and --revision for transfer-repair. Reads only.`,
+  'transfer-repair': `agdev core run transfer-repair <run> --incident <id> --effect <effect> --transfer <uid>
+      --phase-seq <n> --generation <n> --revision <rev> --reason <what you checked> [--json]
+
+The recovery role's guarded request that WFE restore ONE missing effect of a
+transfer (ch-0012 p4, docs/runs.md *Repairing a stalled transfer*). Only the open
+attempt of a recovery run that Observer assigned this incident on this run may
+ask (WFE_ATTEMPT, or --attempt); a name alone grants nothing. The evidence is
+read again under the transfer's lock: a changed phase entry, generation or
+placement, a hold, a stop, an open attempt, a cancellation or another allowed
+effect returns the fresh inspection and writes nothing. Then WFE applies the one
+effect through its normal routine for that phase only — resubmit the source
+checkpoint to its owner (WFE, or the source worker's due path), record the
+verified publication, rewrite the index and ask coordination to look, make the
+automatic assignment (no coordination), or derive the owed continuation. Never a
+synthetic instruction, a manual start, a forced assignment, a new child, a
+fabricated publication or an approval. Recorded under transfer-repair:<incident>:
+<transfer>:<effect>:<phase seq>:g<generation>; a repeat returns the recorded
+outcome. Stop after it: Observer verifies the effect from a later observation.`,
   access: `agdev core run access <run> [--path <project-relative path>]
 
 Shows binding descriptions and the explicit target path. Readonly and
@@ -694,6 +821,9 @@ export function runIndex(): string {
   stop / resume <run>      hold (work kept; others go on), resume a held run
   handoff <run>            hand an interrupted hold to a person: what they must do, what to run then
   assign <run>             perform the run on another execution node from its next attempt
+  transfer <run> <node>    from a running attempt: continue the node's work on another worker (clean yield)
+  transfer-withdraw / transfer-resolve   withdraw it (source attempt) or resolve it (owner, recovery)
+  transfer-inspect / transfer-repair     what Observer sees of a transfer; the recovery role's guarded repair of one effect
   recover <run>            a recovering agent continues an interrupted/unknown hold (incident, attempt)
   session <run>            the run's harness sessions; --retire ends the current one
   service try|show|end     a trial: the project's services from this run's commit, beside the live ones
@@ -831,6 +961,18 @@ export function describeRun(r: RunResponse, opts: { history?: boolean; url?: str
   lines.push(`Executor: ${rec.executor.name} (backend: ${rec.executor.backend ?? 'unknown'})`)
   // agdev_core_redesign p12: the requested profile beside what the latest attempt actually ran on.
   if (rec.input.runProfile || rec.input.assignment || rec.control.profile || rec.control.attempts) lines.push(...profileLines(profileFacts(rec)))
+  // ch-0012 p1: required, preferred, current worker and the constraint, from the one placement calculation.
+  if (rec.executor.host) lines.push(placementLine(placementOf(rec)))
+  // ch-0012 p3: transfers, the open one first, with who holds its next move.
+  for (const t of Object.values(rec.transfers ?? {}).sort((a, b) => Number(transferOpen(b)) - Number(transferOpen(a)) || b.seq - a.seq).slice(0, 4)) {
+    // ch-0012 p4: one presentation everywhere (transferProgress): source → target, phase and its age, the last
+    // confirmed effect, the blocker, who moves next and what wakes it; a closed one in a line.
+    const pr = transferProgress(rec, t)
+    const age = pr.since ? ` for ${ageText(Date.now() - Date.parse(pr.since))} (since ${pr.since}, seq ${pr.sinceSeq})` : ''
+    lines.push(`Transfer ${t.id}: ${t.node} ${pr.from} → ${pr.to} — ${t.phase.toUpperCase()}${age}${t.previous ? `; supersedes ${t.previous}` : ''}`)
+    if (pr.open) lines.push(`  last confirmed: ${pr.confirmed}`, `  waits for: ${pr.blocker}`, `  next: ${pr.next}; wakes on ${pr.trigger}`, `  why: ${t.reason}`, `  hand-off: ${t.handoff.replace(/\s+/g, ' ').slice(0, 300)}`)
+    else lines.push(`  ${pr.confirmed}${t.closed && t.phase !== 'taken-up' ? `; ${t.closed.reason}` : ''}`)
+  }
   const defs = Object.entries(rec.definition.workflows)
   lines.push(`Project: ${rec.project}`)
   const fromText = { workflow: 'the workflow', project: 'project.yaml', installation: 'the installation\'s record.json', builtin: 'default' } as const
@@ -895,7 +1037,8 @@ export function describeRun(r: RunResponse, opts: { history?: boolean; url?: str
     lines.push('Questions:')
     for (const q of qs) {
       lines.push(`  ${q.id} ${questionState(q).padEnd(9)} to ${q.to}${q.node ? ` (node ${q.node})` : ''}, asked by ${q.askedBy}: ${first(q.text, 400)}`)
-      q.answers.forEach((a, k) => lines.push(`     answer ${k}${q.takenUp?.answer === k ? ' (taken up)' : ''} from ${a.from}${a.by !== a.from ? `, recorded by ${a.by}` : ''} via ${a.via}: ${first(a.text, 400)}`))
+      if (q.scope) lines.push(...bindingLines(q.scope, '     '))
+      q.answers.forEach((a, k) => { lines.push(`     answer ${k}${q.takenUp?.answer === k ? ' (taken up)' : ''} from ${a.from}${a.by !== a.from ? `, recorded by ${a.by}` : ''} via ${a.via}: ${first(a.text, 400)}`); if (a.scope) lines.push(...decisionLines(a.scope, '       ')) })
       if (q.withdrawn) lines.push(`     withdrawn by ${q.withdrawn.by}: ${q.withdrawn.reason}`)
     }
   }
@@ -1307,7 +1450,7 @@ export async function runCommand(c: RunCli): Promise<number> {
       const r = await ref()
       const resp = await wrap(() => runResponse(ws, r, { rev: c.opt('rev') }))
       const facts = resp.record && !c.opt('rev') ? (() => { try { return hostFacts(c.exec(), ws.reg.id, r, resp.record!) } catch { return undefined } })() : undefined
-      c.out(describeRun(resp, { history: c.flag('history'), url: c.opt('rev') ? null : await link(runKey(r)), facts }), resp.record ? { ...resp, profile: profileFacts(resp.record) } : resp)
+      c.out(describeRun(resp, { history: c.flag('history'), url: c.opt('rev') ? null : await link(runKey(r)), facts }), resp.record ? { ...resp, profile: profileFacts(resp.record), placement: placementOf(resp.record) } : resp)
       return resp.record || resp.summary ? 0 : 1
     }
     // big_long_task p3: the brief an attempt of this run would be given now (a start, or --resume),
@@ -1346,7 +1489,7 @@ export async function runCommand(c: RunCli): Promise<number> {
       const rec = resp.record
       // doer p2: an attempt of scope node is told its node first.
       const mine = rec.control.attempt && rec.control.attempt.node !== undefined && rec.control.attempt.id === attempt ? rec.control.attempt.node : undefined
-      c.out(`${mine !== undefined ? `Your node: ${mine ?? '(none: this attempt was begun for an input, with nothing ready)'} — attempt ${attempt} was begun for it (one node per attempt); anything else is the next attempt's.\n` : ''}${describeState(rec, since)}`, { ref: runKey(r), seq: rec.seq, execution: rec.execution, hold: rec.control.hold, pendingAnswers: pendingAnswers(rec).map(({ q, index }) => ({ question: q.id, answer: index, ...q.answers[index] })), pendingInstructions: Object.values(rec.instructions ?? {}).filter(i => !i.ack), since: since ?? null, entries: since === undefined ? [] : rec.history.filter(e => e.seq > since) })
+      c.out(`${mine !== undefined ? `Your node: ${mine ?? '(none: this attempt was begun for an input, with nothing ready)'} — attempt ${attempt} was begun for it (one node per attempt); anything else is the next attempt's.\n` : ''}${describeState(rec, since, { deliveries: (() => { try { return c.exec().delegate.deliveryFacts(rec) } catch { return undefined } })() })}`, { ref: runKey(r), seq: rec.seq, execution: rec.execution, hold: rec.control.hold, pendingAnswers: pendingAnswers(rec).map(({ q, index }) => ({ question: q.id, answer: index, ...q.answers[index] })), pendingInstructions: Object.values(rec.instructions ?? {}).filter(i => !i.ack), since: since ?? null, entries: since === undefined ? [] : rec.history.filter(e => e.seq > since) })
       return 0
     }
     // fixes/longtask_board p3: deleting a finished run now (docs/storage.md *Lifetime*).
@@ -1383,6 +1526,32 @@ export async function runCommand(c: RunCli): Promise<number> {
       return 0
     }
     case 'progress': return op({ op: 'node.progress', node: node(), text: need(c, 'note', 'the progress note') }, () => `Recorded a note on ${args[1]}.`)
+    case 'process-register': {
+      // The rollback control (fixes/stall p5): <area>/managed-processes.json {"launches": false} refuses new durable jobs.
+      try { if ((JSON.parse(await (await import('node:fs/promises')).readFile(`${c.area()}/managed-processes.json`, 'utf8')) as { launches?: boolean }).launches === false) throw c.refused('new durable jobs are disabled on this installation (managed-processes.json); run the work in the foreground or delegate it') } catch (e) { if ((e as { code?: string }).code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e }
+      const res = c.opt('resources-json')
+      return op({ op: 'process.register', node: node(), process: need(c, 'process', 'the managed process id'), worker: need(c, 'worker', 'the worker that runs it'), digest: need(c, 'digest', 'the launch parameters digest'),
+        name: need(c, 'name', 'a short name'), deadline: need(c, 'deadline', 'its deadline'), ...(res ? { resources: JSON.parse(res) as Record<string, unknown> } : {}) } as OpInput, rec => `Recorded: ${args[1]} waits on managed process ${c.opt('process')} (deadline ${rec.processes?.[c.opt('process')!]?.deadline}).`)
+    }
+    case 'process-take-up': {
+      if (!args[1]) throw c.usage('<process> is required')
+      return op({ op: 'process.take-up', process: args[1], ...(c.opt('note') ? { note: c.opt('note') } : {}) } as OpInput, rec => { const p = rec.processes?.[args[1]]; return `Recorded: took up ${args[1]} (${p?.result?.work}); node ${p?.node} is ${rec.nodes[p?.node ?? '']?.state}.` })
+    }
+    case 'process-stop': {
+      // fixes/ch0010 p2 (docs/workers.md *Who may stop what*): this run's current attempt, or a person at a terminal
+      // outside any attempt; never another run's attempt (refused before recording), never a forwarded call without one.
+      if (!args[1]) throw c.usage('<process> is required')
+      const target = await ref()
+      const launch = c.opt('launch')
+      if (!attempt) {
+        if (process.env.AGDEV_FORWARDED_BY) throw c.refused(`a forwarded stop from worker ${process.env.AGDEV_FORWARDED_BY} carries its attempt (WFE_ATTEMPT); nothing was recorded`)
+        if (!process.stdin.isTTY) throw c.refused('a stop without an attempt is a person\'s act and needs a terminal (with --by and --reason); inside an attempt WFE_ATTEMPT names it. Nothing was recorded')
+        const inside = await (await import('./cmd-process.ts')).callerInside(c.area())
+        if (inside) throw c.refused(`this command runs inside attempt ${inside} on this host; it records as that attempt (WFE_ATTEMPT), not as a person. Nothing was recorded`)
+      }
+      const rc = await op({ op: 'process.stop', process: args[1], reason: need(c, 'reason', 'why it stops'), ...(launch ? { launch } : {}) } as OpInput, () => `Recorded: stop requested for ${args[1]}; its worker carries it out at its next sync.`, target)
+      return rc
+    }
     case 'wait': {
       // --deadline (observer p3): an ISO time, or a duration from now (90s, 20m, 2h).
       const d = c.opt('deadline')
@@ -1459,8 +1628,65 @@ export async function runCommand(c: RunCli): Promise<number> {
       const who = await recorder(r) ?? ''
       if (!who) throw c.refused('who assigns the run? Pass --by <your name>')
       const node = need(c, 'node', 'the execution node (worker) that performs the run from its next attempt')
-      const rec = await wrap(() => c.exec().assign(ws, r, node, who, need(c, 'reason', 'why the run moves'), 'cli'))
-      return report(r, rec, `Recorded: from its next attempt the run is performed by ${node}. Its queued job, if any, waits for ${node}.`)
+      // ch-0012 p1: the owner's own shell establishes authority to amend a required worker; an executing attempt or a
+      // command a worker forwarded does not, whatever --by says.
+      const authority = !process.env.WFE_ATTEMPT && !process.env.AGDEV_FORWARDED_BY ? 'owner' as const : null
+      const rec = await wrap(() => c.exec().assign(ws, r, node, who, need(c, 'reason', 'why the run moves'), 'cli', { amend: c.flag('amend'), authority }))
+      return report(r, rec, [`Recorded: from its next attempt the run is performed by ${node}${c.flag('amend') ? ' (the requirement is amended)' : ''}. Its queued job, if any, waits for ${node}.`, ...(rec.placementNotes ?? []), placementLine(placementOf(rec))].join('\n'))
+    }
+    // ch-0012 p3 (docs/runs.md *Transfers*).
+    case 'transfer': {
+      const r = await ref()
+      const id = node()
+      if (!attempt) throw c.refused('a transfer is asked for by the attempt executing the node (WFE_ATTEMPT): it yields that attempt\'s slot. A person or an operator moves a run between attempts with agdev core run assign')
+      const who = await recorder(r) ?? ''
+      let handoff = need(c, 'handoff', 'what the destination continues with (the remaining work; @<file> reads a file)')
+      if (handoff.startsWith('@')) { const { readFileSync } = await import('node:fs'); handoff = readFileSync(handoff.slice(1), 'utf8').trim() }
+      const res = await wrap(() => c.exec().requestTransfer(ws, r, { node: id, to: need(c, 'to', 'the destination worker'), reason: need(c, 'reason', 'why the work must move'), handoff, inputs: c.opts('input'), attempt: attempt!, by: who, via: 'cli', ...(receipt ? { receipt } : {}) }))
+      const t = res.transfer
+      return report(r, res.record, [res.duplicate ? `Already recorded (same receipt): transfer ${t.id} is ${t.phase}.` : `Recorded: transfer ${t.id} — ${t.node} continues on ${t.to}. ${t.node} now waits on it; nothing else of this run begins until the move is assigned.`,
+        ...res.notes, `End your turn now, normally (that is the clean yield). Do not start other work. To keep the work here instead: agdev core run transfer-withdraw ${runKey(r)} ${t.id} --reason "…".`].join('\n'))
+    }
+    case 'transfer-withdraw': {
+      const r = await ref()
+      if (!attempt) throw c.refused('only the source attempt withdraws its transfer while it is open; afterwards: agdev core run transfer-resolve --withdraw (owner or recovery)')
+      const t = args[1]
+      if (!t) throw c.usage('<transfer> is required (agdev core run show lists it)')
+      const who = await recorder(r) ?? ''
+      const rec = await wrap(() => c.exec().withdrawTransfer(ws, r, { transfer: t, reason: need(c, 'reason', 'why the work stays'), attempt: attempt!, by: who, via: 'cli' }))
+      return report(r, rec, `Recorded: transfer ${t} withdrawn; ${rec.transfers?.[t]?.node ?? 'the node'} is running again here — go on with it.`)
+    }
+    case 'transfer-resolve': {
+      const r = await ref()
+      const t = args[1]
+      if (!t) throw c.usage('<transfer> is required (agdev core run show lists it)')
+      const actions = (['withdraw', 'proceed'] as const).filter(k => c.flag(k))
+      const to = c.opt('retarget')
+      if (actions.length + (to ? 1 : 0) !== 1) throw c.usage('one of --withdraw, --proceed or --retarget <worker>')
+      // The owner's own shell, or a recovering agent's attempt of another run; never the run's own attempt, never a forwarded command.
+      const foreign = await foreignOf(r)
+      const authority = foreign ? 'recovery' as const : !attempt && !process.env.AGDEV_FORWARDED_BY ? 'owner' as const : null
+      const who = await recorder(r) ?? ''
+      if (!who) throw c.refused('who resolves it? Pass --by <your name>')
+      const res = await wrap(() => c.exec().resolveTransfer(ws, r, { transfer: t, action: to ? 'retarget' : actions[0], ...(to ? { to } : {}), reason: need(c, 'reason', 'why'), by: who, via: 'cli', authority }))
+      return report(r, res.record, [`Recorded: transfer ${t} ${to ? `retargeted to ${to}` : actions[0] === 'withdraw' ? 'withdrawn' : 'goes on'}.`, ...res.notes].join('\n'))
+    }
+    // ch-0012 p4: what Observer sees of a transfer, and the recovery role's guarded repair of one missing effect.
+    case 'transfer-inspect': {
+      const r = await ref()
+      const ins = await wrap(() => c.exec().inspectTransfer(ws, r))
+      c.out(transferInspectLines(ins).join('\n'), { ok: true, ...ins })
+      return 0
+    }
+    case 'transfer-repair': {
+      const r = await ref()
+      const incident = need(c, 'incident', 'the Observer incident you were assigned')
+      const num = (k: string) => { const v = Number(need(c, k, 'the value transfer-inspect printed')); if (!Number.isInteger(v)) throw c.usage(`--${k} is an integer`); return v }
+      const actor = await wrap(() => c.exec().delegate.recoveryActor(attempt, incident, { workspace: ws.reg.id, ref: r }))
+      const res = await wrap(() => c.exec().repairTransfer(ws, r, { transfer: need(c, 'transfer', 'the transfer uid transfer-inspect printed'), effect: need(c, 'effect', 'the effect transfer-inspect allows'), phaseSeq: num('phase-seq'), generation: num('generation'), revision: need(c, 'revision', 'the placement revision transfer-inspect printed'), incident, reason: need(c, 'reason', 'what you checked'), actor }))
+      const head = res.recorded && !res.written ? `Repair ${res.receipt} was already recorded: ${res.effect} → ${res.outcome}.` : res.state === 'refused' && !res.recorded ? `Nothing was written (${res.outcome}): ${res.detail}` : `Repair ${res.receipt}: ${res.effect} → ${res.outcome}.`
+      c.out([head, ...(res.recorded ? res.detail.split('\n').map(l => `  ${l}`) : []), 'Fresh evidence:', ...transferInspectLines(res.inspection).map(l => `  ${l}`), 'Stop here: Observer verifies the effect from a later observation.'].join('\n'), { ok: res.state !== 'refused', ...res })
+      return res.state === 'refused' ? 1 : 0
     }
     case 'session': {
       const r = await ref()
@@ -1515,7 +1741,7 @@ export async function runCommand(c: RunCli): Promise<number> {
     case 'ask': {
       const r = await ref()
       const root = await rootOf(r)
-      return op({ op: 'question.ask', question: c.opt('id') ?? '', node: args[1], text: need(c, 'question', 'the question'), to: need(c, 'to', 'to whom it is addressed'), ...(c.flag('about-plan') ? { plan: true } : {}), ...(c.opts('subject').length ? { subjects: c.opts('subject').map(p => projectPath(root, p)) } : {}), ...(c.opt('presentation') ? { presentation: c.opt('presentation') } : {}), ...(c.opt('output') ? { output: c.opt('output') } : {}), ...(c.opt('about-adjustment') ? { adjustment: c.opt('about-adjustment') } : {}) },
+      return op({ op: 'question.ask', ...(c.opt('scope-proposal') ? { scopeProposal: c.opt('scope-proposal') } : {}), question: c.opt('id') ?? '', node: args[1], text: need(c, 'question', 'the question'), to: need(c, 'to', 'to whom it is addressed'), ...(c.flag('about-plan') ? { plan: true } : {}), ...(c.opts('subject').length ? { subjects: c.opts('subject').map(p => projectPath(root, p)) } : {}), ...(c.opt('presentation') ? { presentation: c.opt('presentation') } : {}), ...(c.opt('output') ? { output: c.opt('output') } : {}), ...(c.opt('about-adjustment') ? { adjustment: c.opt('about-adjustment') } : {}), ...(c.opt('relays') ? { relays: relaysOpt(c.opt('relays')!) } : {}) },
         rec => { const q = Object.values(rec.questions).at(-1)!; return `Recorded question ${q.id} to ${q.to}${q.node ? `; ${q.node} waits on it` : ''}.` }, r,
         // A run that speaks for a discussion has its question posted there
         // (workflow_editor fix3); the reconcile posts what this could not.
@@ -1559,7 +1785,10 @@ export async function runCommand(c: RunCli): Promise<number> {
     }
     case 'answer': {
       if (!args[1]) throw c.usage('<question> is required')
-      return op({ op: 'question.answer', question: args[1], text: need(c, 'answer', 'the answer text'), from: c.opt('from'), ...await sourceMessage() }, () => `Recorded an answer to ${args[1]}. A node waiting on it keeps waiting until the answer is taken up.`, undefined,
+      // fixes/stall p3: a structured scope choice (the binding's version, digest and event as shown), or words.
+      const scopeMode = c.opt('scope')
+      const scope = scopeMode !== undefined ? { mode: scopeMode, version: c.opt('version'), digest: c.opt('digest'), event: c.opt('event') !== undefined ? Number(c.opt('event')) : undefined, ...(scopeMode === 'select' ? { approve: c.opts('approve'), decline: c.opts('decline') } : c.opts('approve').length || c.opts('decline').length ? { approve: c.opts('approve'), decline: c.opts('decline') } : {}) } : undefined
+      return op({ op: 'question.answer', question: args[1], text: scope ? '' : need(c, 'answer', 'the answer text'), from: c.opt('from'), ...(scope ? { scope } : await sourceMessage()) } as OpInput, () => `Recorded an answer to ${args[1]}. A node waiting on it keeps waiting until the answer is taken up.`, undefined,
         async (t, rec) => { if (hostOf(rec.executor) !== c.exec().executor) return null; const k = await c.exec().continue(ws, t); return k.job ? `The executor continues the run (job ${k.job.id}, ${k.job.state}).` : `The run is not continued automatically now: ${k.why}.` })
     }
     case 'take-up': {
@@ -1891,4 +2120,42 @@ export async function runCommand(c: RunCli): Promise<number> {
     }
   }
   return 2
+}
+
+// fixes/stall p1: --relays <d>:<q>, the child's question a person is asked about.
+function relaysOpt(v: string): { delegation: string; question: string } {
+  const m = /^(d[0-9]{1,4}):(q[0-9]{1,4})$/.exec(v.trim())
+  if (!m) throw new Error(`--relays is <delegation>:<question>, e.g. d7:q1 (got "${v}")`)
+  return { delegation: m[1], question: m[2] }
+}
+
+// ch-0012 p4: a transfer inspection in words (transfer-inspect, and after a repair).
+function transferInspectLines(ins: import('../server/exec.ts').TransferInspection): string[] {
+  const f = ins.transfer
+  if (!f) return [`${ins.ref}: no transfer. ${ins.proposal.why}`]
+  const st = f.store
+  const p = ins.proposal
+  return [
+    `${ins.ref} (${ins.run}) at seq ${ins.recordSeq}: transfer ${f.id} (${f.uid ?? '?'}) of ${f.node} from ${f.source.worker ?? 'the default'} (attempt ${f.source.attempt}) to ${f.target} — ${f.phase}${f.entered ? ` since seq ${f.entered.seq} ${f.entered.at} (${f.entered.op} by ${f.entered.by})` : ' (phase entry not in the history)'}; generation ${f.generation}`,
+    `  next: ${f.next.holder} — ${f.next.text}; wakes on: ${f.trigger}`,
+    `  record: hold ${ins.record.hold ?? 'none'}, stop ${ins.record.stop ? 'pending' : 'none'}, attempt ${ins.record.attempt ?? 'none'}${ins.record.cancelled ? ', CANCELLED' : ''}; placement ${f.placement.node ?? 'default'} ${f.placement.revision}${f.placement.constraint ? `, required ${f.placement.constraint.node} (${f.placement.constraint.source})` : ''}`,
+    ...(st ? [
+      `  source checkpoint: ${st.checkpoint ? `${st.checkpoint.id} ${st.checkpoint.state}${st.checkpoint.mode === 'worker' ? ' (the source worker publishes it)' : ''}${st.checkpoint.error ? ` — ${st.checkpoint.error}` : ''}${st.checkpoint.verified ? ', verified' : ''}` : 'none'}; source attempt ${st.sourceAttempt ? `${st.sourceAttempt.id} ${st.sourceAttempt.state}` : 'not in the store'}`,
+      `  index: ${st.index ? `${st.index.phase} since ${st.index.since}${st.index.uid !== st.uid ? ` (row of ${st.index.uid})` : ''}` : 'no row'}; coordination ${st.coordination ? `yes (WFE's needs ${st.awaitingDecision ? 'list it' : 'do not list it'})` : 'no'}`,
+      `  decision: ${st.decision ? `${st.decision.id} ${st.decision.action}${st.decision.worker ? ` ${st.decision.worker}` : ''} at ${st.decision.at}${st.decision.reconsider ? ` (reconsider ${JSON.stringify(st.decision.reconsider)})` : ''}` : 'none since the phase began'}${st.dueEvent ? `; due by ${st.dueEvent.kind} at ${st.dueEvent.at}${st.dueEvent.taken ? ' (taken)' : ''}` : ''}`,
+      `  jobs: ${st.jobs.map(j => `${j.id} ${j.state}${j.decision ? `/${j.decision}` : ''} ${j.receipt}${j.owedReceipt ? ' (owed)' : ''}`).join('; ') || 'none'}${st.owed ? `; owed ${st.owed}` : ''}`,
+      `  destination attempt: ${st.attempt ? `${st.attempt.id} ${st.attempt.state}` : 'none'}; workers: ${[st.source, st.target].map(w => w ? `${w.id} ${w.state}${w.accepting ? '' : ' not accepting'}${w.transfer ? '' : ' without transfers'}` : '?').join(' → ')}`,
+      ...st.repairs.map(x => `  repair ${x.receipt} by ${x.by}: ${x.effect} → ${x.outcome} (${x.at})`),
+    ] : [`  store: ${f.unavailable.store ?? 'unavailable'}`]),
+    ...(f.absent.length ? [`  absent: ${f.absent.join(', ')}`] : []),
+    ...(f.contradictions.length ? [`  contradictions: ${f.contradictions.join('; ')}`] : []),
+    p.effect === 'none' ? `Repair allowed: none — ${p.why}` : `Repair allowed: ${p.effect} — ${p.why}`,
+    ...(p.effect !== 'none' && p.basis ? [`  basis: --transfer ${p.basis.transfer} --phase-seq ${p.basis.phaseSeq} --generation ${p.basis.generation} --revision ${p.basis.revision} --effect ${p.effect}`, `  holds only while: ${p.prerequisites.join('; ')}`] : []),
+  ]
+}
+
+// ch-0012 p4: a duration in a person's words (transfer ages).
+function ageText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  return s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : `${Math.round(s / 86400)} d`
 }

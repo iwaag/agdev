@@ -13,8 +13,15 @@ export interface GitOptions {
   timeoutMs?: number
 }
 
+// fixes/ch0010 p3: the service's own Git never runs code a working copy carries. A run copy's `.git/hooks` and
+// `core.fsmonitor` are written by the workload; publication and integration run in those copies with the worker's
+// authority. Hooks and the monitor are switched off for every command here (a caller's `config` cannot re-enable
+// them). Filters, textconv and includes in a copy's own config are checked where a leased copy is published.
+export const TRUSTED_GIT: string[] = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+const trusted = (config: string[]) => [...config, ...TRUSTED_GIT]
+
 export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise<GitResult> {
-  const config = Object.entries(opts.config ?? {}).flatMap(([k, v]) => ['-c', `${k}=${v}`])
+  const config = trusted(Object.entries(opts.config ?? {}).flatMap(([k, v]) => ['-c', `${k}=${v}`]))
   return new Promise(resolve => {
     execFile('git', [...config, ...args], {
       cwd,
@@ -40,7 +47,7 @@ export const LOCAL_TRANSPORT: Record<string, string> = { 'protocol.file.allow': 
 
 // Binary-safe variant (project access reads blobs as bytes).
 export function gitBytes(cwd: string, args: string[], opts: GitOptions & { maxBuffer?: number } = {}): Promise<{ code: number; stdout: Buffer; stderr: string }> {
-  const config = Object.entries(opts.config ?? {}).flatMap(([k, v]) => ['-c', `${k}=${v}`])
+  const config = trusted(Object.entries(opts.config ?? {}).flatMap(([k, v]) => ['-c', `${k}=${v}`]))
   return new Promise(resolve => {
     execFile('git', [...config, ...args], {
       cwd, encoding: 'buffer',

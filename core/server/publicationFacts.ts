@@ -7,8 +7,9 @@
 //
 // Two requests, never edits: *keep local from now on* records a hold with the tool (under its lock) before it is
 // reported accepted, then queues the owning agent's publication-edit; *propose publication* queues the publisher,
-// which prepares, assesses and asks once on the exact scope change. The publisher's question with its attached
-// scope-proposal.json is answered in one batch (approve all, optional exclusions), bound to the proposal's version.
+// which prepares, assesses and asks once on the exact scope change. The publisher's question is bound to the immutable
+// proposal when asked (fixes/stall p3) and answered with one structured choice: approve all, decline all, or a
+// complete selection, naming the version, digest and question event shown.
 //
 // The request log (<area>/.local/publication-requests.json) records what was asked and which run serves it: it is
 // coordination, never policy (the contract, the journal and rules.yaml stay the only places that decide).
@@ -295,7 +296,7 @@ export async function proposePublication(ctx: CatalogContext, o: { project: stri
   }
   const note = [`## The owner's proposal (Catalog page request \`${id}\`)`, '',
     items.length ? `Proposed for publication: ${items.map(x => `\`${x}\``).join(', ')}.` : '', o.note?.trim() ? `In the owner's words: ${o.note.trim()}` : '',
-    '', 'Proposing approves nothing. Read the owner\'s words and the items, prepare and assess the candidate as for any publication (items you would keep local stay local, with your reason in scope.md; "nothing worth publishing" is a valid result). If the candidate widens the scope, write the build\'s `scope_proposal` to `scope-proposal.json` in the run folder, attach it to `assess`, and ask once with exactly that list naming its version: the owner answers on the Catalog page (approve all, or decline items).',
+    '', 'Proposing approves nothing. Read the owner\'s words and the items, prepare and assess the candidate as for any publication (items you would keep local stay local, with your reason in scope.md; "nothing worth publishing" is a valid result). If the candidate widens the scope, write the build\'s `scope_proposal` to `scope-proposal.json` in the run folder, attach it to `assess`, and ask once with `agdev core run ask … --scope-proposal scope-proposal.json`: the owner answers on the Catalog page (approve all, decline all, or a selection).',
     o.revision ? `(The page showed source ${o.revision.slice(0, 12)}.)` : ''].filter(Boolean).join('\n')
   const r = await publicationRequest(ctx, { target: o.project, by: author, note })
   const entry: PublicationRequest = { id, kind: 'propose', project: o.project, items, by: author, at: new Date().toISOString(), ...(o.note?.trim() ? { note: o.note.trim() } : {}), ...(o.revision ? { revision: o.revision } : {}) }
@@ -318,18 +319,22 @@ export function proposalBinds(p: { version?: string; question?: string } | null,
   if (p.question) return p.question === q.id
   return q.text.includes(p.version)
 }
-// Refuses an answer to a bound question that is not the versioned choice of the current proposal (runs.ts runOp).
-export async function scopeAnswerGuard(space: Workspace, ref: { workflow: string; run: string }, rec: { questions: Record<string, { id: string; text: string }> }, question: string, text: string): Promise<void> {
+// fixes/stall p3: the inference used before bound questions, kept only to recognise a question asked before p3 (its
+// binding cannot be proved: runs.ts refuses to settle it, scope-binding-legacy). The proposal a question was bound to
+// by the run's current file: `none` (no proposal or not bound: an ordinary question), or the proposal; a proposal that cannot be read while the run attached one is missing evidence.
+export async function boundProposal(space: Workspace, ref: { workflow: string; run: string }, rec: { questions: Record<string, { id: string; text: string }>; artifacts: { path: string }[] }, question: string): Promise<{ state: 'none' } | { state: 'bound'; proposal: ScopeProposal & { question?: string } } | { state: 'unavailable'; why: string }> {
   const q = rec.questions[question]
-  if (!q) return
+  if (!q || !rec.artifacts.some(a => a.path.endsWith('/scope-proposal.json'))) return { state: 'none' }
   const { readRunFile } = await import('./runs.ts')
-  let p: (ScopeProposal & { question?: string }) | null = null
-  try { p = JSON.parse((await readRunFile(space, ref, 'scope-proposal.json')).text) } catch { return } // unreadable: surfaced as a fault on the Catalog card; the question stays answerable
-  if (!proposalBinds(p, q)) return
-  const block = /```agdev-scope-answer\n(.*)\n```/.exec(text)?.[1]
-  let v: string | undefined
-  try { v = block ? (JSON.parse(block) as { version?: string }).version : undefined } catch { v = undefined }
-  if (v !== p!.version) throw new RequestError(409, `${question} of ${ref.workflow}/${ref.run} asks for a choice on scope proposal ${p!.version}: answer it with that version's selection (the Catalog page, or POST api/catalog/publication/answer); a reply in words cannot approve or decline it`, { code: 'scope-answer-required', version: p!.version })
+  let p: (ScopeProposal & { question?: string }) | null
+  try { p = JSON.parse((await readRunFile(space, ref, 'scope-proposal.json')).text) } catch (e) {
+    // Bound by the question's words when the file names no question: the version in the text is the binding.
+    if (/\b[0-9a-f]{16}\b/.test(q.text) && /scope|proposal/i.test(q.text)) return { state: 'unavailable', why: `scope-proposal.json of ${ref.workflow}/${ref.run} cannot be read (${(e as Error).message.slice(0, 160)})` }
+    return { state: 'none' }
+  }
+  if (!proposalBinds(p, q)) return { state: 'none' }
+  if (!p!.version || !Array.isArray(p!.items)) return { state: 'unavailable', why: `scope-proposal.json of ${ref.workflow}/${ref.run} has no version or items` }
+  return { state: 'bound', proposal: p! }
 }
 
 // The open questions of the publisher's publish runs, each with its attached scope-proposal.json when there is one.
@@ -350,12 +355,19 @@ export async function publisherQuestions(ctx: CatalogContext): Promise<Publisher
       if (q.answers.length || q.takenUp || q.withdrawn) continue
       const target = await readRunFile(space, ref, 'request.md').then(f => /Target: `([^`]+)`/.exec(f.text)?.[1], () => undefined)
       const x: PublisherQuestion = { workspace: w.id, workflow: s.workflow, run: s.run, href: runHref(w.id, s.workflow, s.run), uid: (await import('./delegate.ts')).uidOf(rec), ...(s.title ? { title: s.title } : {}), ...(target ? { target } : {}), question: { id: q.id, text: q.text, node: q.node, asked: q.asked, to: q.to } }
-      if (rec.artifacts.some(a => a.path.endsWith('/scope-proposal.json'))) {
+      // fixes/stall p3: the question's own binding and its immutable evidence; a pre-p3 question is shown as blocked.
+      if (q.scope) {
+        x.binding = q.scope
+        const { scopeEvidence } = await import('./runs.ts')
+        const ev = await scopeEvidence(space, ref, q.scope)
+        if ('proposal' in ev) x.proposal = ev.proposal as unknown as ScopeProposal
+        else x.proposalProblem = `the bound proposal's evidence is missing: ${ev.problem}`
+      } else if (rec.artifacts.some(a => a.path.endsWith('/scope-proposal.json'))) {
         try {
           const p = JSON.parse((await readRunFile(space, ref, 'scope-proposal.json')).text) as ScopeProposal & { question?: string }
           if (!p.version || !Array.isArray(p.items)) throw new Error('no version or items')
           // ensure_notification p2: only the question the proposal is bound to carries it
-          if (proposalBinds(p, q)) x.proposal = p
+          if (proposalBinds(p, q)) x.proposalProblem = `asked before fixes/stall p3 about ${p.version}: its binding cannot be proved, so it cannot be answered here; the publisher withdraws it and asks again with --scope-proposal (scope-binding-legacy)`
           else if (Object.values(rec.questions).filter(y => !y.answers.length && !y.takenUp && !y.withdrawn).length === 1) x.proposalProblem = `scope-proposal.json (${p.version}) is not bound to ${q.id}: the question does not name its version`
         } catch (e) { x.proposalProblem = `scope-proposal.json cannot be read: ${(e as Error).message}` }
       }
@@ -365,44 +377,23 @@ export async function publisherQuestions(ctx: CatalogContext): Promise<Publisher
   return out
 }
 
-// The answer's text (one question.answer): words for people and a block the publisher reads. Refuses a changed proposal.
-export async function scopeAnswerText(space: Workspace, o: { workflow: string; run: string; question: string; version?: string; decline: string[]; text?: string; author: string }): Promise<{ text: string; duplicate: boolean }> {
-  const { readRun, readRunFile } = await import('./runs.ts')
+// fixes/stall p3: the Catalog page's answer as one operation: a structured choice on a bound question (completed with
+// the decider and authority under the run's lock, runs.ts scopeAnswerRoute), or words on an ordinary one.
+export async function catalogAnswerOp(space: Workspace, o: { workflow: string; run: string; question: string; mode?: string; version?: string; digest?: string; event?: number; approve?: unknown; decline?: unknown; text?: string; author: string }): Promise<{ op: Record<string, unknown> }> {
+  const { readRun } = await import('./runs.ts')
   const ref = { workflow: o.workflow, run: o.run }
   const rec = (await readRun(space, ref)).record
   if (!rec) throw new RequestError(404, `no run ${o.workflow}/${o.run}`)
   const q = rec.questions[o.question]
   if (!q) throw new RequestError(404, `${o.workflow}/${o.run} has no question ${o.question}`)
-  if (q.answers.length || q.takenUp) {
-    // A retry of the same answer (the page lost the reply) is that answer, not a second one.
-    const last = q.answers.at(-1)?.text ?? ''
-    const block = /```agdev-scope-answer\n(.*)\n```/.exec(last)?.[1]
-    try { const b = block ? JSON.parse(block) as { version?: string; decline?: string[] } : null; if (b && b.version === o.version && JSON.stringify([...(b.decline ?? [])].sort()) === JSON.stringify([...o.decline].sort())) return { text: last, duplicate: true } } catch { /* not ours */ }
-    throw new RequestError(409, `${o.question} of ${o.workflow}/${o.run} is answered already: read the run`, { code: 'answered' })
+  if (q.withdrawn) throw new RequestError(409, `${o.question} was withdrawn by ${q.withdrawn.by}: ${q.withdrawn.reason}`, { code: q.scope ? 'scope-question-retired' : 'withdrawn' })
+  if (q.scope || o.mode !== undefined) {
+    if (o.text?.trim()) throw new RequestError(400, 'a scope choice takes no words: WFE renders the answer from the decision', { code: 'scope-answer-invalid' })
+    const scope = { mode: o.mode, version: o.version, digest: o.digest, event: o.event, ...(o.approve !== undefined ? { approve: o.approve } : {}), ...(o.decline !== undefined ? { decline: o.decline } : {}) }
+    // The receipt names the choice: the page's retry is that decision; another choice meets the one that stands (scope-answered, with the winner).
+    const which = createHash('sha256').update(JSON.stringify([o.mode, o.digest, Array.isArray(o.approve) ? [...o.approve].map(String).sort() : null, Array.isArray(o.decline) ? [...o.decline].map(String).sort() : null])).digest('hex').slice(0, 12)
+    return { op: { op: 'question.answer', question: o.question, text: '', from: o.author, scope, receipt: `catalog-answer:${o.run}:${o.question}:${o.event ?? 0}:${which}` } }
   }
-  if (q.withdrawn) throw new RequestError(409, `${o.question} was withdrawn by ${q.withdrawn.by}: ${q.withdrawn.reason}`, { code: 'withdrawn' })
-  const run = `${space.reg.project ?? space.reg.id}/${o.workflow}/${o.run}`
-  if (o.version === undefined) {
-    // ensure_notification p2: a question bound to a proposal is answered with its versioned choice, never in words alone
-    const bound = await readRunFile(space, ref, 'scope-proposal.json').then(f => JSON.parse(f.text) as ScopeProposal & { question?: string }, () => null)
-    if (bound && proposalBinds(bound, q)) throw new RequestError(409, `${o.question} asks for a choice on scope proposal ${bound.version}: answer with that version's selection`, { code: 'scope-answer-required', version: bound.version })
-    if (!o.text?.trim()) throw new RequestError(400, 'an answer without the proposal needs your words')
-    return { text: `${o.text.trim()}\n\n(Answered on the Catalog page by ${o.author}.)`, duplicate: false }
-  }
-  let p: ScopeProposal
-  try { p = JSON.parse((await readRunFile(space, ref, 'scope-proposal.json')).text) as ScopeProposal } catch (e) { throw new RequestError(409, `the run's scope-proposal.json cannot be read (${(e as Error).message}): answer in words on the run`, { code: 'stale-proposal' }) }
-  if (!proposalBinds(p as ScopeProposal & { question?: string }, q)) throw new RequestError(409, `scope proposal ${p.version} is not bound to ${o.question} (the question does not name its version): answer in words on the run`, { code: 'stale-proposal' })
-  if (p.version !== o.version) throw new RequestError(409, `the proposal changed since the page read it (${o.version} → ${p.version}): read it again; nothing was answered`, { code: 'stale-proposal' })
-  const keys = new Set(p.items.map(i => i.key))
-  const unknown = o.decline.filter(k => !keys.has(k))
-  if (unknown.length) throw new RequestError(409, `not in proposal ${p.version}: ${unknown.join(', ')}; nothing was answered`, { code: 'stale-proposal' })
-  const decline = p.items.filter(i => o.decline.includes(i.key)), approve = p.items.filter(i => !o.decline.includes(i.key))
-  const label = (i: ScopeProposal['items'][number]) => p.repositories.length > 1 ? i.key : i.selection
-  return { duplicate: false, text: [
-    decline.length ? `${approve.length ? `Yes to ${approve.map(label).join(', ')}.` : 'Nothing of it.'} Declined: ${decline.map(label).join(', ')} — make each a [[local]] (because = "answer:${run}") in the same publication-edit, and leave it out of the selection.` : `Yes: everything in proposal ${p.version}.`,
-    approve.length ? `Stage with --scope-answer ${run}#${o.question} once the build's scope change is exactly the approved items${decline.length ? ' (the declined ones gone)' : ''}.` : 'Nothing widens: finish as No change, with the declined items written as [[local]].',
-    ...(o.text?.trim() ? ['', o.text.trim()] : []), '',
-    `(Answered on the Catalog page by ${o.author}, proposal ${p.version}.)`, '',
-    '```agdev-scope-answer', JSON.stringify({ version: p.version, approve: approve.map(i => i.key), decline: decline.map(i => i.key), by: o.author }), '```', '',
-  ].join('\n') }
+  if (!o.text?.trim()) throw new RequestError(400, 'an answer to an ordinary question needs your words')
+  return { op: { op: 'question.answer', question: o.question, text: `${o.text.trim()}\n\n(Answered on the Catalog page by ${o.author}.)`, from: o.author, ifOpen: true, receipt: `catalog-answer:${o.run}:${o.question}:words` } }
 }

@@ -27,12 +27,12 @@ import { hostOwes, reviewStateText, startedInstances, subjectLabel, type Cleanup
 export type { RoundView, SubjectView }
 import { reviewAssignment } from '../shared/assignment.ts'
 import { asThePerson, isAgentName, thePerson } from './person.ts'
-import { effectiveOf, isOpen, runKey, runUid, type BecauseRef, type RunRecord, type RunRef } from '../shared/run.ts'
+import { effectiveOf, isNative, isOpen, runKey, runUid, type BecauseRef, type RunRecord, type RunRef } from '../shared/run.ts'
 import { loadBoundary, assertWorkspaceAllowed } from './boundary.ts'
 import { holdsProject, loadRegistry, recordedWorkspace } from './registry.ts'
 import { checkSubject, readRun, resolveRef, runOp, type OpContext } from './runs.ts'
 import { runSpace } from './runspace.ts'
-import { Presenter, type PresentContext } from './present.ts'
+import { manualText, Presenter, type PresentContext } from './present.ts'
 import { RequestError, Workspace } from './workspace.ts'
 
 export const REVIEWER = 'wfe-review' // who records the host's facts
@@ -163,17 +163,34 @@ export class ReviewHost {
   // every subject is started. `wait: false` returns once the request is
   // recorded and leaves the host work running (the service answers the
   // click at once and the page follows the round's state).
-  async start(ws: Workspace, ref: RunRef, id: string, ctx: OpContext & { receipt?: string }, o: { wait?: boolean } = {}): Promise<{ record: RunRecord; round: ReviewRound; work: Promise<ReviewRound | null> }> {
+  // fixes/stall p7: `display`/`hours` — the PC and lifetime the person's Start review authorizes for the round's
+  // native subjects (shown beside the button); defaults from present.json native.
+  async start(ws: Workspace, ref: RunRef, id: string, ctx: OpContext & { receipt?: string }, o: { wait?: boolean; display?: string | null; hours?: number | null } = {}): Promise<{ record: RunRecord; round: ReviewRound; work: Promise<ReviewRound | null> }> {
     const rec = await this.record(ws, ref)
     const cur = rec.reviews?.[id]
     if (!cur) throw new RequestError(404, `run ${runKey(ref)} has no review round ${id}`, { code: 'review-unknown' })
     let record = rec
+    const native = await this.nativeChoice(cur, o)
     // A double click or a retry while it starts records nothing more.
-    if (cur.state !== 'starting') record = (await runOp(await runSpace(ws, ref), ref, { op: 'review.start', review: id, ...(ctx.receipt ? { receipt: ctx.receipt } : {}) } as never, ctx)).record
+    if (cur.state !== 'starting') record = (await runOp(await runSpace(ws, ref), ref, { op: 'review.start', review: id, ...(native ? { native } : {}), ...(ctx.receipt ? { receipt: ctx.receipt } : {}) } as never, ctx)).record
     const work = this.serve(ws, ref, id).catch(e => { console.error(`review ${runKey(ref)} ${id}: start: ${(e as Error).message}`); return null })
     if (o.wait !== false) await work
     const after = o.wait !== false ? await this.record(ws, ref) : record
     return { record: after, round: after.reviews![id], work }
+  }
+
+  // The display PC and lifetime for a round's native subjects: named by the person, or present.json's defaults.
+  async nativeChoice(round: ReviewRound, o: { display?: string | null; hours?: number | null }): Promise<{ worker: string; hours: number } | null> {
+    let any = false
+    for (const x of round.subjects) {
+      const orec = await this.record(await this.workspace(x.workspace), { workflow: x.workflow, run: x.run }).catch(() => null)
+      if (orec?.presentations?.[x.presentation] && isNative(orec.presentations[x.presentation])) any = true
+    }
+    if (!any) return null
+    const cfg = this.presenter.config().native
+    const worker = o.display ?? cfg.defaultHost
+    if (!worker) throw new RequestError(400, `${round.id} shows a native app: name the display PC (display), present.json native.defaultHost names none`, { code: 'native-host' })
+    return { worker, hours: o.hours ?? cfg.defaultHours }
   }
 
   // The host part of a start: one presentation start per subject through its
@@ -199,6 +216,19 @@ export class ReviewHost {
           // The review screen sends the person to the round's page (p17 trial A:
           // a reviewed page still said to answer in the child's request topic).
           const page = this.pageOf(ws.reg.id, ref, id)
+          if (isNative(p)) {
+            // fixes/stall p7: a native subject opens on the display PC this start authorized; available only once its
+            // viewer acknowledged the window there. The receipt is this start's: a retry reuses it, a new Start review
+            // is a new opening (a window the person closed is never reopened by itself).
+            const st = round0.starts.at(-1)!
+            const choice = st.native ?? await this.nativeChoice(round0, {})
+            const res = await pr.openNative(ows, oref, x.presentation, { by: st.by, worker: choice!.worker, hours: choice!.hours, review: round0.uid, receipt: `open:${round0.uid}:s${start}:n${x.n}`, because: `Start review ${start} of ${round0.uid} by ${st.by}` })
+            const row = await pr.waitNative(res.instance.id, (pr.config().native.readySeconds + 120) * 1000)
+            if (row.state !== 'serving') throw new Error(row.state === 'starting' ? `still opening on ${row.worker} (${row.start_dispatched ? `dispatched ${row.start_dispatched}` : 'not taken by the worker yet'}); Start review again to check` : `did not open on ${row.worker}: ${row.detail ?? row.state}`)
+            const mode = pr.use({ instance: row.id, review: round0.uid, workspace: x.workspace, workflow: x.workflow, run: x.run, presentation: x.presentation, subject: x.n }, res.reused)
+            found.push({ subject: x.n, status: 'available', instance: row.id, mode, detail: `${res.reused ? 'already open' : 'opened'} on ${row.worker} until ${row.expires}; the viewer acknowledged its window` })
+            continue
+          }
           const answer = { url: page, text: `the human review page (${round0.id})`, lead: 'Approve or request changes on' }
           let res = await pr.start(ows, oref, x.presentation, { by: REVIEWER, review: round0.uid, answer })
           for (let i = 0; res.state === 'starting' && i < 60; i++) { await sleep(500); res = await pr.start(ows, oref, x.presentation, { by: REVIEWER, review: round0.uid, answer }) }
@@ -291,7 +321,7 @@ export class ReviewHost {
             continue
           }
           const row = pr.row(x.instance!)
-          const res = row ? await pr.stopInstance(row) : { ok: true, detail: 'not known on this host: nothing serves it' }
+          const res = row ? await pr.stopInstance(row, { reason: `stopped: the cleanup of human review ${round.uid}` }) : { ok: true, detail: 'not known on this host: nothing serves it' }
           if (res.ok) {
             pr.release(round.uid, x.instance!)
             // The owning run's own record says it stopped (its lifecycle fact).
@@ -365,14 +395,27 @@ export class ReviewHost {
         const s = r.serving.find(y => y.subject === x.n)
         let url: string | null = null, local = true, live = false, newer: string[] = []
         const usedBy = s?.instance ? pr.usersOf(s.instance, r.uid).map(u => u.review) : []
-        if (s?.instance) { const a = await pr.address(s.instance).catch(() => null); if (a) { url = a.live ? a.url : null; local = a.local; live = a.live } }
+        let native: SubjectView['native'] = null
+        const nrow = s?.instance ? pr.row(s.instance) : undefined
+        let pz: import('../shared/run.ts').Presentation | undefined, orec0: RunRecord | undefined
+        try { orec0 = await this.record(await this.workspace(x.workspace), { workflow: x.workflow, run: x.run }); pz = orec0.presentations?.[x.presentation] } catch { /* shown as recorded */ }
+        if (nrow?.kind === 'native') {
+          const nv = pr.nativeView(nrow)
+          live = nrow.state === 'serving' && nv.evidence.fresh && nv.evidence.ready && nv.evidence.state !== 'ended'
+          local = false
+          native = { worker: nv.worker, state: nv.state, expires: nv.expires, closer: nv.closer, requestedBy: nv.requestedBy, ready: nv.ready, stop: nv.stop, closure: nv.closure, evidence: nv.evidence, manual: pz && orec0 ? manualText(orec0, pz) : '' }
+        } else if (pz && orec0 && isNative(pz)) {
+          // fixes/stall p7: native, not opened by this round yet (the page offers the display PC and lifetime).
+          local = false
+          native = { worker: '', state: 'not-opened', expires: null, closer: null, requestedBy: null, ready: null, stop: null, closure: null, evidence: { state: null, ready: false, workerAgeSeconds: null, fresh: false, why: null }, manual: manualText(orec0, pz) }
+        } else if (s?.instance) { const a = await pr.address(s.instance).catch(() => null); if (a) { url = a.live ? a.url : null; local = a.local; live = a.live } }
         try {
           const orec = await this.record(await this.workspace(x.workspace), { workflow: x.workflow, run: x.run })
           newer = Object.values(orec.presentations ?? {}).filter(p => Number(p.id.slice(1)) > Number(x.presentation.slice(1))).map(p => `${p.id} "${p.title}"`)
         } catch { /* shown as it was recorded */ }
         const last = r.cleanup?.results.filter(c => c.instance === s?.instance).at(-1)
         const after = last?.status === 'stopped' ? 'stopped' : last?.status === 'kept' ? 'kept' : last?.status === 'left' ? 'handed' : null
-        subjectsNow.push({ ...x, status: !s ? 'not-started' : after ?? s.status, owner: after === 'kept' || after === 'handed' ? last!.owner ?? null : null, url, local, live, instance: s?.instance ?? null, mode: s?.mode ?? null, detail: s?.detail ?? '', newer, usedBy })
+        subjectsNow.push({ ...x, native, status: !s ? 'not-started' : after ?? (native?.closure && native.state !== 'stopping' && s.status === 'available' ? 'closed' : s.status), owner: after === 'kept' || after === 'handed' ? last!.owner ?? null : null, url, local, live, instance: s?.instance ?? null, mode: s?.mode ?? null, detail: s?.detail ?? '', newer, usedBy })
       }
       out.push({ ...r, text: reviewStateText(r), subjectsNow, workspace: ws.reg.id, workflow: rec.workflow, runId: rec.run, page: this.pageOf(ws.reg.id, ref, r.id) })
     }

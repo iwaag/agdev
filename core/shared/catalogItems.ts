@@ -24,7 +24,7 @@ export interface CatalogItem {
   by: string | null
   at: string | null
   fact?: boolean              // information only (a changed public list): never a request
-  question?: { id: string; uid: string; workspace: string; workflow: string; run: string; version: string | null } // publisher: the run question that owns it
+  question?: { id: string; uid: string; workspace: string; workflow: string; run: string; version: string | null; digest?: string; event?: number } // publisher: the run question that owns it (fixes/stall p3: its binding's digest and event)
 }
 export interface CatalogReaderStatus { state: 'ok' | 'failed' | 'unconfigured'; error: string | null; items: number }
 export interface CatalogItemsView { at: string; head: string | null; items: CatalogItem[]; readers: Record<CatalogReader, CatalogReaderStatus> }

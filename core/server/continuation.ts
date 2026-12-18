@@ -63,7 +63,13 @@ export function stateLines(r: RunRecord): string[] {
   out.push(`Nodes: ${done} completed; ready: ${ex.ready.join(', ') || '(none)'}; running: ${ex.active.join(', ') || '(none)'}${ex.failed.length ? `; failed: ${ex.failed.join(', ')}` : ''}${ex.blocked.length ? `; blocked: ${ex.blocked.join(', ')}` : ''}.`)
   for (const w of ex.waiting) {
     const n = r.nodes[w.node]
-    out.push(`Waiting: ${w.node} — ${'question' in w.on ? `question ${w.on.question}` : 'external' in w.on ? `external ${w.on.external}` : 'review' in w.on ? `human review ${w.on.review}` : `delegation ${w.on.delegation}`}; next move: ${holderOf(r, w.node)}${n?.wait?.reason && !('question' in w.on) ? ` (${one(n.wait.reason, 120)})` : ''}.`)
+    out.push(`Waiting: ${w.node} — ${'question' in w.on ? `question ${w.on.question}` : 'external' in w.on ? `external ${w.on.external}` : 'review' in w.on ? `human review ${w.on.review}` : 'transfer' in w.on ? `transfer ${w.on.transfer}` : `delegation ${w.on.delegation}`}; next move: ${holderOf(r, w.node)}${n?.wait?.reason && !('question' in w.on) ? ` (${one(n.wait.reason, 120)})` : ''}.`)
+  }
+  // fixes/stall p5: durable managed processes not yet collected (docs/workers.md *Managed processes*).
+  for (const p of Object.values(r.processes ?? {}).filter(x => !x.takenUp)) {
+    out.push(p.result
+      ? `Managed process ${p.id} (${p.name}, node ${p.node}, on ${p.worker}) ended: ${p.result.work}${p.result.detail ? ` — ${one(p.result.detail, 120)}` : ''}; ${p.result.outputs.length}${p.result.count ? ` of ${p.result.count}` : ''} output file(s)${p.result.missing.length ? `, missing: ${p.result.missing.join(', ')}` : ''}; cleanup ${p.result.cleanup}. Collect it: agdev core process take-up ${p.id} (then agdev core process collect ${p.id} --into <dir>).`
+      : `Managed process ${p.id} (${p.name}, node ${p.node}, on ${p.worker}) is ${p.state}${p.stop ? ` (stop requested by ${p.stop.by}: ${one(p.stop.reason, 80)})` : ''}, deadline ${p.deadline}; agdev core process status ${p.id} | wait ${p.id}.`)
   }
   const pres = Object.values(r.presentations ?? {}).filter(p => p.state !== 'stopped')
   if (pres.length) out.push(`Presentations not stopped: ${pres.map(p => `${p.id} (${p.state}, from ${p.node}${Object.values(r.questions).filter(q => q.presentation?.id === p.id).map(q => `, asked in ${q.id}`).join('')})`).join('; ')}.`)
@@ -137,8 +143,8 @@ export function newStepLines(r: RunRecord, briefed: Set<string>): string[] {
 
 // `agdev core run state`: the compact current state, the pending input in full and,
 // with `since`, the entries recorded after that seq. Never the whole record.
-export function describeState(r: RunRecord, since?: number): string {
-  const lines = [`Run ${runKey(r)}`, ...stateLines(r), ...pendingAnswerLines(r), ...instructionBrief(r), ...delegationBrief(r)]
+export function describeState(r: RunRecord, since?: number, o: { deliveries?: Parameters<typeof delegationBrief>[2] extends infer X ? X extends { deliveries?: infer D } ? D : never : never } = {}): string {
+  const lines = [`Run ${runKey(r)}`, ...stateLines(r), ...pendingAnswerLines(r), ...instructionBrief(r), ...delegationBrief(r, {}, { deliveries: o.deliveries })]
   if (since !== undefined) {
     const { lines: ch, count } = changeLines(r, since, [], 200)
     lines.push('', count ? `Recorded after seq ${since} (${count}):` : `Nothing recorded after seq ${since}.`, ...ch)

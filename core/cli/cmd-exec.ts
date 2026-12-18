@@ -6,6 +6,18 @@ import { setJson,forgetExec,UsageError,Refused,opt,areaDir,giteaOf,workspace,out
 import type { CommandDef,Parsed } from './common.ts'
 
 
+// fixes/stall p7: the native openings due for a display worker (its heartbeat answer); none when the area has no present store.
+export async function nativeDue(area: string, x: { ctx: { registryFile: string } }, worker: string, facts: unknown): Promise<{ starts: unknown[]; stops: unknown[] }> {
+  const { Presenter } = await import('../server/present.ts')
+  let pr: InstanceType<typeof Presenter> | null = null
+  try {
+    pr = new Presenter({ registryFile: x.ctx.registryFile, area })
+    const d = await pr.nativeDue(worker, facts as never)
+    for (const n of d.notes) console.error(`native presentations: ${n}`)
+    return { starts: d.starts, stops: d.stops }
+  } catch (e) { console.error(`native presentations: ${(e as Error).message}`); return { starts: [], stops: [] } } finally { pr?.close() }
+}
+
 // The executor's interface to this host's execution management. Every
 // subcommand prints JSON; the rules are in server/exec.ts and shared/run.ts.
 async function cmdExec(p: Parsed): Promise<number> {
@@ -40,11 +52,40 @@ async function cmdExec(p: Parsed): Promise<number> {
         if (!arg || (!p.flags.has('delivered') && !p.flags.has('undelivered'))) throw new UsageError('context <attempt> --delivered | --undelivered [--detail <text>]')
         out('', { ok: true, ...await x.contextDelivery(arg, { delivered: p.flags.has('delivered'), detail: opt(p, 'detail') }, worker()) }); return 0
       }
+      // fixes/stall p5: the executor's report of its durable managed processes (the local worker's; a remote one posts it).
+      case 'process-sync': {
+        const r = opt(p, 'report-json')
+        if (!r) throw new UsageError('process-sync --report-json <{instances, results}>')
+        const b = JSON.parse(r) as { instances?: never[]; results?: never[]; repairs?: never[]; refusals?: never[] }
+        out('', await x.processSync(worker(), { instances: b.instances ?? [], results: b.results ?? [], repairs: b.repairs ?? [], refusals: b.refusals ?? [] })); return 0
+      }
       case 'stops': out('', x.stopsDue(worker()).map(a => ({ id: a.id, pid: a.pid, run: `${a.workflow}/${a.run}`, workspace: a.workspace, requested: a.stop_requested }))); return 0
       case 'heartbeat': {
         // --facts-json (improve_wfrun p4): the host's measured load, kept with the heartbeat.
         const facts = opt(p, 'facts-json')
-        x.heartbeat(worker(), num('pid'), opt(p, 'detail') ?? '', facts ? { facts: JSON.parse(facts) as import('../server/exec.ts').WorkerFacts } : undefined); out('', { ok: true }); return 0
+        x.heartbeat(worker(), num('pid'), opt(p, 'detail') ?? '', facts ? { facts: JSON.parse(facts) as import('../server/exec.ts').WorkerFacts } : undefined)
+        // fixes/stall p6: the answer carries the guarded cleanup repairs this worker is asked to carry out.
+        // fixes/stall p7: and the native review windows it is asked to open or stop (after applying what it reported).
+        out('', { ok: true, cleanups: x.cleanupsDue(worker()), presentations: await nativeDue(areaDir(p), x, worker(), facts ? JSON.parse(facts) : undefined) }); return 0
+      }
+      // fixes/stall p7: the frozen bundle of a native opening dispatched to this (local) worker, copied into --dest.
+      case 'present-bundle': {
+        const receipt = opt(p, 'receipt'), dest = opt(p, 'dest')
+        if (!receipt || !dest) throw new UsageError('present-bundle --receipt <opening> --dest <dir>')
+        const { Presenter } = await import('../server/present.ts')
+        const { copyFile, mkdir, chmod } = await import('node:fs/promises')
+        const { dirname } = await import('node:path')
+        const pr = new Presenter({ registryFile: x.ctx.registryFile, area: areaDir(p) })
+        try {
+          const b = await pr.bundleFor(worker(), receipt)
+          for (const f of b.files) {
+            await mkdir(dirname(join(dest, f.path)), { recursive: true })
+            await copyFile(join(b.dir, f.path), join(dest, f.path))
+            if (f.executable) await chmod(join(dest, f.path), 0o755)
+          }
+          out('', { ok: true, files: b.files.length })
+        } finally { pr.close() }
+        return 0
       }
       case 'reconcile': {
         if (x.isRemote(worker())) throw new UsageError(`reconcile runs on the coordinator for its local worker; ${worker()} reconciles its own attempts through its wfe`)
@@ -129,6 +170,8 @@ async function cmdExec(p: Parsed): Promise<number> {
       }
       // Execution nodes (p7): every worker's state, what it holds and what waits for it.
       case 'workers': out('', { workers: x.workersState() }); return 0
+      // fixes/stall p4: every worker's last Godot inventory (read-only).
+      case 'processes': { const { processesView } = await import('./processes.ts'); out('', processesView(x.workersState() as never, arg ?? opt(p, 'worker'), x.cleanupRepairs())); return 0 }
       case 'gate': {
         if (!arg || p.flags.has('close') === p.flags.has('open')) throw new UsageError('gate <worker> --close|--open [--reason <text>] [--by <name>]')
         const { thePerson } = await import('../server/person.ts')
@@ -217,6 +260,13 @@ publish <checkpoint id>           retry a publication; finished steps are kept
 status [<run>]                    the executor and the workers, or one run's
                                   attempts, jobs and checkpoints
 workers                           every worker: last contact, slot, queue, offer
+processes [<worker>]              every worker's Godot processes as its last
+                                  heartbeat saw them (fixes/stall p4): attempt
+                                  (verified child of a held attempt), service,
+                                  possible (in a run copy, no live owner),
+                                  external; a host without a fresh inventory is
+                                  "unavailable", not empty. Read-only: never a
+                                  reason to stop a process
 gate <worker> --close|--open [--reason <text>] [--by <name>]
                                   a remote worker accepts new runs or not
                                   (worker_gate p1, docs/workers.md "Accepting

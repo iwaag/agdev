@@ -674,7 +674,7 @@ export class PeerStore {
     const caps = this.capabilitiesOf(peer.instance).capabilities
     const notes: string[] = []
     const want: { kind: OperationKind; n: number; body: Operation['body']; seq: number }[] = [
-      ...d.answers.map(a => ({ kind: 'answer' as const, n: a.n, seq: a.seq, body: { run: d.child!.uid, question: a.question, answer: a.n, text: a.text, from: a.from, by: a.by } })),
+      ...d.answers.map(a => ({ kind: 'answer' as const, n: a.n, seq: a.seq, body: { run: d.child!.uid, question: a.question, answer: a.n, text: a.text, from: a.from, by: a.by, ...(a.scope ? { scope: a.scope } : {}) } })),
       ...d.instructions.map(i => ({ kind: 'instruction' as const, n: i.n, seq: i.seq, body: { run: d.child!.uid, instruction: i.n, text: i.text, from: i.from, by: i.by } })),
       ...(d.revisions ?? []).map(r => ({ kind: 'correction' as const, n: r.n, seq: r.seq, body: { run: d.child!.uid, revision: r.n, result: { seq: r.childSeq, manifest: r.manifest }, instruction: r.instruction, reason: r.reason, from: r.from, by: r.by } })),
     ].sort((x, y) => x.seq - y.seq)
@@ -869,7 +869,7 @@ export class PeerStore {
     const space = await runSpace(ws, ref)
     const child = (await readRun(space, ref)).record
     if (!child) throw new Error(`the run ${runKey(ref)} cannot be read after its creation`)
-    if (!child.cancelled && child.control.attempts === 0) exec.enqueue(ws.reg.id, ref, 'start', `peer:${e.request}`, `start: a request from ${peer.label} (agdev link ${e.request})`, exec.nodeOf(child))
+    if (!child.cancelled && child.control.attempts === 0) exec.enqueue(ws.reg.id, ref, 'start', `peer:${e.request}`, `start: a request from ${peer.label} (agdev link ${e.request})`, exec.nodeOf(child), exec.stampOf(child))
     const uid = uidOf(child)
     const url = this.viewOf(cfg, ws.reg.id, ref)
     const a = envelope('accepted', { id: `${e.request}:accepted`, from: cfg.self, to: peer.instance, request: e.request, body: { run: { uid, project: child.project, workflow: child.workflow, run: child.run, created: child.created, url }, capabilities: [...CAPABILITIES] } })
@@ -999,7 +999,7 @@ export class PeerStore {
     if (e.type === 'answer') {
       if (done) return receipt('refused', 'run-completed', `${child.project} ${runKey(ref)} is completed; an answer is not applied to a completed run`, null)
       try {
-        const r = at(child) ? { record: child } : await runOp(space, ref, { op: 'question.answer', question: e.body.question, text: e.body.text, from: e.body.from, delegation: { uid: ib.delegation, answer: e.body.answer }, receipt: rc } as never, ctx)
+        const r = at(child) ? { record: child } : await runOp(space, ref, { op: 'question.answer', question: e.body.question, text: e.body.text, from: e.body.from, delegation: { uid: ib.delegation, answer: e.body.answer }, receipt: rc, ...(e.body.scope ? { scope: e.body.scope } : {}) } as never, ctx)
         await exec.continue(ws, ref)
         return receipt('applied', null, `answer to ${e.body.question} recorded`, at(r.record)?.seq ?? null)
       } catch (err) { return refusal(err) }

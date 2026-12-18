@@ -103,6 +103,95 @@ def request_text(inc, f: wc.Finding, n: int, seen: str | None = None) -> str:
     return "\n".join(lines)
 
 
+def delivery_request_text(inc, f: wc.Finding, n: int) -> str:
+    """A delivery incident's request (fixes/stall p2): both runs, the blocking receipt, the item and the inspection
+    command; the repair is the one `inspect` allows, then stop."""
+    ev = f.evidence or {}
+    facts = ev.get("facts") or {}
+    j = facts.get("journal") or {}
+    seqs = ev.get("seqs") or {}
+    ws, ref, d, item = inc["workspace"], inc["ref"], ev.get("id"), ev.get("item")
+    qtext = f" (question {facts.get('question')}, event {facts.get('questionEvent')})" if facts.get("question") else ""
+    return "\n".join([
+        f"Delivery incident `{inc['id']}`{f' (assignment {n})' if n > 1 else ''}: a transfer between two runs stopped.",
+        "",
+        f"**Parent:** `{ref}` in workspace `{ws}` (uid `{ev.get('parent')}`), delegation `{d}` (`{ev.get('delegation')}`) to {ev.get('target')}.",
+        f"**Child:** `{ev.get('child')}`.",
+        f"**Item:** `{item}`{qtext}; blocking receipt `{facts.get('receipt')}`.",
+        f"**Observed:** {f.condition} ({f.kind}) — {f.fact}",
+        f"**First suspected:** {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(float(inc['first_suspected'])))}; records at parent seq {seqs.get('parent')}, child seq {seqs.get('child')}.",
+        f"- journal: {j.get('state')}, attempts {j.get('attempts')}, code {j.get('code')}, first blocked {j.get('firstBlocked')}, relay {j.get('relay')}",
+        f"- the child: {json.dumps(facts.get('application'))}, take-up {json.dumps(facts.get('takeUp'))}; the parent was told: {json.dumps(facts.get('outcome'))}",
+        *([f"- waiting behind it: {', '.join(ev.get('blocked') or [])}"] if ev.get("blocked") else []),
+        "",
+        "Read `agent/incidents.md` *Delivery incidents* before acting. Then:",
+        f"1. `agdev core delegate inspect {ref} {d} --item {item} --workspace {ws}` — the evidence now and the one repair it allows.",
+        f"2. If it allows one: `agdev core delegate repair {ref} {d} --workspace {ws} --item {item} --incident {inc['id']} --reason \"<what you checked>\" "
+        f"--child <child uid> --receipt <receipt> --parent-seq <n> --child-seq <n>` with the values `inspect` printed.",
+        "3. Stop. Complete `investigate` with the repair receipt and its outcome (or why nothing fits). Observer verifies from a later observation.",
+        "",
+        "You never answer for the parent or a person, write a corrected answer, run `delegate sync --retry`, lift a hold or resume a run, or publish anything.",
+    ])
+
+
+def transfer_request_text(inc, f: wc.Finding, n: int) -> str:
+    """A worker-transfer incident's request (agdev ch-0012 p4): the run, the transfer and its phase entry, the missing
+    effect, the clock, the inspection command; the one guarded repair inspection allows, once, then stop."""
+    ev = f.evidence or {}
+    st = ev.get("store") or {}
+    clk = ev.get("clock") or {}
+    ws, ref = inc["workspace"], inc["ref"]
+    cp = st.get("checkpoint") or {}
+    jobs = ", ".join(f"{j.get('id')} {j.get('state')} {j.get('receipt')}" for j in st.get("jobs") or []) or "none"
+    return "\n".join([
+        f"Worker-transfer incident `{inc['id']}`{f' (assignment {n})' if n > 1 else ''}: a move of a run's work to another worker stopped.",
+        "",
+        f"**Run:** `{ref}` in workspace `{ws}` (uid `{ev.get('run')}`).",
+        f"**Transfer:** `{ev.get('transfer')}` ({ev.get('id')}), phase {ev.get('phase')} since seq {(ev.get('entered') or {}).get('seq')} ({(ev.get('entered') or {}).get('at')}), generation {ev.get('generation')}, placement {ev.get('revision')}.",
+        f"**Missing effect:** {f.condition} — {f.fact}",
+        f"**Clock:** from {clk.get('start')} (grace {clk.get('grace')} s; phase age {clk.get('phaseAgeSeconds')} s). Expected proof: {ev.get('proof') or 'a later observation'}.",
+        f"- source checkpoint: {cp.get('id')} {cp.get('state')} ({cp.get('mode')}){' — ' + str(cp.get('error')) if cp.get('error') else ''}; index: {json.dumps(st.get('index'))}",
+        f"- decision: {json.dumps(st.get('decision'))}; jobs: {jobs}; destination attempt: {json.dumps(st.get('attempt'))}",
+        "",
+        "Read `agent/incidents.md` *Worker-transfer incidents* before acting. Then:",
+        f"1. `agdev core run transfer-inspect {ref} --workspace {ws}` — the evidence now and the one repair it allows (or why none).",
+        f"2. If it allows one: `agdev core run transfer-repair {ref} --workspace {ws} --incident {inc['id']} --effect <effect> --transfer <uid> --phase-seq <n> --generation <n> --revision <rev> --reason \"<what you checked>\"` "
+        "with the values `transfer-inspect` printed. Request it once.",
+        "3. Stop. Complete `investigate` with the repair receipt and its outcome (or why nothing fits). Observer verifies the effect from a later observation; the destination's take-up is followed apart.",
+        "",
+        "You never start the node yourself, assign or start the run by hand, approve or refuse for coordination, accept an unverified copy, retarget, "
+        "lift a person's hold, write an instruction to the run or create a new run. A hold left by the transfer's destination (`transfer-untaken`) is an ordinary recovery (`agdev core run recover`), not this repair.",
+    ])
+
+
+def cleanup_request_text(inc, f: wc.Finding, n: int) -> str:
+    """A cleanup incident's request (fixes/stall p6): the worker, the instance (handle, launch, revision), its owner,
+    what is due, the inspection command; the one guarded repair inspection allows, requested once, then stop."""
+    ev = f.evidence or {}
+    ow = ev.get("owner") or {}
+    insp = ev.get("inspection") or {}
+    w, h = ev.get("worker"), ev.get("handle")
+    return "\n".join([
+        f"Cleanup incident `{inc['id']}`{f' (assignment {n})' if n > 1 else ''}: a managed process was not cleaned up.",
+        "",
+        f"**Instance:** `{w}/{h}`, launch `{ev.get('launch')}`, revision {ev.get('revision')} ({ev.get('scope')}, {ev.get('state')}).",
+        f"**Owner run:** `{inc['ref']}` in workspace `{inc['workspace']}` (uid `{ev.get('runUid')}`), node {ow.get('node')}, attempt {ow.get('attempt')}.",
+        f"**Observed:** {f.condition} — {f.fact}",
+        f"- stop due: {json.dumps(ev.get('stop'))}; ownership in the scan: {json.dumps(ev.get('ownership'))}",
+        f"- work: {json.dumps(ev.get('work'))}; cleanup: {json.dumps(ev.get('cleanupNow'))}; repair so far: {json.dumps(ev.get('repair'))}",
+        f"- inspection {insp.get('at')} (generation {insp.get('generation')}), evidence {ev.get('evidence')}",
+        "",
+        "Read `agent/incidents.md` *Cleanup incidents* before acting. Then:",
+        f"1. `agdev core process inspect {w} {h}` — the evidence now, and the one repair it allows or what blocks it.",
+        f"2. If it allows one: `agdev core process repair {w} {h} --launch <launch> --expect-revision <revision> --incident {inc['id']} --reason \"<what you checked>\"` "
+        "with the values `inspect` printed. Request it once.",
+        "3. Stop. Complete `investigate` with the receipt and what the worker reported (or why nothing fits). Observer verifies from a later inspection of the same launch.",
+        "",
+        "You never kill a PID, send a signal, run a shell on the worker, stop another instance, lift a hold, restart a job, change a result or start the work again. "
+        "A protected durable job, a held run, a live attempt process and a service are respected: `inspect` says so and you stop there.",
+    ])
+
+
 def cause_lines(ev: dict) -> list[str]:
     """The hold's structured cause and the run's recent ends (project_migration p8 ex1)."""
     hold = ev.get("hold") or {}
@@ -232,7 +321,9 @@ class Recoverer:
                 "--subject", f"{inc['workspace']}:{inc['ref']}",
                 *(["--workspace", str(self.cfg["workspace"])] if self.cfg.get("workspace") else [])]
         try:
-            proc = subprocess.run(argv, input=request_text(inc, f, n, _seen(m, inc, f)), capture_output=True, text=True, timeout=180)
+            text = (delivery_request_text(inc, f, n) if inc["family"] == "delivery" else cleanup_request_text(inc, f, n) if inc["family"] == "cleanup"
+                    else transfer_request_text(inc, f, n) if inc["family"] == "transfer" else request_text(inc, f, n, _seen(m, inc, f)))
+            proc = subprocess.run(argv, input=text, capture_output=True, text=True, timeout=180)
             out = json.loads(proc.stdout or "{}") if proc.stdout.strip().startswith("{") else {}
             error = None if proc.returncode == 0 and out.get("ok") else (out.get("error") or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")[:400]
         except Exception as e:  # noqa: BLE001 - a WFE that cannot be reached leaves it pending
@@ -270,8 +361,8 @@ class Recoverer:
 
     def step(self, m, doc: dict, by_uid: dict[str, wc.Finding], executor: wc.Finding | None, now: float) -> None:
         for inc in m.store.open_incidents():
-            if not inc["recover"] or inc["state"] == "escalated":
-                continue
+            if not inc["recover"] or inc["state"] == "escalated" or inc["family"] in ("delivery", "cleanup", "transfer"):
+                continue  # fixes/stall p2/p6, ch-0012 p4: delivery, cleanup and transfer incidents are assigned by their own passes
             f = by_uid.get(inc["uid"])
             if f is None or f.key != inc["id"]:
                 continue  # verification decides

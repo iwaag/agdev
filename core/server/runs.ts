@@ -5,7 +5,7 @@
 // service both call it.
 import { currentProfile, timed } from './observeProfile.ts'
 import { createHash } from 'node:crypto'
-import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import type { FileProblem, RelatedRun, RunFile, RunResponse, RunSummary, SourceComparison } from '../shared/api.ts'
 import { approvalStates, canonicalJson, semanticDigest } from '../shared/canonical.ts'
@@ -18,7 +18,7 @@ import {
   type BundleEntry, type DefinitionRef, type DefinitionSource, type DocumentEvidence, type EntrustRef, type Executor, type OpInput, type RepoContext, type RunGraph,
   type EntryMeta, type EvidenceClaims, type RetroEvidence, type RunInput, type RunRecord, type RunRef, type RunState, type RunStorage,
 } from '../shared/run.ts'
-import { nextRunName, readiness, requestFrom, runLevel, validAssignment, validRunProfileName, runProfileConflict, type RunAssignment } from '../shared/run.ts'
+import { nextRunName, readiness, requestFrom, runLevel, validAssignment, validRunProfileName, runProfileConflict, placementConflict, placementOf, activeTransfer, lastClosedTransfer, transferProgress, transferNext, type RunAssignment } from '../shared/run.ts'
 import { reviewObligationDue, routineReview, validCycle } from '../shared/cycle.ts'
 import { installationSlug } from './version.ts'
 import { runStatus, type StatusFacts } from '../shared/status.ts'
@@ -26,13 +26,14 @@ import { citedFile, type SourceRef } from '../shared/intake.ts'
 import { isBraindumpId } from '../shared/catalog.ts'
 import { atomicWrite, inside, readTextOrNull, withinRoot } from './files.ts'
 import { SUMMARY_FILE, SUMMARY_SCHEMA, type RunRecordSummary } from '../shared/runSummary.ts'
-import { MANIFEST_KIND } from '../shared/review.ts'
+import { MANIFEST_KIND, NATIVE_MANIFEST_KIND } from '../shared/review.ts'
 import { refsIn } from '../shared/shares.ts'
 import { parseSnapshot, snapshotVocabulary, type CatalogContext, type CatalogSnapshot, type RunCatalog } from '../shared/nodeCatalog.ts'
 import { withLock } from './lock.ts'
 import { blobSizeAt, listAt, resolveRev, RevError, showAt, type DevdocsInfo, type DevdocsRev } from './devdocs.ts'
 import { RequestError, WORKFLOWS_DIR, type Workspace } from './workspace.ts'
 import { asThePerson, isAgentName, thePerson } from './person.ts'
+import { bindingOf, checkProposal, evidenceName, normalizeChoice, proposalDigest, renderScopeAnswer, sameChoice, ScopeChoiceError, type ScopeBinding, type ScopeChoiceInput, type ScopeDecisionRecord } from '../shared/scopeChoice.ts'
 import { allocating, copyByReceipt, copyDir, copiesRootOf, listCopies, prepareCopy, readCopy, runSpace, storageOf, treeSpace, usedRuns } from './runspace.ts'
 import { linkRecord } from './runrecord.ts'
 import type { AccessContext } from './access.ts'
@@ -389,7 +390,7 @@ export function nodeNames(bundle: Reading['bundle'], r: RunRecord): Record<strin
 // when the caller has them; the status then tells queued from owed.
 // `factsOf` (fixes/run-status-gaps, server/statusFacts.ts): what the
 // execution host knows of the run, when the caller has it.
-export function summaryOf(ref: RunRef, reading: Pick<Reading, 'record' | 'problem' | 'bundle'>, factsOf?: (rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery'>): RunSummary {
+export function summaryOf(ref: RunRef, reading: Pick<Reading, 'record' | 'problem' | 'bundle'>, factsOf?: (rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery' | 'deliveries'>): RunSummary {
   const base: RunSummary = { ref: runKey(ref), workflow: ref.workflow, run: ref.run, dir: runDir(ref) }
   const r = reading.record
   if (!r) return { ...base, problem: reading.problem }
@@ -434,7 +435,7 @@ export async function recordSummary(ws: Workspace, ref: RunRef): Promise<{ from:
   return t?.summary ? { from: 'tombstone', summary: t.summary } : null
 }
 
-export async function listRuns(ws: Workspace, workflow?: string, factsOf?: (ref: RunRef, rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery'>, only?: RunRef[]): Promise<RunSummary[]> {
+export async function listRuns(ws: Workspace, workflow?: string, factsOf?: (ref: RunRef, rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery' | 'deliveries'>, only?: RunRef[]): Promise<RunSummary[]> {
   const refs = only ?? await runRefs(ws, workflow)
   return Promise.all(refs.map(async ref => {
     try {
@@ -457,7 +458,7 @@ export async function listRuns(ws: Workspace, workflow?: string, factsOf?: (ref:
 // record. Each run's record is stat'ed where it may be (its copy's durable record,
 // its tree, the project checkout), the newest by modification time are read with
 // a margin, and those are ordered by their recorded last change.
-export async function listNewestRuns(ws: Workspace, limit = VIEW_RUNS, factsOf?: (ref: RunRef, rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery'>): Promise<{ runs: RunSummary[]; omitted: number }> {
+export async function listNewestRuns(ws: Workspace, limit = VIEW_RUNS, factsOf?: (ref: RunRef, rec: RunRecord) => Pick<StatusFacts, 'job' | 'recovery' | 'delivery' | 'deliveries'>): Promise<{ runs: RunSummary[]; omitted: number }> {
   const refs = await runRefs(ws)
   const root = ws.shared.root
   const mtimeOf = async (ref: RunRef) => {
@@ -569,6 +570,10 @@ export async function runResponse(ws: Workspace, ref: RunRef, opts: { rev?: stri
   return {
     workspace: ws.reg.id, ref: runKey(ref), dir: rel, rev: revInfo?.commit, revInfo,
     record, problem: reading.problem,
+    ...(record?.executor.host ? { placement: placementOf(record) } : {}),
+    // ch-0012 p3: the open transfer and who holds its next move (the record carries every transfer).
+    ...(record && activeTransfer(record) ? { transfer: { ...activeTransfer(record)!, next: transferNext(activeTransfer(record)!), progress: transferProgress(record, activeTransfer(record)!) } } : {}),
+    ...(record && !activeTransfer(record) && lastClosedTransfer(record) ? { lastTransfer: transferProgress(record, lastClosedTransfer(record)!) } : {}),
     bundle: Object.fromEntries(Object.entries(reading.bundle.entries).map(([id, e]) => [id, { file: e.file, workflow: e.workflow, problem: e.problem, text: e.text }])),
     ...(reading.bundle.revisions ? { revisions: reading.bundle.revisions.map(r => ({ revision: r.revision, file: r.file, workflow: r.workflow, text: r.text })) } : {}),
     // The current definitions are the project workspace's (p9).
@@ -860,6 +865,17 @@ export function sameRunProfile(rec: Pick<RunRecord, 'input' | 'workflow' | 'run'
   if (why) throw new RequestError(409, why, { code: 'run-profile-conflict' })
 }
 
+// ch-0012 p1: the worker a creation requires (the request's --node), or null when the defaults place it.
+export function requestedNode(o: Pick<CreateRunOptions, 'executor'>): string | null {
+  return 'host' in o.executor ? o.executor.node || null : null
+}
+// A run found again by its receipt is that request's only when it requires the same worker (absence included).
+export function samePlacement(rec: Pick<RunRecord, 'input' | 'executor' | 'workflow' | 'run'>, incoming: string | null, what: string): void {
+  const saved = rec.input.placement?.node ?? (rec.executor.placed === 'request' ? rec.executor.node ?? null : null)
+  const why = placementConflict(saved, incoming, `${what} (run ${rec.workflow}/${rec.run})`)
+  if (why) throw new RequestError(409, why, { code: 'placement-conflict' })
+}
+
 // situation_aware_workflow p1 (docs/cycles.md): the cycle context, checked and frozen with the request. It names the
 // manifest version the run is given, so a run with a cycle context carries that manifest.
 function withCycle(input: RunInput, c: import('../shared/cycle.ts').RunCycle | undefined) {
@@ -960,6 +976,7 @@ export async function createRunInCopy(ws: Workspace, o: CreateRunOptions & { rec
   const { copy, workspace: into } = await prepareCopy(ws, { project, workflow: src.root, name: o.name, receipt: o.receipt, copyless, runProfile }, env)
   const have = await readRun(into, copy.ref)
   if (have.record) sameRunProfile(have.record, runProfile, `request ${o.receipt}`)
+  if (have.record) samePlacement(have.record, requestedNode(o), `request ${o.receipt}`)
   if (have.record) return { ref: copy.ref, dir: runDir(copy.ref), record: have.record, files: [], existing: true }
   return createRunUnlocked(ws, { ...o, workflow: src.root, name: copy.ref.run, into, storage: copyless ? undefined : storageOf(copy.manifest!), bundle: src, method, definitionSource: await workspaceSource(ws, 'no published source is configured here (no Gitea)') })
 }
@@ -1006,6 +1023,7 @@ async function createPublished(ws: Workspace, project: string, o: CreateRunOptio
   const { copy, workspace: into } = await prepareCopy(ws, { project, workflow: src.root, name: o.name, receipt: o.receipt, published: { ctx: o.access!, source: pub.source }, copyless, runProfile: requestedRunProfile(o.input) }, env)
   const have = await readRun(into, copy.ref)
   if (have.record) sameRunProfile(have.record, requestedRunProfile(o.input), `request ${o.receipt}`)
+  if (have.record) samePlacement(have.record, requestedNode(o), `request ${o.receipt}`)
   if (have.record) return { ref: copy.ref, dir: runDir(copy.ref), record: have.record, files: [], existing: true }
   // Every repository the definition binds is in the copy.
   for (const b of Object.values(workflow.repositories)) {
@@ -1106,6 +1124,8 @@ function createRecord(project: string, ref: RunRef, input: RunInput, o: Pick<Cre
   const at = (o.now ?? new Date()).toISOString()
   // agdev_core_redesign p12: the run's own choice is attributed to the creating operation.
   if (input.runProfile) input = { ...input, runProfile: { name: input.runProfile.name, by: input.runProfile.by || o.by, at: input.runProfile.at || at, ...(input.runProfile.via ? { via: input.runProfile.via } : {}) } }
+  // ch-0012 p1: the request's required worker, frozen with its provenance (a delegation's child: its UID).
+  if (executor.placed === 'request' && executor.node) input = { ...input, placement: { node: executor.node, by: o.by || 'unknown', at, ...(input.entrustedBy?.kind === 'delegation' ? { via: input.entrustedBy.delegation } : {}) } }
   try {
     return operate(null, {
       op: 'run.create', project, workflow: ref.workflow, run: ref.run, input, executor, predecessor: o.predecessor ?? null,
@@ -1184,14 +1204,34 @@ export async function runOpLocked(ws: Workspace, ref: RunRef, input: OpInput & E
   const { record, graph, dir, bundle } = await usableRun(ws, ref)
   // doer p2: every executor entry carries its attempt's id, node.cancel included (new entries only:
   // run-008's cancels were written without one and replay as they were).
+  // fixes/ch0010 p2: a managed process is stopped by its own run's attempt or a person, never by another run's attempt
+  // (checked for new entries only: earlier stops replay as they were recorded).
+  if (input.op === 'process.stop' && input.operator) throw new RequestError(403, `managed process ${(input as { process?: string }).process} belongs to run ${runKey(ref)}; an attempt of ${input.operator.run} cannot stop it. It ends with its run, its node or its deadline, or by a stop from this run's attempt or a person. Nothing was recorded`, { code: 'process-authority' })
   if (input.op === 'node.cancel' && !input.attempt && !input.operator && record.control.attempt && ctx.by === record.executor.name) throw new RequestError(409, `attempt ${record.control.attempt.id} is executing this run; its cancel carries its id (WFE_ATTEMPT)`, { code: 'attempt-required' })
-  const prepared = await prepareOp(ws, ref, record, graph, input)
-  // ensure_notification p2: a question bound to a versioned scope proposal is answered only with that version's
-  // structured choice (the Catalog page's answer); a room reply, a CLI answer or a text box cannot settle it.
-  if (prepared.op.op === 'question.answer' && record.artifacts.some(a => a.path.endsWith('/scope-proposal.json'))) {
-    const { scopeAnswerGuard } = await import('./publicationFacts.ts')
-    await scopeAnswerGuard(ws, ref, record, (prepared.op as { question: string }).question, (prepared.op as { text: string }).text)
+  // fixes/stall p1: a delivered item retried under its receipt is resolved before today's checks (a scope proposal
+  // replaced, a question closed since): the same payload is the recorded entry; another payload is refused.
+  const seen = input.receipt ? record.history.find(h => h.receipt === input.receipt) : undefined
+  if (seen && DELIVERED_OPS.has(input.op)) {
+    // fixes/stall p3: a structured scope decision retried is the same choice on the same binding (WFE completed the
+    // recorded one: who decided, the rendered words); another choice under the receipt is refused.
+    const sq = seen.op === 'question.answer' && input.op === 'question.answer' && (seen as { scope?: ScopeDecisionRecord }).scope ? record.questions[(seen as { question: string }).question]?.scope : undefined
+    if (sq) {
+      const was = (seen as unknown as { scope: ScopeDecisionRecord }).scope
+      let same = false
+      try { const n = normalizeChoice(sq, (input as { scope?: ScopeChoiceInput }).scope ?? {}, 'the retry'); same = (input as { question: string }).question === (seen as { question: string }).question && sameChoice(was, { ...n, digest: sq.digest, event: sq.event }) } catch { same = false }
+      if (!same) throw new RequestError(409, `receipt ${input.receipt} already recorded another scope decision at seq ${seen.seq} (approve ${was.approve.length}, decline ${was.decline.length}); nothing was recorded`, { code: 'receipt-conflict', seq: seen.seq })
+      return { record, ref, duplicate: true }
+    }
+    if (seen.op !== input.op || stableItem(seen) !== stableItem(input)) throw new RequestError(409, `receipt ${input.receipt} already recorded ${seen.op} at seq ${seen.seq} with other content; nothing was recorded`, { code: 'receipt-conflict', seq: seen.seq })
+    return { record, ref, duplicate: true }
   }
+  const prepared = await prepareOp(ws, ref, record, graph, input)
+  // fixes/stall p3: a scope-bound question is settled by one structured decision, completed here with who decided
+  // and on what authority (from the route, never from the caller's words); a question asked before p3 whose binding
+  // is only the proposal file's inference cannot be settled: the publisher asks again with a bound proposal.
+  if (prepared.op.op === 'question.answer') await scopeAnswerRoute(ws, ref, record, prepared.op as never, ctx)
+  // The bound proposal's immutable copy, written with the question that binds it (content-addressed: never replaced).
+  if (prepared.evidence) await writeEvidence(dir, prepared.evidence)
   ctx = personBy(prepared.op, ctx, record)
   const next = applyOp(record, prepared, graph, ctx)
   if (next === record) return { record, ref, duplicate: true }
@@ -1209,6 +1249,95 @@ export async function runOpLocked(ws: Workspace, ref: RunRef, input: OpInput & E
   await writeRecord(dir, next)
   if (CONDITION_AFTER.has(op.op)) return { record: await evaluateConditions(ws, ref, dir).catch(() => null) ?? next, ref }
   return { record: next, ref }
+}
+
+// fixes/stall p1: what makes a delivered item the same item, whoever retries it: the words, whose they are, the
+// question and the delegation's identity; not when it was sent (`source.at`), who carried it or the recorded
+// spelling of a person (`givenAs`).
+const DELIVERED_OPS = new Set(['question.answer', 'instruction.receive', 'correction.receive', 'process.register', 'process.result', 'process.take-up', 'transfer.request', 'transfer.withdraw', 'transfer.publish', 'transfer.refuse', 'transfer.resolve']) // ch-0012 p3: a transfer's receipt is bound to its payload // fixes/stall p5: a launch's reservation, a worker's result, a collection
+function stableItem(x: unknown): string {
+  const o = { ...(x as Record<string, unknown>) }
+  const given = (o.givenAs ?? {}) as Record<string, string>
+  for (const k of ['seq', 'at', 'by', 'via', 'change', 'drops', 'givenAs', 'passed', 'attempt', 'operator', 'receipt']) delete o[k]
+  for (const [k, v] of Object.entries(given)) if (k in o) o[k] = v // compare as the caller spelled it
+  if (o.source && typeof o.source === 'object') { const { at: _at, ...rest } = o.source as Record<string, unknown>; o.source = rest }
+  if (typeof o.from === 'string') o.from = o.from.trim()
+  return canonicalJson(o)
+}
+
+// fixes/stall p3 (docs/external-publication.md *One bound choice*): the evidence file is written once; an existing
+// one must be the same proposal.
+async function writeEvidence(dir: string, ev: NonNullable<PreparedOp['evidence']>): Promise<void> {
+  const file = join(dir, ev.name)
+  const was = await readTextOrNull(file)
+  if (was !== null) {
+    let same = false
+    try { same = proposalDigest(JSON.parse(was)) === ev.digest } catch { same = false }
+    if (!same) throw new RequestError(409, `${ev.name} exists with other content; evidence is never replaced`, { code: 'scope-evidence-conflict' })
+    return
+  }
+  await atomicWrite(file, ev.text)
+}
+// The bound proposal's evidence as recorded (the question's own run, or the child's for a relayed binding).
+export async function scopeEvidence(ws: Workspace, ref: RunRef, b: ScopeBinding): Promise<{ proposal: import('../shared/scopeChoice.ts').ScopeProposalDoc } | { problem: string }> {
+  let raw: unknown
+  try { raw = JSON.parse((await readRunFile(ws, ref, b.evidence)).text) } catch (e) { return { problem: `${b.evidence} of ${runKey(ref)} cannot be read (${(e as Error).message.slice(0, 160)})` } }
+  try {
+    const p = checkProposal(raw, b.evidence)
+    if (p.digest !== b.digest) return { problem: `${b.evidence} is ${p.digest}, the question is bound to ${b.digest}` }
+    return { proposal: p }
+  } catch (e) { return { problem: (e as Error).message } }
+}
+// The route's part of a structured decision: who decided and on what authority, from the route.
+//   browser (Catalog, a run page): the installation's person          authority person
+//   cli or service without an attempt (the owner, Omni Agent)        authority operator
+//   a delegation's delivery (direct or over a peer link)               as the parent recorded and checked it
+//   an agent's attempt                                                 refused: a person's decision is relayed
+async function scopeAnswerRoute(ws: Workspace, ref: RunRef, record: RunRecord, op: Extract<OpInput, { op: 'question.answer' }> & EntryMeta, ctx: OpContext): Promise<void> {
+  const q = record.questions[op.question]
+  const by = ctx.by?.trim() || record.executor.name
+  if (!q) return
+  const where = `${op.question} of ${runKey(ref)}`
+  if (!q.scope) {
+    if (op.scope !== undefined) throw new RequestError(422, `${where} is not bound to a scope proposal; it takes an answer in words`, { code: 'shape' })
+    if (!record.artifacts.some(a => a.path.endsWith('/scope-proposal.json'))) return
+    const { boundProposal } = await import('./publicationFacts.ts')
+    const b = await boundProposal(ws, ref, record, op.question)
+    if (b.state !== 'none') throw new RequestError(409, `${where} asks about a scope proposal but was asked before fixes/stall p3: its binding cannot be proved. Nothing was recorded; the publisher withdraws it and asks again with --scope-proposal (agdev core run ask … --scope-proposal scope-proposal.json)`, { code: 'scope-binding-legacy' })
+    return
+  }
+  const choice = (op.scope ?? null) as (ScopeChoiceInput & Partial<ScopeDecisionRecord>) | null
+  if (!choice) throw new RequestError(409, `${where} asks for a choice on scope proposal ${q.scope.version}: words cannot approve or decline it. Nothing was recorded. Answer with a structured choice: agdev core run answer ${ref.workflow}/${ref.run} ${op.question} --scope approve-all|decline-all|select --version ${q.scope.version} --digest ${q.scope.digest} --event ${q.scope.event}, or on the Catalog page`, { code: 'scope-answer-required', version: q.scope.version, digest: q.scope.digest, event: q.scope.event, keys: q.scope.keys })
+  if (q.withdrawn) throw new RequestError(409, `${where} was withdrawn (${q.withdrawn.reason}); its proposal is retired`, { code: 'scope-question-retired' })
+  let n: ReturnType<typeof normalizeChoice>
+  try { n = normalizeChoice(q.scope, choice, where) } catch (e) { if (e instanceof ScopeChoiceError) throw new RequestError(409, `${e.message}. Nothing was recorded.`, { code: e.code, version: q.scope.version, digest: q.scope.digest, event: q.scope.event, keys: q.scope.keys, ...e.detail }); throw e }
+  const w = q.answers.at(-1)
+  if (w) {
+    const same = !!w.scope && sameChoice(w.scope, { ...n, digest: q.scope.digest, event: q.scope.event })
+    throw new RequestError(409, `${where} already has its scope decision (by ${w.scope?.decider ?? w.from} at ${w.at})${same ? ', the same as this one' : w.scope ? `: approve ${w.scope.approve.length}, decline ${w.scope.decline.length}` : ''}; one decision stands, nothing was added`, { code: 'scope-answered', same, version: q.scope.version, winner: { decider: w.scope?.decider ?? w.from, at: w.at, via: w.via, mode: w.scope?.mode ?? null } })
+  }
+  if (!q.scope.origin) {
+    const ev = await scopeEvidence(ws, ref, q.scope)
+    if ('problem' in ev) throw new RequestError(409, `${where} is bound to scope proposal ${q.scope.version} whose evidence is missing: ${ev.problem}. Nothing was recorded; the publisher asks again with a readable proposal`, { code: 'scope-evidence-unavailable' })
+  }
+  let decider: string, authority: ScopeDecisionRecord['authority'], transmitter: string
+  if (op.delegation) {
+    if (!choice.decider || !choice.authority || typeof choice.authority.kind !== 'string') throw new RequestError(409, `${where}: a delegated scope decision carries its decider and authority`, { code: 'scope-authority-insufficient' })
+    decider = choice.decider; authority = choice.authority; transmitter = choice.transmitter ?? by
+  } else if (op.attempt || op.operator) {
+    throw new RequestError(409, `${where}: an agent's attempt does not decide publication scope. Nothing was recorded; ${q.to} decides (the Catalog page, or agdev core run answer … --scope by the owner)`, { code: 'scope-authority-insufficient' })
+  } else if (ctx.via === 'browser') {
+    const who = asThePerson(by, [record.executor?.name, record.input?.requester])
+    decider = who.name ?? by; authority = { kind: 'person', ref: decider }; transmitter = `browser:${by}`
+  } else {
+    // Omni Agent acts at the owner's terminal with the owner's authority; a project's agent does not.
+    if (ctx.by && isAgentName(ctx.by, [record.executor?.name]) && !/^omni/i.test(ctx.by)) throw new RequestError(409, `${where}: ${ctx.by} is an agent; an agent does not decide publication scope`, { code: 'scope-authority-insufficient' })
+    decider = (op.from ?? '').trim() || by; authority = { kind: 'operator', ref: by }; transmitter = `${ctx.via ?? 'cli'}:${by}`
+  }
+  const rec: ScopeDecisionRecord = { ...n, version: q.scope.version, digest: q.scope.digest, event: q.scope.event, decider, authority, transmitter }
+  op.scope = rec
+  op.text = renderScopeAnswer(rec)
+  op.ifOpen = true
 }
 
 // situation_aware_workflow p1 (docs/cycles.md): after an entry that can make a review node reachable (a completion,
@@ -1294,7 +1423,7 @@ function personBy(op: OpInput & EntryMeta, ctx: OpContext, record: RunRecord): O
 // The file layer of one operation: what the reducer is given is checked on
 // disk here (documents, presentations, deliverables) and recorded as
 // evidence; the reducer checks the evidence, never the files.
-interface PreparedOp { op: OpInput & EntryMeta; docProblem?: string }
+interface PreparedOp { op: OpInput & EntryMeta; docProblem?: string; evidence?: { name: string; text: string; digest: string } }
 async function prepareOp(ws: Workspace, ref: RunRef, record: RunRecord, graph: RunGraph, input: OpInput & EntryMeta): Promise<PreparedOp> {
   const op = structuredClone(input) as OpInput & EntryMeta
   personFields(op, record)
@@ -1362,6 +1491,23 @@ async function prepareOp(ws: Workspace, ref: RunRef, record: RunRecord, graph: R
     }
     delete op.subjects
   }
+  // fixes/stall p3: the scope proposal a question asks about, checked and bound here (never the caller's binding).
+  let evidence: PreparedOp['evidence']
+  if (op.op === 'question.ask') {
+    delete op.scope
+    if (op.scopeProposal !== undefined) {
+      const name = String(op.scopeProposal)
+      if (!/^[A-Za-z0-9_.-]+\.json$/.test(name)) throw new RequestError(400, `--scope-proposal names a JSON file in the run folder (e.g. scope-proposal.json), not ${name}`)
+      let raw: unknown
+      try { raw = JSON.parse((await readRunFile(ws, ref, name)).text) } catch (e) { throw new RequestError(422, `the scope proposal ${name} of ${runKey(ref)} cannot be read: ${(e as Error).message.slice(0, 200)}`, { code: 'scope-evidence-unavailable' }) }
+      try {
+        const p = checkProposal(raw, name)
+        op.scope = bindingOf(p, 0)
+        evidence = { name: evidenceName(p.digest!), text: JSON.stringify(p, null, 2) + '\n', digest: p.digest! }
+      } catch (e) { if (e instanceof ScopeChoiceError) throw new RequestError(422, e.message, { code: e.code }); throw e }
+      delete op.scopeProposal
+    }
+  }
   // fix6: a correction returns one particular completion; the run may have
   // completed again since (a stale request is refused, not applied to the
   // newer result).
@@ -1403,7 +1549,7 @@ async function prepareOp(ws: Workspace, ref: RunRef, record: RunRecord, graph: R
       }
     }
   }
-  return { op, docProblem }
+  return { op, docProblem, evidence }
 }
 
 // The reducer's verdict on a prepared operation, as a request error.
@@ -1788,26 +1934,35 @@ export interface RegisterOptions {
   entry: string // the file to open, relative to source
   review: string // project-relative Markdown: what changed, how to use it, what to check
   title: string
+  // fixes/stall p7: a native program launched on a review PC (docs/presentations.md *Native presentations*).
+  // `launch` (relative to source; a macOS .app resolves to its Contents/MacOS binary) null or absent with `manual`:
+  // manual launch only.
+  native?: { platform: 'darwin' | 'linux' | 'windows'; launch?: string | null; args?: string[]; requires?: string[]; manual?: string }
 }
 const MAX_PRESENT_FILES = 2000
 const MAX_PRESENT_BYTES = 200 * 1024 * 1024
+// fixes/stall p7 step 1: a Godot 4.7 macOS export (universal) is 7 files and 163 MiB with one executable, no
+// symbolic link and no dot-file; a native bundle gets room for real games beside it.
+const MAX_NATIVE_FILES = 5000
+const MAX_NATIVE_BYTES = 2048 * 1024 * 1024
 const MAX_REVIEW = 64 * 1024
 
 // The files of a directory to present: regular files only, no symbolic
 // links, no dot-entries (.git, .DS_Store …), bounded in count and size.
-async function presentedFiles(dir: string): Promise<string[]> {
+async function presentedFiles(dir: string, native = false): Promise<string[]> {
   const out: string[] = []
   let total = 0
+  const MAX_PRESENT_FILES_ = native ? MAX_NATIVE_FILES : MAX_PRESENT_FILES, MAX_PRESENT_BYTES_ = native ? MAX_NATIVE_BYTES : MAX_PRESENT_BYTES
   const walk = async (rel: string) => {
     for (const e of (await readdir(join(dir, rel), { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       if (e.name.startsWith('.') || e.name === 'node_modules') continue
       const r = rel ? `${rel}/${e.name}` : e.name
-      if (e.isSymbolicLink()) throw new RequestError(422, `${r} is a symbolic link; a presentation holds copies of regular files only`, { code: 'presentation-source' })
+      if (e.isSymbolicLink()) throw new RequestError(422, `${r} is a symbolic link; a presentation holds copies of regular files only${native ? ' (a package that needs links: register it with --manual and launch instructions instead)' : ''}`, { code: 'presentation-source' })
       if (e.isDirectory()) { await walk(r); continue }
       if (!e.isFile()) continue
       total += (await stat(join(dir, r))).size
       out.push(r)
-      if (out.length > MAX_PRESENT_FILES || total > MAX_PRESENT_BYTES) throw new RequestError(422, `the source has more than ${MAX_PRESENT_FILES} files or ${MAX_PRESENT_BYTES} bytes; present a smaller bundle`, { code: 'presentation-source' })
+      if (out.length > MAX_PRESENT_FILES_ || total > MAX_PRESENT_BYTES_) throw new RequestError(422, `the source has more than ${MAX_PRESENT_FILES_} files or ${MAX_PRESENT_BYTES_} bytes; present a smaller bundle${native ? ' (or register it with --manual and launch instructions)' : ''}`, { code: 'presentation-source' })
     }
   }
   await walk('')
@@ -1835,9 +1990,30 @@ export async function registerPresentation(ws: Workspace, ref: RunRef, o: Regist
     const sl = await lstat(srcAbs).catch(() => null)
     if (!sl?.isDirectory()) throw new RequestError(422, `${source} is not a directory of the workspace`, { code: 'presentation-source' })
     if ((await realpath(srcAbs)).startsWith((await realpath(await inside(ws.root, runDir(ref)))) + sep)) throw new RequestError(422, 'the source is inside the run folder; present the result where it was made', { code: 'presentation-source' })
-    const names = await presentedFiles(srcAbs)
+    const names = await presentedFiles(srcAbs, !!o.native)
     const entry = normalizeRepoPath(o.entry)
     if (!entry || !names.includes(entry)) throw new RequestError(422, `the entry "${o.entry}" is not a file of ${source}`, { code: 'presentation-source' })
+    // fixes/stall p7: what a native presentation launches, checked against the files it freezes.
+    let native: NonNullable<Presentation['native']> | undefined
+    if (o.native) {
+      const nv = o.native
+      if (!['darwin', 'linux', 'windows'].includes(nv.platform)) throw new RequestError(400, '--platform is darwin, linux or windows', { code: 'presentation-native' })
+      let launch: string | null = null
+      if (nv.launch) {
+        let l = normalizeRepoPath(nv.launch)
+        if (l && /\.app$/.test(l)) {
+          // A macOS bundle: its own binary, run directly (open(1) would hand it to launchd, outside supervision).
+          const plist = await readFile(join(srcAbs, l, 'Contents', 'Info.plist'), 'utf8').catch(() => '')
+          const exe = /<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1]
+          if (!exe) throw new RequestError(422, `${l} has no Contents/Info.plist naming CFBundleExecutable`, { code: 'presentation-native' })
+          l = `${l}/Contents/MacOS/${exe}`
+        }
+        if (!l || !names.includes(l)) throw new RequestError(422, `the launch "${nv.launch}" is not a file of ${source}`, { code: 'presentation-native' })
+        if (!((await stat(join(srcAbs, l))).mode & 0o111)) throw new RequestError(422, `${l} is not executable (chmod +x, or export it again)`, { code: 'presentation-native' })
+        launch = `content/${l}`
+      } else if (!nv.manual?.trim()) throw new RequestError(400, 'a native presentation names its --launch, or --manual with how the person starts it', { code: 'presentation-native' })
+      native = { platform: nv.platform, launch, args: nv.args ?? [], requires: nv.requires ?? [], ready: 'viewer', ...(nv.manual?.trim() ? { manual: nv.manual.trim().slice(0, 2000) } : {}) }
+    }
     const reviewRel = normalizeRepoPath(o.review)
     if (!reviewRel || reviewRel === '.') throw new RequestError(400, `review "${o.review}" must be a project-relative file`)
     const reviewAbs = await inside(ws.root, reviewRel)
@@ -1851,21 +2027,28 @@ export async function registerPresentation(ws: Workspace, ref: RunRef, o: Regist
     await rm(folder, { recursive: true, force: true })
     await mkdir(join(folder, 'content'), { recursive: true })
     const files: { path: string; sha256: string; bytes: number }[] = []
+    const executables: string[] = []
     try {
       for (const n of names) {
         await mkdir(join(folder, 'content', n, '..'), { recursive: true })
         await copyFile(join(srcAbs, n), join(folder, 'content', n))
+        if (native) await chmod(join(folder, 'content', n), (await stat(join(srcAbs, n))).mode & 0o755)
         const bytes = await readFile(join(folder, 'content', n))
         files.push({ path: `content/${n}`, sha256: sha256(bytes), bytes: bytes.length })
+        if (native && ((await stat(join(folder, 'content', n))).mode & 0o111)) executables.push(`content/${n}`)
       }
       const review = await readFile(reviewAbs)
       await writeFile(join(folder, 'review.md'), review)
       files.push({ path: 'review.md', sha256: sha256(review), bytes: review.length })
       files.sort((a, b) => (a.path < b.path ? -1 : 1))
-      const body = { kind: MANIFEST_KIND, entry: `content/${entry}`, review: 'review.md', files }
+      // A web revision is computed exactly as before; a native one covers its launch and executable modes too.
+      executables.sort()
+      const body = native
+        ? { kind: NATIVE_MANIFEST_KIND, entry: `content/${entry}`, review: 'review.md', files, native, executables }
+        : { kind: MANIFEST_KIND, entry: `content/${entry}`, review: 'review.md', files }
       const revision = `sha256:${sha256(canonicalJson(body))}`
       await writeFile(join(folder, 'manifest.json'), `${JSON.stringify({ ...body, presentation: id, revision, source }, null, 2)}\n`)
-      const input = { op: 'presentation.register' as const, presentation: id, node: o.node, title: o.title, manifest: { revision, entry: body.entry, review: 'review.md', files: files.map(f => ({ ...f, path: `${folderRel}/${f.path}` })) }, ...(ctx.attempt ? { attempt: ctx.attempt } : {}), ...(ctx.receipt ? { receipt: ctx.receipt } : {}) }
+      const input = { op: 'presentation.register' as const, presentation: id, node: o.node, title: o.title, manifest: { revision, entry: body.entry, review: 'review.md', files: files.map(f => ({ ...f, path: `${folderRel}/${f.path}` })), ...(native ? { kind: 'native' as const, native, executables } : {}) }, ...(ctx.attempt ? { attempt: ctx.attempt } : {}), ...(ctx.receipt ? { receipt: ctx.receipt } : {}) }
       const r = await runOpLocked(ws, ref, input, ctx)
       return { record: r.record, presentation: r.record.presentations![id] }
     } catch (e) {

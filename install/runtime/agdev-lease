@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+"""agdev-lease: the leased identity's side of an attempt launch (fixes/ch0010 p3).
+
+Installed root-owned (``/usr/local/libexec/agdev/agdev-lease``) by agdev-lease-provision. The worker account may run
+it through sudo *only as a pool identity* (sudoers); it never runs as root and refuses to. It acts only inside the
+identity's own lease root (its home, ``<base>/<identity>``) and on the identity's own processes.
+
+    agdev-lease probe <path>…     uid, groups, and whether each path is readable / writable by this identity
+    agdev-lease sweep TERM|KILL   kill(-1, sig): every process of this identity (detached or not), nothing else
+    agdev-lease clean             empty the lease root (no link is followed)
+    agdev-lease exec              read one JSON header line from stdin, then act as the attempt's launch gate
+
+``exec`` header: {"cwd": <inside the lease root>, "argv": [...], "env": {name: value}}. The header's arrival is the
+gate's ``go`` (the worker writes it only after the lease and the attempt's binding are recorded). The environment is
+exactly the header's plus HOME/USER/LOGNAME/TMPDIR/SHELL of this identity: nothing is inherited from sudo or the
+worker. The harness runs as a child; the gate ignores SIGTERM/SIGINT/SIGHUP, waits, writes ``exit <n>`` /
+``signal <NAME>`` to ``<lease root>/.agdev/exit`` and ends the same way. The rest of stdin is the harness's input.
+"""
+import json
+import os
+import pwd
+import grp
+import shutil
+import signal
+import stat
+import sys
+
+UMASK = 0o027  # the worker's group (agdevw) may read the copy and the exit file; other identities nothing
+
+
+def fail(msg, code=2):
+    sys.stderr.write(f"agdev-lease: {msg}\n")
+    sys.exit(code)
+
+
+def me():
+    uid = os.getuid()
+    if uid == 0 or os.geteuid() == 0:
+        fail("refusing to run as root", 77)
+    pw = pwd.getpwuid(uid)
+    root = os.path.realpath(pw.pw_dir)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        fail(f"lease root {root} is not this identity's own folder", 77)
+    return pw, root
+
+
+def inside(root, path):
+    real = os.path.realpath(path)
+    return real == root or real.startswith(root + os.sep)
+
+
+def probe(pw, root, paths):
+    groups = sorted({grp.getgrgid(g).gr_name for g in os.getgroups() if _has(g)})
+    out = {"uid": os.getuid(), "euid": os.geteuid(), "user": pw.pw_name, "groups": groups, "root": root, "paths": {}}
+    for p in paths:
+        out["paths"][p] = {"read": os.access(p, os.R_OK), "write": os.access(p, os.W_OK)}
+    print(json.dumps(out))
+
+
+def _has(g):
+    try:
+        grp.getgrgid(g)
+        return True
+    except KeyError:
+        return False
+
+
+def sweep(sig):
+    if sig not in ("TERM", "KILL"):
+        fail("sweep TERM|KILL")
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # kill(-1) may include the sender on some systems
+        os.kill(-1, getattr(signal, "SIG" + sig))
+    except ProcessLookupError:
+        pass
+    print(json.dumps({"swept": sig}))
+
+
+def clean(root):
+    for name in os.listdir(root):
+        p = os.path.join(root, name)
+        if os.path.islink(p) or not os.path.isdir(p):
+            os.unlink(p)
+        else:
+            shutil.rmtree(p)
+    os.makedirs(os.path.join(root, "tmp"), mode=0o750, exist_ok=True)
+    print(json.dumps({"cleaned": True}))
+
+
+def read_header():
+    buf = b""
+    while not buf.endswith(b"\n"):
+        c = os.read(0, 1)
+        if not c:
+            sys.exit(75)  # the worker went away before go: nothing starts
+        buf += c
+        if len(buf) > 1 << 20:
+            fail("header too large")
+    return json.loads(buf)
+
+
+def gate(pw, root):
+    h = read_header()
+    argv, cwd, env = h.get("argv"), h.get("cwd") or root, h.get("env") or {}
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        fail("header: argv")
+    if not inside(root, cwd):
+        fail("header: cwd outside the lease root", 77)
+    if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+        fail("header: env")
+    env = {**env, "HOME": root, "USER": pw.pw_name, "LOGNAME": pw.pw_name, "TMPDIR": os.path.join(root, "tmp"), "SHELL": "/bin/sh"}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    os.makedirs(env["TMPDIR"], mode=0o750, exist_ok=True)
+    marks = os.path.join(root, ".agdev")
+    os.makedirs(marks, mode=0o750, exist_ok=True)
+    exit_file = os.path.join(marks, "exit")
+    os.umask(UMASK)
+    os.chdir(cwd)
+    pid = os.fork()
+    if pid == 0:
+        env["AGDEV_ATTEMPT_LEADER"] = str(os.getppid())
+        try:
+            os.execvpe(argv[0], argv, env)
+        except OSError as error:
+            sys.stderr.write(f"agdev-lease: {argv[0]}: {error}\n")
+            os._exit(127)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    st = os.waitpid(pid, 0)[1]
+    w = f"signal {signal.Signals(os.WTERMSIG(st)).name}" if os.WIFSIGNALED(st) else f"exit {os.WEXITSTATUS(st)}"
+    with open(exit_file + ".tmp", "w") as fh:
+        fh.write(w + "\n")
+    os.replace(exit_file + ".tmp", exit_file)
+    if os.WIFSIGNALED(st):
+        signal.signal(os.WTERMSIG(st), signal.SIG_DFL)
+        os.kill(os.getpid(), os.WTERMSIG(st))
+    sys.exit(os.WEXITSTATUS(st))
+
+
+def main():
+    pw, root = me()
+    args = sys.argv[1:]
+    if not args:
+        fail(__doc__.strip().splitlines()[0])
+    cmd, rest = args[0], args[1:]
+    if cmd == "probe":
+        probe(pw, root, rest)
+    elif cmd == "sweep" and len(rest) == 1:
+        sweep(rest[0])
+    elif cmd == "clean" and not rest:
+        clean(root)
+    elif cmd == "exec" and not rest:
+        gate(pw, root)
+    else:
+        fail(f"unknown command {' '.join(args)}")
+
+
+if __name__ == "__main__":
+    main()

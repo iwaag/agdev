@@ -140,19 +140,35 @@ async function cmdPresent(p: Parsed): Promise<number> {
   const need = (k: string) => { const v = opt(p, k); if (!v?.trim()) throw new UsageError(`--${k} is required`); return v }
   try {
     if (sub === 'reconcile') { const notes = await pr.reconcile(); out(notes.join('\n') || 'Every recorded instance is serving or stopped as recorded.', { ok: true, notes }); return 0 }
+    // fixes/stall p7: the display PCs native presentations may open on, and what each can do now; every open opening.
+    if (sub === 'hosts') {
+      const cfg = pr.config().native
+      const { workerFacts } = await import('../server/present.ts')
+      const { openExec } = await import('./common.ts')
+      const x = await openExec(p)
+      const names = Object.keys(x.workers().workers)
+      const hosts = names.map(w => { const d = pr.displayOf(w); const f = workerFacts(areaDir(p), w)?.facts as { display?: { session?: string | null; platform?: string } } | undefined; return { worker: w, allowed: cfg.hosts.includes(w), ok: d.ok, why: d.why || null, platform: d.platform, session: f?.display?.session ?? null } })
+      const open = pr.nativeRows({ open: true }).map(row => ({ run: `${row.workspace} ${row.workflow}/${row.run}`, presentation: row.presentation, ...pr.nativeView(row) }))
+      out([`Native openings: ${cfg.paused ? 'PAUSED' : 'on'}; hosts ${cfg.hosts.join(', ') || 'none'}; default ${cfg.defaultHost ?? 'none'}, ${cfg.defaultHours} h (max ${cfg.maxHours} h), readiness ${cfg.readySeconds} s`,
+        ...hosts.map(h => `  ${h.worker.padEnd(10)} ${h.allowed ? 'allowed ' : 'not allowed'} ${h.ok ? `display ok (${h.platform}, ${h.session})` : `no display: ${h.why}`}`),
+        ...(open.length ? ['Open:', ...open.map(o => `  ${o.run} ${o.presentation} ${o.instance} on ${o.worker}: ${o.state}${o.stop ? `, stop ${o.stop.dispatched ? 'delivered' : 'AWAITING DELIVERY'} (${o.stop.reason})` : ''}; until ${o.expires}; evidence ${o.evidence.state ?? 'none'}${o.evidence.why ? ` (${o.evidence.why})` : ''}`)] : [])].join('\n'), { ok: true, native: cfg, hosts, open })
+      return 0
+    }
     const ws = await workspace(p)
     const ref = async () => { if (!runArg) throw new UsageError(`${sub} <run> …`); return resolveRef(ws, runArg) }
     switch (sub) {
       case 'register': {
         const r = await ref()
-        if (!third) throw new UsageError('register <run> <node> --source <dir> --entry <file> --review <file.md> --title <text>')
+        if (!third) throw new UsageError('register <run> <node> --source <dir> --entry <file> --review <file.md> --title <text> [--native --platform darwin|linux|windows (--launch <file or .app> [--arg <a>]… | --manual <how>) [--requires <what>]…]')
         const attempt = opt(p, 'attempt') ?? process.env.WFE_ATTEMPT ?? undefined
         const { runSpace } = await import('../server/runspace.ts')
         const root = (await runSpace(ws, r)).root // the run's own copy (p9)
         const rel = (x: string) => { const a = resolve(x); const r2 = relative(root, a); return !r2.startsWith('..') && !isAbsolute(r2) && (isAbsolute(x) || relative(root, process.cwd()) !== '') ? (r2.split(sep).join('/') || '.') : x }
-        const res = await registerPresentation(ws, r, { node: third, source: rel(need('source')), entry: need('entry'), review: rel(need('review')), title: need('title') }, { by: opt(p, 'by'), via: 'cli', attempt, receipt: opt(p, 'receipt'), advice: p.flags.has('yes') ? { yes: true } : {} })
+        // fixes/stall p7: a native program (docs/presentations.md *Native presentations*).
+        const native = p.flags.has('native') ? { platform: need('platform') as 'darwin' | 'linux' | 'windows', launch: opt(p, 'launch') ?? null, args: p.opts.get('arg') ?? [], requires: p.opts.get('requires') ?? [], manual: opt(p, 'manual') } : undefined
+        const res = await registerPresentation(ws, r, { node: third, source: rel(need('source')), entry: need('entry'), review: rel(need('review')), title: need('title'), ...(native ? { native } : {}) }, { by: opt(p, 'by'), via: 'cli', attempt, receipt: opt(p, 'receipt'), advice: p.flags.has('yes') ? { yes: true } : {} })
         const pz = res.presentation
-        out(`${res.duplicate ? 'Already registered (same receipt): ' : 'Registered '}presentation ${pz.id} of ${r.workflow}/${r.run}: ${pz.files.length} files frozen in ${pz.folder}/ (revision ${pz.revision.slice(7, 19)}…).\nNext: agdev core present start ${r.workflow}/${r.run} ${pz.id}`, { ok: true, presentation: pz, duplicate: !!res.duplicate })
+        out(`${res.duplicate ? 'Already registered (same receipt): ' : 'Registered '}presentation ${pz.id} of ${r.workflow}/${r.run}${pz.native ? ` (native, ${pz.native.platform}${pz.native.launch ? `: ${pz.native.launch}` : ': manual launch only'})` : ''}: ${pz.files.length} files frozen in ${pz.folder}/ (revision ${pz.revision.slice(7, 19)}…).\nNext: ${pz.native ? `the person opens it in a human review (agdev core review prepare … --subject ${pz.id}); nothing is launched by registering it` : `agdev core present start ${r.workflow}/${r.run} ${pz.id}`}`, { ok: true, presentation: pz, duplicate: !!res.duplicate })
         return 0
       }
       case 'start': {
@@ -175,6 +191,44 @@ async function cmdPresent(p: Parsed): Promise<number> {
         out(res.length ? res.map(x => `${x.presentation}: ${x.ok ? 'stopped' : 'NOT VERIFIED'} — ${x.detail}`).join('\n') : last?.status === 'stopped' ? `${which} is already stopped (recorded by ${last.by} at ${last.at}: ${last.detail}); nothing to stop.` : 'Nothing of this run is served or open.', { ok: !bad.length, results: res })
         return bad.length ? 1 : 0
       }
+      // fixes/stall p7: open a native presentation on a display PC, for the person. From an attempt only on the person's
+      // current words (--because answer:<q>[:<i>] naming the PC and lifetime); never by registration or completion.
+      case 'open': {
+        const r = await ref()
+        if (!third) throw new UsageError('open <run> <presentation> --on <worker> --hours <n> [--closer <who>] [--because answer:<q>[:<i>]] [--wait <s>]')
+        const rec = (await readRun(ws, r)).record
+        if (!rec) throw new UsageError(`run ${r.workflow}/${r.run} cannot be read`)
+        const attempt = opt(p, 'attempt') ?? process.env.WFE_ATTEMPT
+        const b = opt(p, 'because')
+        let because: string | null = null
+        if (attempt) {
+          const m = b ? /^answer:([a-z0-9]+)(?::(\d+))?$/.exec(b) : null
+          const q = m ? rec.questions[m[1]] : undefined
+          const a = q ? (m![2] ? q.answers[Number(m![2]) - 1] : q.answers.at(-1)) : undefined
+          if (!a) throw new UsageError('an agent opens a window only on the person\'s current instruction: --because answer:<q>[:<i>] naming an answered question of this run that asked for it (which PC, how long)')
+          if (a.from === rec.executor?.name || a.by === rec.executor?.name) throw new UsageError(`answer ${b} is the agent's own; it must be the person's`)
+          because = `${b} from ${a.from} at ${a.at}: ${a.text.slice(0, 200)}`
+        } else if (b) because = b
+        const hours = opt(p, 'hours') !== undefined ? Number(opt(p, 'hours')) : null
+        const by = opt(p, 'by') ?? (attempt ? rec.executor?.name ?? 'agent' : (await import('../server/person.ts')).thePerson() ?? 'person')
+        const res = await pr.openNative(ws, r, third, { by, worker: opt(p, 'on') ?? null, hours, closer: opt(p, 'closer') ?? null, because, receipt: opt(p, 'receipt') ?? null })
+        const row = await pr.waitNative(res.instance.id, Number(opt(p, 'wait') ?? '150') * 1000)
+        const v = pr.nativeView(row)
+        out(`${res.reused ? 'Already open' : row.state === 'serving' ? 'Open' : row.state === 'starting' ? 'Opening' : 'Not opened'}: ${third} on ${v.worker} (${row.state}), until ${v.expires}; closes: ${v.closer}.${row.state === 'starting' ? ` ${v.startDispatched ? `Dispatched ${v.startDispatched}; waiting for the app's readiness.` : 'Not taken by the worker yet (its next heartbeat).'} Check: agdev core present status ${r.workflow}/${r.run}` : row.state === 'serving' ? `\nStop: agdev core present stop ${r.workflow}/${r.run} ${third}` : `\n${row.detail ?? ''}`}`, { ok: row.state === 'serving' || row.state === 'starting', instance: row.id, native: v })
+        return row.state === 'serving' || row.state === 'starting' ? 0 : 1
+      }
+      case 'manual': {
+        const r = await ref()
+        if (!third) throw new UsageError('manual <run> <presentation>')
+        const rec = (await readRun(ws, r)).record
+        const pz = rec?.presentations?.[third]
+        if (!rec || !pz?.native) throw new UsageError(`${third} is not a native presentation of ${r.workflow}/${r.run}`)
+        const { manualText } = await import('../server/present.ts')
+        const { runSpace } = await import('../server/runspace.ts')
+        const root = (await runSpace(ws, r)).root
+        out(`${manualText(rec, pz)}\nOn this host: ${root}/${pz.folder}/content/`, { ok: true, folder: `${root}/${pz.folder}/content`, native: pz.native })
+        return 0
+      }
       case 'keep': {
         const r = await ref()
         if (!third) throw new UsageError('keep <run> <presentation> --note <text> --owner <who>')
@@ -194,7 +248,8 @@ async function cmdPresent(p: Parsed): Promise<number> {
           if (!rec?.presentations) continue
           views.push({ ref: `${r.workflow}/${r.run}`, presentations: await pr.view(ws, rec) })
         }
-        out(views.length ? views.flatMap(v => [v.ref, ...v.presentations.map(x => `  ${x.id} ${x.state.padEnd(11)} ${x.title} — ${x.live ? `LIVE ${x.url}${x.local ? ' (this host)' : ''}` : x.observed ? `not live: ${x.observed.detail}${['available', 'stop-failed'].includes(x.state) ? ' (recover: agdev core present start or stop)' : ''}` : 'never served'}  revision ${x.revision.slice(7, 19)}…${x.reviews.length ? `\n      for human review ${x.reviews.map(u => `${u.review} (${u.mode} ${u.instance})`).join(', ')}` : ''}`)]).join('\n') : 'No presentations.', { ok: true, runs: views })
+        const nat = (x: import('../server/present.ts').PresentationView) => { const o = x.native!.opening; return o ? (o.closure && o.state === 'stopping' ? `ended on ${o.worker} (${o.closure.reason}: ${o.closure.detail}); cleanup NOT VERIFIED yet` : o.closure ? `closed on ${o.worker}: ${o.closure.reason} (${o.closure.detail})` : `${x.live ? 'OPEN' : o.state} on ${o.worker} until ${o.expires}, closes: ${o.closer}${o.stop ? `; stop ${o.stop.dispatched ? `delivered ${o.stop.dispatched}` : 'AWAITING DELIVERY'} (${o.stop.reason})` : ''}${o.evidence.why ? `; ${o.evidence.why}` : ''}`) : `never opened (native ${x.native!.platform}${x.native!.launch ? '' : ', manual launch only'}; agdev core present manual)` }
+        out(views.length ? views.flatMap(v => [v.ref, ...v.presentations.map(x => `  ${x.id} ${x.state.padEnd(11)} ${x.title} — ${x.kind === 'native' ? nat(x) : x.live ? `LIVE ${x.url}${x.local ? ' (this host)' : ''}` : x.observed ? `not live: ${x.observed.detail}${['available', 'stop-failed'].includes(x.state) ? ' (recover: agdev core present start or stop)' : ''}` : 'never served'}  revision ${x.revision.slice(7, 19)}…${x.reviews.length ? `\n      for human review ${x.reviews.map(u => `${u.review} (${u.mode} ${u.instance})`).join(', ')}` : ''}`)]).join('\n') : 'No presentations.', { ok: true, runs: views })
         return 0
       }
     }
@@ -661,6 +716,20 @@ stop <run> <p> | stop <run> --all stop the run's own instances and verify they a
 status [<run>]                    what each presentation's record says and what this host
                                   observes now; the review link only when it is live
 reconcile                         after a restart: mark instances whose process is gone
+register … --native --platform darwin|linux|windows (--launch <file|.app> [--arg a]… | --manual <how>) [--requires x]…
+                                  a desktop program (fixes/stall p7): frozen with its
+                                  executable modes and launch; nothing is launched by it.
+                                  The viewer writes $AGDEV_PRESENT_LAUNCH to
+                                  $AGDEV_PRESENT_READY once its window is drawn
+open <run> <p> --on <worker> --hours <n> [--closer <who>] [--because answer:<q>]
+                                  open a native presentation as a window on a display PC
+                                  (present.json native.hosts), available once the app
+                                  acknowledged its window; from an attempt only with the
+                                  person's answer asking for it. Stop: present stop
+manual <run> <p>                  how to launch a native presentation by hand (your own
+                                  process: WFE neither tracks nor stops it)
+hosts                             display PCs, whether each can open a window now, and
+                                  every open native window (stops awaiting delivery)
 keep <run> <p> --note <text> --owner <who> [--because answer:<q>[:<n>]]
                                   record that the person asked for it to stay
                                   available after the review (fix6): on whose words,

@@ -23,14 +23,17 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { join, posix } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_LANE, sessionPolicyOf, type Workflow } from '../shared/model.ts'
 import { attemptContext, renderContext, type AttemptContext } from '../shared/context.ts'
 import { contextErrors, resolveContext } from './context.ts'
 import { ContextStore } from './contextStore.ts'
+import { placementOf, type PlacementFacts } from '../shared/run.ts'
 import { configChanges, currentSession, definitionMeaningBrief, unverifiedReason, unverifiedSession, describeSteps, effectiveOf, holderOf, hostOf, openCorrections, owedInputs, pendingInstructions, receiptOf, runKey, sameConfig, sessionConfig, situation, type AttemptSession, type AttemptSettings, type BecauseRef, type RecoveryAgent, type RunRecord, type RunRef } from '../shared/run.ts'
-import { givenMoments, requestFrom, type EndKind } from '../shared/run.ts'
+import { givenMoments, relayLinks, requestFrom, type EndKind } from '../shared/run.ts'
+import { activeTransfer, runUid, transferNext, transferPhaseEntry, type Transfer } from '../shared/run.ts'
+import { canonicalJson } from '../shared/canonical.ts'
 import { cycleLine } from '../shared/cycle.ts'
 import { safeWorkerUpdate, type WorkerUpdate } from '../shared/workerUpdate.ts'
 import { authLostIn, loginContinued, loginIncident, logTail } from './endKind.ts'
@@ -48,7 +51,7 @@ import { readCopy, runSpace, treeSpace } from './runspace.ts'
 import { recordModeAt } from './runrecord.ts'
 import { atomicWrite } from './files.ts'
 import type { DefinitionCheck } from '../shared/run.ts'
-import { withLock } from './lock.ts'
+import { LockTimeout, withLock } from './lock.ts'
 import { catalogBrief } from '../shared/nodeCatalog.ts'
 import { codeVersion } from './version.ts'
 import { activityOf } from './activity.ts'
@@ -56,7 +59,7 @@ import { DelegateStore, assessDelegation } from './delegate.ts'
 import { ReviewHost } from './reviews.ts'
 import { hostOwes, owedContinuation, roundLine, roundOf, startedInstances, stillServing } from '../shared/humanReview.ts'
 import { assessmentLines } from '../shared/assessment.ts'
-import { delegationState, isOpenDelegation, owedAnswers, pendingEvents } from '../shared/delegation.ts'
+import { delegationState, isOpenDelegation, owedAnswers, pendingEvents, transferLines } from '../shared/delegation.ts'
 import { ensureIndexes, named, openStore, transaction } from './sqlite.ts'
 import { briefedSteps, changeLines, newStepLines, pendingAnswerLines, stateLines } from './continuation.ts'
 import { RequestError, Workspace } from './workspace.ts'
@@ -80,6 +83,10 @@ export const EXECUTOR = 'autolab'
 // lane, `lanes` the extra lane names it serves, `load` what its executor last
 // measured of its host (p4: evidence for warden's judgment, never a gate).
 export interface WorkerState { id: string; label: string; local: boolean; default: boolean; address: string | null; state: 'available' | 'unavailable' | 'unknown'; at: string | null; ageSeconds: number | null; pid: number | null; reported: string | null; detail: string
+  // fixes/stall p5: managed processes outstanding on the worker (durable ones from the store, attempt ones from its
+  // last heartbeat) with their declared resources; and whether it may run durable jobs (its self-test passed).
+  managed: { id: string; scope: string; name: string | null; state: string; workspace: string | null; workflow: string | null; run: string | null; node: string | null; deadline: string | null; resources: Record<string, unknown> | null; outcome: string | null; cleanup: string | null; reported: string | null }[]
+  durableJobs: boolean | null
   busy: { attempt: string; workspace: string; workflow: string; run: string; state: string; stopRequested: string | null } | null
   slots: { attempt: string; workspace: string; workflow: string; run: string; state: string; stopRequested: string | null; lane: string; decision: number | null }[]
   lanes: string[]
@@ -106,7 +113,17 @@ export interface HostOffer { profiles?: Record<string, string>; contract?: { nam
 // display) and the software it runs. Shown in briefs and views; not a gate.
 // `load` (improve_wfrun p4): what the executor measured when it reported.
 // `services` (fixes/project-services, docs/services.md): the project services the node holds, as its last pass left them.
-export interface WorkerFacts { label?: string; root?: string; address?: string; servicesRoot?: string; layout?: string; host?: Record<string, string>; software?: Record<string, string>; load?: WorkerLoad; release?: string | null; update?: WorkerUpdate | null; services?: import('../shared/services.ts').ServiceReport[]; agentLogin?: Record<string, AgentLoginCheck> }
+// `godot` (fixes/stall p4): the read-only Godot inventory of the host (agautolab/godotps.py; `agdev core exec processes`).
+export interface WorkerFacts { transfer?: string; label?: string; root?: string; address?: string; servicesRoot?: string; layout?: string; host?: Record<string, string>; software?: Record<string, string>; load?: WorkerLoad; release?: string | null; update?: WorkerUpdate | null; services?: import('../shared/services.ts').ServiceReport[]; agentLogin?: Record<string, AgentLoginCheck>; godot?: { at?: string; host?: string; status?: string; detail?: string; processes?: Record<string, unknown>[] }; managed?: ManagedFacts }
+// fixes/stall p5 (docs/workers.md *Managed processes*): what a worker reports of its managed processes — its
+// capabilities (the supervisor's self-test) and summaries of its instances (no command lines, paths or control data).
+export interface ManagedSummary { id: string; receipt?: string; scope: 'attempt' | 'durable'; name?: string | null; state: string; revision?: number; deadline?: string | null; created?: string | null; started?: string | null; ended?: string | null
+  resources?: Record<string, unknown> | null; outcome?: { work?: string; exit?: number | null; detail?: string } | null; cleanup?: { state?: string; detail?: string } | null; delivery?: { state?: string } | null; containment?: { kind?: string } | null
+  owner?: { workspace?: string | null; workflow?: string | null; run?: string | null; node?: string | null; attempt?: string | null; worker?: string | null; uid?: string | null }; launch?: string; progress?: string; outputs?: { count: number; missing: string[] } }
+export interface ManagedFacts { at?: string; status?: string; capabilities?: Record<string, unknown> | null; inspection?: import('./managed.ts').Inspection; instances?: ManagedSummary[] }
+export interface RepairReport { id: string; receipt: string; launch?: string; revision?: number; incident?: string; result?: string; action?: string; cleanup?: { state?: string; detail?: string; at?: string } | null; before?: number; after?: number; at?: string; generation?: number | null }
+export type CleanupRepairRow = import('./managed.ts').RepairRow & { tries: number }
+export interface ManagedDelivery extends ManagedSummary { result: { receipt: string; outcome: { work: string; exit?: number | null; detail?: string } | null; cleanup: { state?: string; detail?: string } | null; outputs: { files: { path: string; sha256: string; bytes: number }[]; missing: string[] } | null } }
 // failure_farming p3 (docs/workers.md *Agent login*): the executor's own check of an agent's login on its host
 // (`claude auth status`), with when it was made; it travels with the heartbeat.
 export interface AgentLoginCheck { ok: boolean; at: string; detail?: string }
@@ -233,6 +250,16 @@ export const attachedLines = (s: import('../shared/intake.ts').SourceRef | undef
 // the same list the scheduler queued from (owedInputs), so the attempt is
 // told exactly what it was continued for, node-less answers included.
 // Each input's full text is in the sections that follow.
+// ch-0012 p3: what a destination attempt is told of the transfer it continues (also in a fresh session).
+export function transferBrief(r: RunRecord): string[] {
+  const t = activeTransfer(r)
+  if (!t || (t.phase !== 'launched' && t.phase !== 'assigned')) return []
+  const pub = t.publication ? `${t.publication.state === 'accepted' ? `accepted as it is by ${t.publication.by} (${t.publication.note ?? ''})` : `verified (checkpoint ${t.publication.checkpoint ?? '—'}, ${t.publication.state})`}` : 'not verified'
+  return ['', `This attempt continues transfer ${t.id}: ${t.node} moved here (${t.to}) from ${t.from.worker ?? 'the default worker'} (attempt ${t.from.attempt}), asked ${t.at} by ${t.by}.`,
+    `- Why it moved: ${t.reason}`, `- Hand-off from the source (the remaining work): ${t.handoff}`, ...(t.inputs.length ? [`- What it names: ${t.inputs.join(', ')}`] : []),
+    `- The source's copy: ${pub}; this copy was materialized from it. Worker-local files the source did not commit are not here.`,
+    `Start ${t.node} first: agdev core run start ${runKey(r)} ${t.node} (that takes the transfer up), then continue from the hand-off and what the record and the copy already hold — do not redo recorded work. What else is owed (below) comes after. If this worker cannot do it either, record that (fail or ask); do not end silently.`]
+}
 export function owedBrief(r: RunRecord): string[] {
   const owed = owedInputs(r, { attempt: r.control.attempt?.id }).filter(x => x.kind !== 'start' && x.kind !== 'work' && x.kind !== 'node')
   if (!owed.length) return []
@@ -332,7 +359,7 @@ export function presentationBrief(r: RunRecord): string[] {
 // what is owed. A child created from a delegation is told who asked.
 // `assessed` (fix6): the assessment lines of each delegation's result that
 // is not taken up yet, from the file layer (ExecStore.assessedLines).
-export function delegationBrief(r: RunRecord, assessed: Record<string, string[]> = {}, o: { peerAnswers?: boolean } = {}): string[] {
+export function delegationBrief(r: RunRecord, assessed: Record<string, string[]> = {}, o: { peerAnswers?: boolean; deliveries?: Record<string, Record<string, { outcome: string; code: string | null; attempts: number | null; firstBlocked: string | null; nextRetry: string | null; blocker: string | null }>> } = {}): string[] {
   const out: string[] = []
   const ent = r.input.entrustedBy
   if (ent?.kind === 'delegation') {
@@ -354,7 +381,7 @@ export function delegationBrief(r: RunRecord, assessed: Record<string, string[]>
   const { shown: all, folded } = recentClosed(every, d => isOpenDelegation(d) || pendingEvents(d).length > 0)
   out.push('', `Delegations of this run (agdev core delegate show <run> <d>; help: agdev core delegate help)${folded ? `; ${folded} earlier closed one${folded === 1 ? ' is' : 's are'} not listed (agdev core delegate list ${runKey(r)})` : ''}:`)
   for (const d of all) {
-    out.push(`- ${d.id} from ${d.node} to ${d.target.project}/${d.target.workflow}: ${delegationState(d)}${d.target.instance ? ` on installation ${d.target.instance}` : ''}${d.child ? `; child ${d.child.workflow}/${d.child.run} ${d.child.instance ? `there${d.child.url ? ` (${d.child.url})` : ''}` : `in ${d.child.workspace}`}` : d.target.instance ? '; no run there yet (delivery and acceptance: agdev core peer status)' : '; no child yet (the request is being delivered)'}${d.disposition ? ` — judged ${d.disposition.kind}: ${d.disposition.note}` : ''}`)
+    out.push(`- ${d.id} from ${d.node} to ${d.target.project}/${d.target.workflow}: ${delegationState(d, relayLinks(r), { undelivered: new Set(Object.entries(o.deliveries?.[d.id] ?? {}).filter(([, f]) => !f.outcome.startsWith('applied')).map(([k]) => k)) })}${d.target.instance ? ` on installation ${d.target.instance}` : ''}${d.child ? `; child ${d.child.workflow}/${d.child.run} ${d.child.instance ? `there${d.child.url ? ` (${d.child.url})` : ''}` : `in ${d.child.workspace}`}` : d.target.instance ? '; no run there yet (delivery and acceptance: agdev core peer status)' : '; no child yet (the request is being delivered)'}${d.disposition ? ` — judged ${d.disposition.kind}: ${d.disposition.note}` : ''}`)
     for (const e of pendingEvents(d)) {
       out.push(`  - event ${e.n} (${e.type}${e.question ? ` ${e.question}` : ''}${e.confirms ? ', confirms the result' : e.plan ? ', agrees the plan' : ''}), not taken up:`, ...e.text.split('\n').map(l => `      ${l}`))
       if (e.document) out.push(`      document: ${e.document.path} (${e.document.sha256.slice(0, 12)})`)
@@ -366,7 +393,21 @@ export function delegationBrief(r: RunRecord, assessed: Record<string, string[]>
       if (e.type === 'reviewed' && e.review) out.push(`      ${e.review.reviewer || 'The person'} ${e.decision === 'approved' ? 'approved' : 'requested changes in'} review ${e.review.id} of the child; ${e.decision === 'approved' ? 'its cleanup and final steps follow there' : 'the child takes the changes up'}. Nothing for you to decide.`)
     }
     // cluster_building p2: a question taken up and not answered is owed.
-    for (const o of owedAnswers(d)) out.push(`  - OWES AN ANSWER: the child's question ${o.question} (event ${o.event}) was taken up ${o.takenUp} and is not answered. Answer it (agdev core delegate answer ${runKey(r)} ${d.id} ${o.question} --answer "…"); when it cannot be answered, answer that and why. An attempt that ends owing it is not let end once, and then held.`)
+    // fixes/stall p1: and a refused answer read, owing its correction; a linked person's answer read, owing its relay.
+    for (const o of owedAnswers(d, relayLinks(r))) out.push(o.refused
+      ? `  - OWES A CORRECTED ANSWER: your answer ${o.refused.answer} to the child's ${o.question} was refused by the child${o.refused.code ? ` (${o.refused.code})` : ''} and the question is still open there. Read why (agdev core delegate show ${runKey(r)} ${d.id}), then answer again in the form it asks for (agdev core delegate answer ${runKey(r)} ${d.id} ${o.question} --answer "…"), or ask the person with agdev core run ask ${runKey(r)} --to <person> --relays ${d.id}:${o.question} when only they can decide. An attempt that ends owing it is not let end once, and then held.`
+      : o.relay ? `  - OWES A RELAY: the person answered ${o.relay}, asked for the child's ${o.question}. Pass their answer on: agdev core delegate answer ${runKey(r)} ${d.id} ${o.question} --answer "…" --because answer:${o.relay}. An attempt that ends owing it is not let end once, and then held.`
+      : `  - OWES AN ANSWER: the child's question ${o.question} (event ${o.event}) was taken up ${o.takenUp} and is not answered. Answer it (agdev core delegate answer ${runKey(r)} ${d.id} ${o.question} --answer "…"); when it cannot be answered, answer that and why, or ask the person (agdev core run ask ${runKey(r)} --to <person> --relays ${d.id}:${o.question}). An attempt that ends owing it is not let end once, and then held.`)
+    if (isOpenDelegation(d) && d.child && !d.child.instance) out.push(`  - what the child does is its own record's to say: agdev core run state ${d.child.workflow}/${d.child.run} --workspace ${d.child.workspace} (a failed lookup leaves its progress unverified; never report progress from this list alone)`)
+    // fixes/stall p1 (16:19 on run-a-017: "agguild is integrating and publishing" while its child still waited on
+    // q1): what WFE has not confirmed on the child, and what a person holds, said as such.
+    const undelivered = new Set(Object.entries(o.deliveries?.[d.id] ?? {}).filter(([, f]) => !f.outcome.startsWith('applied')).map(([k]) => k))
+    for (const t of transferLines(d, relayLinks(r), r.executor.name, { undelivered }).filter(x => x.actor !== 'parent')) {
+      const f = t.item ? o.deliveries?.[d.id]?.[t.item] : undefined
+      out.push(t.actor === 'person'
+        ? `  - WAITS FOR ${t.who}: ${t.text}. Their answer wakes you; relay it with --because. Until then nothing of it has reached the child.`
+        : `  - NOT CONFIRMED ON THE CHILD: ${t.text}${f ? ` (${f.outcome}${f.code ? `, ${f.code}` : ''}${f.attempts ? `, ${f.attempts} attempt(s)` : ''}${f.firstBlocked ? `, since ${f.firstBlocked}` : ''}${f.blocker ? `, behind ${f.blocker}` : ''})` : ''}. WFE delivers it; a refusal comes back to you. Until it is applied, do not report the child as acting on it.`)
+    }
     // tidy p3: trial 6's account (#481) presented a result returned once as
     // simply done; the correction history reached it only in the reply's output.
     if ((d.revisions ?? []).length || d.reopened?.length) out.push(`  - its history, for your account: ${(d.revisions ?? []).map(r => `result event ${r.event} returned for correction (request ${r.n}: ${r.reason.replace(/\s+/g, ' ').slice(0, 100)})`).join('; ')}${d.reopened?.length ? `; ${d.reopened.length === 1 ? 'a satisfied judgement was' : `${d.reopened.length} satisfied judgements were`} set aside` : ''}`)
@@ -498,7 +539,13 @@ export interface AttemptRow { id: string; job: number; workspace: string; workfl
 // `defer` for them too, until a later decision; job: this job only.
 // `state`: applied, stale (the basis it was made on had changed; nothing
 // applied), refused (a constraint or the record refused it), superseded.
-export interface DecisionRow { id: number; at: string; by: string; action: 'start' | 'defer' | 'assign' | 'note'; workspace: string; workflow: string; run: string; job: number | null; worker: string | null; scope: 'run' | 'job'; reason: string; observations: string | null; assumptions: string | null; reconsider: string | null; basis: string | null; state: 'applied' | 'stale' | 'refused' | 'superseded'; detail: string | null; agent: string | null; attempt: string | null; woken: string | null; batch: number | null }
+export interface DecisionRow { id: number; at: string; by: string; action: 'start' | 'defer' | 'assign' | 'note' | 'refuse'; workspace: string; workflow: string; run: string; job: number | null; worker: string | null; scope: 'run' | 'job'; reason: string; observations: string | null; assumptions: string | null; reconsider: string | null; basis: string | null; state: 'applied' | 'stale' | 'refused' | 'superseded'; detail: string | null; agent: string | null; attempt: string | null; woken: string | null; batch: number | null; placement?: string | null }
+// ch-0012 p1: where a run is placed now, as admission binds to it: the worker, the placement revision, and since when.
+export interface PlacementStamp { node: string; revision: string; since: string }
+// What a decision did, apart (ch-0012 p1): a changed assignment, a standing permission, a specific job's admission —
+// and, when none of that can advance the run by itself, what it waits for and what wakes it.
+export interface DecisionEffects { assigned: { from: string; to: string; revision: string } | null; standing: { worker: string; revision: string } | null; admitted: { job: number; worker: string } | null; deferred: { job: number | null } | null; queuedJob: number | null }
+export interface AdvanceBlocker { kind: 'no-job' | 'attempt-open' | 'held' | 'stop-pending' | 'waiting' | 'cancelled' | 'completed' | 'worker-unavailable' | 'worker-unknown' | 'placement-uncertain'; text: string; holder?: string | null; wake?: string | null; deadline?: string | null }
 export interface Reconsider { until?: string; on?: string[] }
 // Attempts in a window (big_long_task p7, ExecStore.attemptsWindow).
 export interface AttemptsWindow {
@@ -509,25 +556,26 @@ export interface AttemptsWindow {
 // What prompts warden to look (p4): a job queued, an attempt ended, a
 // worker's contact gained or lost, an explicit request to reconsider, a
 // deferral's wake time. `taken_by` is the coordination attempt that had it.
-export type CoordinationEventKind = 'queued' | 'attempt-ended' | 'worker-available' | 'worker-unavailable' | 'worker-degraded' | 'reconsider' | 'wake'
+export type CoordinationEventKind = 'queued' | 'attempt-ended' | 'worker-available' | 'worker-unavailable' | 'worker-degraded' | 'reconsider' | 'wake' | 'transfer' // transfer: ch-0012 p3, a transfer's phase changed
 export interface CoordinationEventRow { id: number; at: string; kind: CoordinationEventKind; workspace: string | null; workflow: string | null; run: string | null; job: number | null; attempt: string | null; worker: string | null; detail: string | null; taken_by: string | null; taken_at: string | null }
 // One coordination run's turn (p4): created when something awaits a
 // decision, one at a time; ended with how many decisions it applied.
 export interface CoordinationBatchRow { id: number; created: string; state: 'creating' | 'open' | 'ended' | 'failed' | 'lost'; workspace: string | null; workflow: string | null; run: string | null; job: number | null; attempt: string | null; ended: string | null; outcome: string | null; decisions: number; error: string | null }
 // Why a queued job is not claimable yet, or is (p4).
 export type Admission = { ok: true; decision: number | null; how: 'decision' | 'standing' | 'coordination' } | { ok: false; why: string; awaiting: boolean; decision: number | null }
-export interface CoordinationRunFacts { readable: boolean; project: string | null; request: string | null; active: string[]; ready: string[]; progress: { op: string; at: string; node: string | null; text: string | null } | null; situation: string | null; hold: string | null; placed: string | null; constraint: string | null; requester: string | null; created: string | null; seq: number | null }
+export interface CoordinationRunFacts { readable: boolean; project: string | null; request: string | null; active: string[]; ready: string[]; progress: { op: string; at: string; node: string | null; text: string | null } | null; situation: string | null; hold: string | null; placed: string | null; constraint: string | null; requester: string | null; created: string | null; seq: number | null; placement?: { revision: string; required: string | null; source: string; uncertain: string | null } | null }
 // What warden reads before deciding (p4): every worker with its contact,
 // load and open attempts; every queued ordinary job with its admission;
 // recent decisions, pending events, the coordination path's own state.
 export interface CoordinationView {
   schema: 'ag.wfe-coordination.v1'; observedAt: string; configured: boolean; coordination: import('./workers.ts').CoordinationSetting | null
+  transfers?: { workspace: string; workflow: string; run: string; transfer: string; uid: string; node: string; from: string | null; to: string; phase: string; since: string; reason: string | null; holder: string | null; next: string | null; checkpoint: { id: number; state: string; error: string | null } | null; placement: string | null; awaitingDecision: boolean }[] // ch-0012 p3
   turn: { id: number; state: string; run: string | null; attempt: string | null; since: string } | null
   stalled: { since: string; failures: number; until: string; last: string } | null
   recentTurns: { id: number; state: string; run: string | null; created: string; ended: string | null; outcome: string | null; decisions: number; error: string | null }[]
   workers: { id: string; label: string; local: boolean; default: boolean; coordination: boolean; accepting: boolean; state: string; heartbeatAt: string | null; ageSeconds: number | null; load: WorkerLoad | null; profiles: string[] | null; host: Record<string, string> | null; services: import('../shared/services.ts').ServiceReport[]
     attempts: { attempt: string; workspace: string; workflow: string; run: string; project: string | null; lane: string; coordination: boolean; state: string; began: string; stopRequested: string | null; decision: number | null; request: string | null; active: string[]; progress: CoordinationRunFacts['progress']; logLast: string | null; pid: number | null }[] }[]
-  queued: { job: number; workspace: string; workflow: string; run: string; project: string | null; kind: string; reason: string; created: string; worker: string; lane: string; admission: 'awaiting' | 'deferred' | 'admitted'; decision: { id: number; by: string; at: string; action: string; scope: string; reason: string; reconsider: Reconsider | null } | null; note: string | null; servable: boolean; request: string | null; requester: string | null; created_run: string | null; ready: string[]; situation: string | null; placed: string | null; constraint: string | null; basis: string | null }[]
+  queued: { job: number; workspace: string; workflow: string; run: string; project: string | null; kind: string; reason: string; created: string; worker: string; lane: string; admission: 'awaiting' | 'deferred' | 'admitted'; decision: { id: number; by: string; at: string; action: string; scope: string; reason: string; reconsider: Reconsider | null } | null; note: string | null; servable: boolean; request: string | null; requester: string | null; created_run: string | null; ready: string[]; situation: string | null; placed: string | null; constraint: string | null; basis: string | null; placement?: CoordinationRunFacts['placement'] }[]
   decisions: (Omit<DecisionRow, 'observations' | 'assumptions' | 'reconsider' | 'agent'> & { observations: string[] | null; assumptions: string[] | null; reconsider: Reconsider | null; agent: RecoveryAgent | null })[]
   events: CoordinationEventRow[]
   needs: { yes: boolean; why: string[] }
@@ -536,6 +584,37 @@ export interface CoordinationView {
 // when the acceptance exists, carried out once the run is completed and
 // saved, its steps the per-repository journal.
 export interface IntegrationRow { id: number; workspace: string; workflow: string; run: string; decision: number; state: 'queued' | 'running' | 'superseded' | IntegrationState; created: string; updated: string; steps: string; error: string | null; requested_by: string }
+// ch-0012 p3: the index of open transfers (rebuildable from the records).
+// ch-0012 p4: the store's side of one transfer (ExecStore.transferEvidence; docs/observation.md *Worker transfers*).
+export interface TransferStoreEvidence {
+  uid: string
+  index: { phase: string; since: string; uid: string; target: string; updated: string } | null
+  checkpoint: { id: number; attempt: string | null; state: string; mode: string | null; error: string | null; created: string; updated: string; verified: boolean } | null
+  decisions: { id: number; at: string; by: string; action: string; worker: string | null; scope: string; job: number | null; state: string; reconsider: Reconsider | null }[]
+  decision: TransferStoreEvidence['decisions'][number] | null // the last applied one since the phase entry
+  dueEvent: { id: number; kind: string; at: string; taken: boolean } | null // the first event a deferral named, after it
+  owed: string | null // the receipt of the continuation the record owes (assigned)
+  jobs: { id: number; receipt: string; kind: string; state: string; worker: string | null; decision: string | null; decisionId: number | null; deferUntil: string | null; note: string | null; created: string; claimed: string | null; attempt: string | null; owedReceipt: boolean }[]
+  attempt: { id: string; worker: string | null; state: string; began: string; ended: string | null; outcome: string | null } | null // the last destination attempt
+  sourceAttempt: TransferStoreEvidence['attempt'] // the source attempt's row (its end decides the yield)
+  claim: { id: string; worker: string | null; state: string; began: string; ended: string | null } | null // the attempt a claimed job made
+  source: { id: string; state: string; accepting: boolean; heartbeatAt: string | null; transfer: boolean; local: boolean } | null
+  target: TransferStoreEvidence['source']
+  coordination: boolean
+  awaitingDecision: boolean | null // the scheduler's own predicate, for comparison only
+  repairs: TransferRepairRow[] // the guarded repairs recorded for this transfer (ch-0012 p4)
+}
+// ch-0012 p4 (docs/runs.md *Repairing a stalled transfer*): one effect a recovery may ask WFE to restore, and its journal.
+export const TRANSFER_REPAIR_EFFECTS = ['resubmit-checkpoint', 'record-publication', 'restore-need', 'derive-assignment', 'derive-continuation'] as const
+export type TransferRepairEffect = typeof TRANSFER_REPAIR_EFFECTS[number]
+export interface TransferBasis { transfer: string; phase: string; phaseSeq: number | null; generation: number; revision: string }
+export interface TransferRepairRow { receipt: string; uid: string; incident: string; effect: string; basis: TransferBasis; by: string; state: 'started' | 'done' | 'refused'; outcome: string; detail: string; at: string }
+export interface TransferProposal { effect: TransferRepairEffect | 'none'; why: string; prerequisites: string[]; basis: TransferBasis | null }
+export interface TransferRepairResult { receipt: string; effect: string; outcome: string; state: 'done' | 'refused'; written: boolean; recorded: boolean; detail: string; inspection: TransferInspection }
+export interface TransferInspection { run: string; ref: string; workspace: string; recordSeq: number | null; transfer: import('./observe.ts').TransferFacts | null; proposal: TransferProposal; record: { hold: string | null; stop: boolean; cancelled: boolean; attempt: string | null } }
+// ch-0012 p4: the index's closed phases (the record's TRANSFER_CLOSED, and `retired`: a row no record names any more).
+export const TRANSFER_CLOSED_SQL = "'taken-up', 'withdrawn', 'superseded', 'cancelled', 'retired'"
+export interface TransferRow { workspace: string; workflow: string; run: string; transfer: string; uid: string; node: string; source: string | null; target: string; phase: string; since: string; checkpoint: number | null; updated: string }
 export interface CheckpointRow { id: number; workspace: string; workflow: string; run: string; kind: string; attempt: string | null; state: 'pending' | 'published' | 'nothing' | 'attention' | 'failed'; created: string; updated: string; steps: string; error: string | null; baseline: string | null; mode: 'run-copy' | 'worker' | null }
 
 // The workflow definition in force for a run: its active adjusted revision
@@ -548,12 +627,15 @@ export function activeWorkflow(rec: RunRecord, bundle: import('./runs.ts').Bundl
 // A worker's part in a run's deletion (fixes/longtask_board p3): remove its copy.
 export interface StorageTask { workspace: string; workflow: string; run: string; action: 'remove' }
 
+export interface ProcessRow { id: string; worker: string; workspace: string | null; workflow: string | null; run: string | null; node: string | null; scope: string; name: string | null; state: string; revision: number | null
+  deadline: string | null; resources: string | null; outcome: string | null; cleanup: string | null; progress: string | null; delivered: string | null; reported: string }
 // The note of a job that waits for a closed worker (worker_gate p1); `closed to new runs` makes it unservable.
 const gateNote = (worker: string, g: WorkerGate): string => `waiting for worker ${worker}: closed to new runs (by ${g.by}, since ${g.since}${g.reason ? `; ${g.reason}` : ''})`
 
 // The coordination turn a job was queued for (improve_wfrun p4), from its receipt.
 const turnOfReceipt = (receipt: string): number | null => { const m = /^request:coordinate:turn-(\d+)$/.exec(receipt); return m ? Number(m[1]) : null }
 
+export interface ProcessStopObligation { schema: 'ag.process-stop.v1'; id: string; worker: string; launch: string | null; reservation: string; runUid: string; cause: 'run-cancelled' | 'run-completed' | 'requested' | 'node-cancelled'; reason: string; receipt: string }
 export class ExecStore {
   readonly db: DatabaseSync
   readonly ctx: ExecContext
@@ -665,6 +747,42 @@ export class ExecStore {
       up: db => db.exec(`
         CREATE TABLE gate (worker TEXT PRIMARY KEY, accepting INTEGER NOT NULL, since TEXT NOT NULL, by TEXT NOT NULL, reason TEXT);
       `),
+    }, {
+      // fixes/stall p5 (docs/workers.md *Managed processes*): the latest report of each durable managed process by
+      // its worker. Views, admission and the stops a worker is asked to carry out read it; it authorizes no signal.
+      version: 11,
+      up: db => db.exec(`
+        CREATE TABLE processes (id TEXT PRIMARY KEY, worker TEXT NOT NULL, workspace TEXT, workflow TEXT, run TEXT, node TEXT, scope TEXT NOT NULL,
+          name TEXT, state TEXT NOT NULL, revision INTEGER, deadline TEXT, resources TEXT, outcome TEXT, cleanup TEXT, progress TEXT, delivered TEXT, reported TEXT NOT NULL);
+        CREATE INDEX processes_worker ON processes (worker, state);
+      `),
+    }, {
+      // fixes/stall p6 (docs/workers.md *Managed processes*): one guarded cleanup repair per incident and immutable
+      // target (`cleanup:<incident>:<worker>/<handle>#<launch>`), from the request through the worker's claim to its
+      // outcome. The worker is asked through its heartbeat answer and reports through its process sync.
+      version: 12,
+      up: db => db.exec(`
+        CREATE TABLE process_repairs (receipt TEXT PRIMARY KEY, incident TEXT NOT NULL, worker TEXT NOT NULL, handle TEXT NOT NULL, launch TEXT NOT NULL,
+          expect_revision INTEGER NOT NULL, reason TEXT NOT NULL, actor TEXT NOT NULL, state TEXT NOT NULL, code TEXT, detail TEXT, outcome TEXT,
+          requested TEXT NOT NULL, valid_until TEXT NOT NULL, dispatched TEXT, tries INTEGER NOT NULL DEFAULT 1, updated TEXT NOT NULL);
+        CREATE INDEX process_repairs_worker ON process_repairs (worker, state);
+      `),
+    }, {
+      // ch-0012 p1 (docs/coordination.md *Placement*): the placement revision a decision was made at. A start admits
+      // only while the run's placement is still that revision; rows from before carry none and are read by time.
+      version: 13,
+      up: db => db.exec(`
+        ALTER TABLE decisions ADD COLUMN placement TEXT;
+      `),
+    }, {
+      // ch-0012 p3 (docs/runs.md *Transfers*): a rebuildable index of the open transfers, so coordination finds one
+      // that has no job. The run's history is the authority; reconcile rewrites a row from it.
+      version: 14,
+      up: db => db.exec(`
+        CREATE TABLE transfers (workspace TEXT NOT NULL, workflow TEXT NOT NULL, run TEXT NOT NULL, transfer TEXT NOT NULL, uid TEXT NOT NULL, node TEXT NOT NULL,
+          source TEXT, target TEXT NOT NULL, phase TEXT NOT NULL, since TEXT NOT NULL, checkpoint INTEGER, updated TEXT NOT NULL, PRIMARY KEY (workspace, workflow, run, transfer));
+        CREATE INDEX transfers_phase ON transfers (phase);
+      `),
     }])
     // A run's checkpoints and attempts, asked per run (lighter_services p4).
     ensureIndexes(this.db, [
@@ -678,6 +796,13 @@ export class ExecStore {
   workers(): WorkersConfig { return loadWorkers(this.ctx.area) }
   get localWorker(): string { return this.workers().local }
   nodeOf(r: Pick<RunRecord, 'executor'>): string { return nodeOfRecord(this.workers(), r.executor) }
+  // ch-0012 p1: the one placement calculation (shared/run.ts placementOf) with this area's default filled in.
+  placementOf(r: RunRecord): PlacementFacts & { worker: string } { return { ...placementOf(r), worker: this.nodeOf(r) } }
+  stampOf(r: RunRecord): PlacementStamp {
+    const pl = placementOf(r)
+    const last = pl.assignments.at(-1)
+    return { node: this.nodeOf(r), revision: pl.revision, since: last ? last.at : r.created }
+  }
   isRemote(worker: string | null | undefined): boolean { return !!worker && !isLocalNode(this.workers(), worker) }
   // A report of an attempt is accepted only from the worker that owns it (p7).
   fence(attempt: string, worker?: string | null): AttemptRow {
@@ -768,6 +893,7 @@ export class ExecStore {
       const sref = { workflow: seen.workflow, run: seen.run }
       const had = await (async () => (await readRun(await runSpace(await this.workspace(seen.workspace), sref), sref)).record)().catch(() => undefined)
       if (had) (await import('./runs.ts')).sameRunProfile(had, runProfile, `request ${o.receipt}`)
+      if (had) (await import('./runs.ts')).samePlacement(had, o.node || null, `request ${o.receipt}`)
       return { job: seen, ref: { workflow: seen.workflow, run: seen.run }, duplicate: true }
     }
     const ws = await this.workspace(o.workspace)
@@ -786,7 +912,7 @@ export class ExecStore {
       const last = this.one<JobRow>('SELECT * FROM jobs WHERE workspace = ? AND workflow = ? AND run = ? ORDER BY id DESC LIMIT 1', ws.reg.id, created.ref.workflow, created.ref.run)
       if (last) return { job: last, ref: created.ref, duplicate: true }
     }
-    const job = this.enqueue(ws.reg.id, created.ref, 'start', `request:${o.receipt}`, o.input ? `start: ${o.input.requester}'s request` : 'start: the person\'s request', this.nodeOf(created.record))
+    const job = this.enqueue(ws.reg.id, created.ref, 'start', `request:${o.receipt}`, o.input ? `start: ${o.input.requester}'s request` : 'start: the person\'s request', this.nodeOf(created.record), this.stampOf(created.record))
     return { job, ref: created.ref, duplicate: !!created.existing }
   }
 
@@ -797,7 +923,9 @@ export class ExecStore {
   // improve_wfrun p4: an ordinary job is admitted by warden's decision. A
   // standing decision of its run (on this worker) admits or defers it at
   // once; otherwise it awaits one, and the queued event prompts warden.
-  enqueue(workspace: string, ref: RunRef, kind: 'start' | 'resume', receipt: string, reason: string, worker: string | null = null): JobRow {
+  // `stamp` (ch-0012 p1): the run's placement as the caller read it; admission at enqueue binds to it. Without it
+  // (a caller that has no record) only a standing decision of the same worker made after nothing moved can admit.
+  enqueue(workspace: string, ref: RunRef, kind: 'start' | 'resume', receipt: string, reason: string, worker: string | null = null, stamp: PlacementStamp | null = null): JobRow {
     return this.tx(() => {
       const same = this.one<JobRow>('SELECT * FROM jobs WHERE receipt = ?', receipt)
       if (same) return same
@@ -807,8 +935,8 @@ export class ExecStore {
       const cfg = this.workers()
       if (cfg.coordination && !isCoordinationRun(cfg, workspace, ref.workflow)) {
         const job = this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', id)!
-        const a = this.standingAdmission(job, worker ?? cfg.default)
-        const r = a ? null : this.ruleAdmission(job, worker)
+        const a = this.standingAdmission(job, worker ?? cfg.default, stamp)
+        const r = a ? null : this.ruleAdmission(job, worker, stamp)
         this.event('queued', { workspace, workflow: ref.workflow, run: ref.run, job: id, worker, detail: `${kind}: ${reason}${a ? `; ${a.ok ? 'admitted' : 'deferred'} by standing decision ${a.decision}` : ''}${r ? `; admitted by rule admit.${r.rule} (decision ${r.decision})` : ''}` })
       }
       return this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', id)!
@@ -846,20 +974,31 @@ export class ExecStore {
     for (const x of owedInputs(r!, o)) {
       const receipt = receiptOf(wsId, x)
       if (!receipt) continue
+      // ch-0012 p3: an input is not spent by a job that never launched because a transfer held it back (or, for the
+      // transfer's own continuation, a fenced claim): once nothing blocks it, that job is queued again.
+      {
+        const was = this.one<JobRow>('SELECT * FROM jobs WHERE receipt = ?', receipt)
+        const held = was && was.state === 'dropped' && (/^transfer-held/.test(was.note ?? '') || (x.kind === 'transfer' && /^claim fenced/.test(was.note ?? '')))
+        const blocking = activeTransfer(r!)
+        if (was && held && (!blocking || x.kind === 'transfer') && !runJobs().some(j => j.state === 'queued' || j.state === 'claimed')) {
+          this.run('UPDATE jobs SET state = \'queued\', note = NULL, decision = NULL, decision_id = NULL, defer_until = NULL, claimed = NULL, attempt = NULL, worker = ? WHERE id = ?', this.nodeOf(r!), was.id)
+          return { job: this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', was.id)!, why: x.reason }
+        }
+      }
       // A run never started is queued again only when its request's job was lost.
-      if (x.kind === 'start') { if (runJobs().length) continue; return { job: this.enqueue(wsId, ref, 'start', receipt, 'start: recovered (the request created the run but was not queued)'), why: 'not started' } }
+      if (x.kind === 'start') { if (runJobs().length) continue; return { job: this.enqueue(wsId, ref, 'start', receipt, 'start: recovered (the request created the run but was not queued)', this.nodeOf(r!), this.stampOf(r!)), why: 'not started' } }
       const same = this.one<JobRow>('SELECT * FROM jobs WHERE receipt = ?', receipt)
       if (same && (same.state === 'queued' || same.state === 'claimed')) return { job: same, why: x.reason }
       if (same) { spent.push(`${x.id} (job ${same.id} ${same.state})`); continue }
       if (x.word && !r!.execution.ready.length && !r!.execution.active.length) {
         const w = await wake(ws, ref, o)
-        if (w.wake) return { job: this.enqueue(wsId, ref, 'resume', `wake:${wsId}/${runKey(ref)}/w${w.wake.n}`, `resume: woken by the conversation for ${w.wake.events.join(', ')} (node ${w.wake.node})`, this.nodeOf(w.record ?? r!)), why: x.reason }
+        if (w.wake) return { job: this.enqueue(wsId, ref, 'resume', `wake:${wsId}/${runKey(ref)}/w${w.wake.n}`, `resume: woken by the conversation for ${w.wake.events.join(', ')} (node ${w.wake.node})`, this.nodeOf(w.record ?? r!), this.stampOf(w.record ?? r!)), why: x.reason }
         r = (await readRun(ws, ref)).record ?? r
         const again = this.continueGuard(r)
         if (again) return { job: null, why: again }
         if (!r!.execution.ready.length && !r!.execution.active.length) return { job: null, why: `not woken: ${w.skipped ?? 'no wake recorded'}` }
       }
-      return { job: this.enqueue(wsId, ref, 'resume', receipt, `resume: ${x.reason}`, this.nodeOf(r!)), why: x.reason }
+      return { job: this.enqueue(wsId, ref, 'resume', receipt, `resume: ${x.reason}`, this.nodeOf(r!), this.stampOf(r!)), why: x.reason }
     }
     return { job: null, why: spent.length ? `every owed input already had its job: ${spent.join(', ')}` : 'nothing owed' }
   }
@@ -871,6 +1010,9 @@ export class ExecStore {
     if (r.control.hold) return `held (${r.control.hold.kind}); its resume continues it`
     if (r.control.stop) return 'a stop is pending'
     if (r.control.attempt) return `attempt ${r.control.attempt.id} is open; it reads the input at its next boundary`
+    // ch-0012 p3: from intent to assignment nothing is queued; the inputs stay in the record.
+    const t = activeTransfer(r)
+    if (t && t.phase !== 'assigned') return `transfer ${t.id} of ${t.node} to ${t.to} is ${t.phase}: ${transferNext(t).holder} — ${transferNext(t).text}`
     return null
   }
   // The host side of human reviews: starting subjects, cleanup (p17).
@@ -974,7 +1116,16 @@ export class ExecStore {
       if (!rec) { if (mine) drop('the run cannot be read'); continue }
       const node = this.nodeOf(rec)
       if (job.worker !== node) { this.run('UPDATE jobs SET worker = ? WHERE id = ?', node, job.id); job.worker = node }
+      // ch-0012 p1: a run placed on a worker this installation does not have (any more) is never sent elsewhere:
+      // the job waits, saying so, until the worker is back or the owner amends the requirement.
+      if (!cfg.workers[node]) {
+        const pl = placementOf(rec)
+        const note = `blocked: the run is placed on worker ${node} (${pl.constraint ? `${pl.constraint.source}${pl.constraint.source === 'request' ? '' : ` by ${pl.constraint.by}`}` : pl.source}), which this installation does not have (${Object.keys(cfg.workers).sort().join(', ')}); nothing falls back — restore the worker, or the owner moves it (agdev core run assign … ${pl.constraint && pl.constraint.source !== 'manual' ? '--amend ' : ''}--reason …)`
+        if (job.note !== note) this.run('UPDATE jobs SET note = ? WHERE id = ? AND state = \'queued\'', note, job.id)
+        continue
+      }
       if (node !== worker) continue
+      const stamp = this.stampOf(rec)
       // The coordination lane's jobs are its own; every other job is ordinary
       // work (p4). Without coordination each lane takes its own jobs (p8).
       const jobLane = laneOn(cfg.workers[worker], rec.executor.lane)
@@ -992,10 +1143,14 @@ export class ExecStore {
       if (rec.standing && (rec.execution.state === 'idle' || rec.execution.state === 'completed')) { drop(`the run rests (${rec.execution.state}): nothing is ready; the conversation's next event wakes it`); continue }
       // worker_gate p1: a closed worker starts no run it has not worked on yet; one it has goes on to its end.
       if (closed && !this.one('SELECT 1 FROM attempts WHERE worker = ? AND workspace = ? AND workflow = ? AND run = ? LIMIT 1', worker, job.workspace, job.workflow, job.run)) { wait(closed); continue }
+      // ch-0012 p3: a run with an open transfer starts only the transfer's continuation, once it is assigned here.
+      const tr = activeTransfer(rec)
+      if (tr && tr.phase !== 'assigned') { wait(`transfer ${tr.id} of ${tr.node} to ${tr.to} is ${tr.phase}: ${transferNext(tr).text}`); continue }
+      if (tr && remote && !this.workersState().find(x => x.id === worker)?.facts?.transfer) { wait(`transfer ${tr.id}: worker ${worker} runs a release without transfers; it continues once it has updated`); continue }
       // improve_wfrun p4: ordinary work starts when coordination decided it does.
       let admission: Admission = { ok: true, decision: null, how: 'coordination' }
       if (!coordination && cfg.coordination) {
-        admission = this.admission(job, worker)
+        admission = this.admission(job, worker, stamp)
         if (!admission.ok) { wait(admission.why); if (admission.awaiting) awaiting++; continue }
       }
       // fixes/run_selflock: a blocked job is looked at again once a minute.
@@ -1028,7 +1183,8 @@ export class ExecStore {
       const label = remote ? (o.facts?.label || cfg.workers[worker].label) : hostname()
       const claimed = this.tx(() => {
         if ((coordination || legacy) && laneHeld().length) return false
-        const r = this.run('UPDATE jobs SET state = \'claimed\', claimed = ?, attempt = ?, note = CASE WHEN blocked IS NULL THEN note ELSE NULL END, blocked = NULL, blocked_checked = NULL WHERE id = ? AND state = \'queued\'', now(), id, job.id)
+        // ch-0012 p1: fenced on the worker the job is for now (a move recorded since our read re-pointed it).
+        const r = this.run('UPDATE jobs SET state = \'claimed\', claimed = ?, attempt = ?, note = CASE WHEN blocked IS NULL THEN note ELSE NULL END, blocked = NULL, blocked_checked = NULL WHERE id = ? AND state = \'queued\' AND coalesce(worker, ?) = ?', now(), id, job.id, cfg.default, worker)
         if (Number(r.changes) !== 1) return false
         this.run('INSERT INTO attempts (id, job, workspace, workflow, run, host, state, began, backend, worker, claim, lane, decision) VALUES (?, ?, ?, ?, ?, ?, \'launching\', ?, ?, ?, ?, ?, ?)', id, job.id, job.workspace, job.workflow, job.run, label, now(), execution.backend, worker, o.receipt ?? null, jobLane === DEFAULT_LANE ? null : jobLane, admission.ok ? admission.decision : null)
         if (admission.ok && admission.decision) this.run('UPDATE decisions SET attempt = coalesce(attempt, ?) WHERE id = ?', id, admission.decision)
@@ -1047,9 +1203,19 @@ export class ExecStore {
         const settings: AttemptSettings = { agent: execution.agent, profile: execution.profile, ...(execution.profileFrom ? { profileFrom: execution.profileFrom } : {}), backend: execution.backend, contract: offer.contract ?? null, context: { snapshot: execution.context.snapshot, fingerprint: execution.context.fingerprint, sources: execution.context.sources }, ...(catalog ? { catalog } : {}), ...(execution.session ? { session: execution.session } : {}), method: methodOfRun(rec) }
         // doer p2: under scope node the core begins the attempt for one node, and records which.
         const scoped = scopedRun(rec) ? { node: claimNode(rec, job.receipt), heads: remote ? [] : await runHeads(space.root, rec) } : null
-        await runOp(space, ref, { op: 'attempt.begin', attempt: id, reason: job.kind, ...(execution.backend ? { backend: execution.backend } : {}), settings, keepsProfileFrom: true, ...(scoped ? { node: scoped.node, ...(scoped.heads.length ? { heads: scoped.heads } : {}) } : {}) }, { by: this.executor, via: 'exec' })
+        // ch-0012 p1: the record is re-read under the run's lock; a placement changed since our read refuses the begin.
+        await runOp(space, ref, { op: 'attempt.begin', attempt: id, reason: tr ? `${job.kind}: transfer ${tr.id}` : job.kind, ...(execution.backend ? { backend: execution.backend } : {}), settings, keepsProfileFrom: true, ...(scoped ? { node: scoped.node, ...(scoped.heads.length ? { heads: scoped.heads } : {}) } : {}), placement: { worker, revision: stamp.revision }, ...(tr ? { transfer: tr.id } : {}) }, { by: this.executor, via: 'exec' })
       } catch (e) {
         this.run('UPDATE attempts SET state = \'ended\', ended = ?, outcome = \'refused\' WHERE id = ?', now(), id)
+        const fenceCode = ((e as RequestError).detail as { code?: string } | undefined)?.code ?? (e as { code?: string }).code
+        if (fenceCode === 'placement-changed' || (typeof fenceCode === 'string' && fenceCode.startsWith('transfer-'))) {
+          // Not dropped: the job is the run's still, for wherever it is placed now; its admission is looked at again.
+          this.run('UPDATE jobs SET state = \'queued\', claimed = NULL, attempt = NULL, note = ? WHERE id = ? AND state = \'claimed\' AND attempt = ?', `claim fenced: ${(e as Error).message}`.slice(0, 500), job.id, id)
+          if (admission.ok && admission.decision) this.run('UPDATE decisions SET attempt = NULL WHERE id = ? AND attempt = ?', admission.decision, id)
+          const again = (await readRun(space, ref)).record
+          if (again) this.replaced(job.workspace, ref, this.stampOf(again), 'a move fenced the claim')
+          continue
+        }
         this.run('UPDATE jobs SET state = \'dropped\', note = ? WHERE id = ?', `attempt refused: ${(e as Error).message}`, job.id)
         continue
       }
@@ -1064,7 +1230,10 @@ export class ExecStore {
       // doer p2: the prompt's last line — a scoped attempt begins with its node, not with reading the whole run.
       const begun = scopedRun(rec) ? (await readRun(space, ref)).record?.control.attempt?.node : undefined
       const begin = begun === undefined ? undefined : begun === null ? `Begin with the input above: this attempt was begun for no node (nothing is ready). Acknowledge or answer it (agdev core run state ${runKey(ref)} shows it), and end your turn.` : `Begin with your node ${begun}: its brief and what the nodes before it recorded are above (agdev core run state ${runKey(ref)} for the current state). ${rec.nodes[begun]?.state === 'pending' ? `Start it (agdev core run start ${runKey(ref)} ${begun}), do its work, ` : 'Look at the copy and its notes, then '}${steeredMethod(rec.definition.method) ? 'complete it, write its report if it has one, and end your turn: the next prompt in this conversation names the next node.' : 'complete it with --handover, write its report if it has one, and end your turn: the next node is the next attempt\'s.'}`
-      const answer = { job: this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', job.id)!, attempt: this.attemptRow(id)!, workspace: ws.reg, cwd: space.root, ...(begin ? { begin } : {}), ...(remote ? {} : { envelope: space.envelope, projectWorkspace: space.shared.envelope }), ref, brief, continuation, execution, worker, lane, serviceEnv: await (await import('./services.ts')).serviceEnv(this.ctx.area), ...(remote ? { copy: await this.dispatchCopy(ws, ref) } : {}) }
+      const { creationOf } = await import('./observe.ts')
+      // fixes/ch0010 p2: the run's creation identity and the scoped node travel with the claim; the executor binds the
+      // attempt's launch gate to them (procsup attempts/<id>.json), which managed starts and stops are checked against.
+      const answer = { job: this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', job.id)!, attempt: { ...this.attemptRow(id)!, node: begun ?? null }, runUid: runUid(rec, creationOf(rec)), workspace: ws.reg, cwd: space.root, ...(begin ? { begin } : {}), ...(remote ? {} : { envelope: space.envelope, projectWorkspace: space.shared.envelope }), ref, brief, continuation, execution, worker, lane, serviceEnv: await (await import('./services.ts')).serviceEnv(this.ctx.area), ...(remote ? { copy: await this.dispatchCopy(ws, ref) } : {}) }
       if (remote) this.run('UPDATE attempts SET response = ? WHERE id = ?', JSON.stringify({ ...answer, attempt: { ...answer.attempt, response: null } }), id)
       return answer
     }
@@ -1364,13 +1533,13 @@ export class ExecStore {
       lines.push(...await nb.readyBriefs(access, ws, r, eff, r.execution.ready.filter(id => !r.execution.active.includes(id)), given, { catalog, heading: 'Ready now' }))
     }
     lines.push(...nb.talkLine(r, eff))
-    lines.push(...owedBrief(r))
+    lines.push(...transferBrief(r), ...owedBrief(r))
     lines.push(...pendingAnswerLines(r))
     lines.push(...instructionBrief(r))
     lines.push(...this.coordinationBrief(ws.reg.id, ref, job))
     lines.push(...presentationBrief(r))
     lines.push(...await shareBrief(ws, ref, r, job.kind === 'start' ? null : { by: this.executor }, view))
-    lines.push(...delegationBrief(r, await this.assessedLines(r), { peerAnswers: await this.peerAnswers(r) }))
+    lines.push(...delegationBrief(r, await this.assessedLines(r), { peerAnswers: await this.peerAnswers(r), deliveries: (() => { try { return this.delegate.deliveryFacts(r) } catch { return {} } })() }))
     lines.push(...definitionMeaningBrief(r))
     // workflow_oriented p2: the catalog in full only where the graph is open (the built-in
     // consultation, a placeholder); otherwise one line naming agdev core run nodes.
@@ -1419,7 +1588,7 @@ export class ExecStore {
       lines.push(...await nb.readyBriefs(this.accessContext(), ws, r, eff, fresh, given, { catalog: catalogOf(r, reading.bundle), heading: 'Ready now, not given before' }))
     }
     lines.push(...nb.talkLine(r, eff))
-    lines.push(...owedBrief(r), ...pendingAnswerLines(r), ...instructionBrief(r), ...this.coordinationBrief(ws.reg.id, ref, job), ...delegationBrief(r, await this.assessedLines(r), { peerAnswers: await this.peerAnswers(r) }))
+    lines.push(...transferBrief(r), ...owedBrief(r), ...pendingAnswerLines(r), ...instructionBrief(r), ...this.coordinationBrief(ws.reg.id, ref, job), ...delegationBrief(r, await this.assessedLines(r), { peerAnswers: await this.peerAnswers(r), deliveries: (() => { try { return this.delegate.deliveryFacts(r) } catch { return {} } })() }))
     lines.push(...await shareBrief(ws, ref, r, { by: this.executor }, view))
     lines.push(...newStepLines(r, briefedSteps(r, sinceBootstrap(r, attempts.slice(0, -1)))))
     lines.push('', `Unchanged and not repeated: the contract, the context (the same bundle, fingerprint ${currentSession(r)?.config.context?.fingerprint.slice(7, 19) ?? 'not recorded'}), the node catalog (agdev core run nodes ${runKey(ref)}) and the documentation policy you were given. This is the record at seq ${r.seq}; agdev core run state ${runKey(ref)} --since ${r.seq} shows what is recorded after it, agdev core run show ${runKey(ref)} the full record.`)
@@ -1459,7 +1628,7 @@ export class ExecStore {
         lines.push('', `${own}'s brief (${changed}):`, '', b.text)
       }
     }
-    lines.push(...owedBrief(r), ...pendingAnswerLines(r), ...instructionBrief(r), ...delegationBrief(r, await this.assessedLines(r), { peerAnswers: await this.peerAnswers(r) }))
+    lines.push(...transferBrief(r), ...owedBrief(r), ...pendingAnswerLines(r), ...instructionBrief(r), ...delegationBrief(r, await this.assessedLines(r), { peerAnswers: await this.peerAnswers(r), deliveries: (() => { try { return this.delegate.deliveryFacts(r) } catch { return {} } })() }))
     lines.push(...newStepLines(r, briefedSteps(r, sinceBootstrap(r, attempts.slice(0, -1)))))
     lines.push('', `Record at seq ${r.seq}; agdev core run state ${run} for the current state.`)
     return lines.join('\n')
@@ -1603,6 +1772,13 @@ export class ExecStore {
       else this.event('attempt-ended', { workspace: a.workspace, workflow: a.workflow, run: a.run, attempt, worker: a.worker, detail: `${outcome}: ${sit}${kind ? ` (${kind})` : ''}${detail ? ` — ${detail}` : ''}` })
     }
     const checkpoint = await this.checkpoint(ws, ref, `after attempt ${attempt}: ${sit}`, attempt, a.baseline)
+    // ch-0012 p3: the source's end of a transfer: its exact checkpoint is verified (now for a local copy; a remote
+    // worker's report does it), then coordination or the automatic policy decides; an end before take-up stays held.
+    const tEnd = rec.transfers ? Object.values(rec.transfers).find(t => t.yielded?.attempt === attempt || t.launches.some(l => l.attempt === attempt)) : undefined
+    if (tEnd) {
+      this.indexTransfers(a.workspace, ref, rec)
+      if (tEnd.phase === 'yielded') for (const n of await this.advanceTransfer(ws, ref).catch(e => [`transfer ${tEnd.id}: ${(e as Error).message}`])) console.error(`[wfe] ${runKey(ref)}: ${n}`)
+    }
     // A completed run is integrated (p9). So is an acceptance the attempt
     // recorded from a confirmation, as a person's decision through the
     // service or the CLI is (afterDecision): it need not wait for the run's
@@ -1669,19 +1845,448 @@ export class ExecStore {
   // attempts resolve instead of the definition's.
   async resume(ws: Workspace, ref: RunRef, by: string, reason: string, via: string, receipt?: string, meta: ControlMeta & { profile?: string } = {}) {
     const r = await runOp(ws, ref, { op: 'run.resume', reason, ...controlMeta(meta), ...(meta.profile ? { profile: meta.profile } : {}), ...(receipt ? { receipt: `resume:${receipt}` } : {}) }, { by, via })
-    const job = hostOf(r.record.executor) === this.executor ? this.enqueue(ws.reg.id, ref, 'resume', `resume:${ws.reg.id}/${runKey(ref)}/${r.record.seq}`, `resume: ${reason}`, this.nodeOf(r.record)) : null
+    const job = hostOf(r.record.executor) === this.executor ? this.enqueue(ws.reg.id, ref, 'resume', `resume:${ws.reg.id}/${runKey(ref)}/${r.record.seq}`, `resume: ${reason}`, this.nodeOf(r.record), this.stampOf(r.record)) : null
     return { record: r.record, job }
   }
 
   // The run is performed by another execution node from its next attempt on
   // (project_migration p7): a person's or an operator's explicit choice,
   // recorded with why, between attempts. Never done by itself.
-  async assign(ws: Workspace, ref: RunRef, node: string, by: string, reason: string, via: string) {
-    if (!this.workers().workers[node]) throw new RequestError(400, `execution node "${node}" is not a worker of this area (${Object.keys(this.workers().workers).sort().join(', ')})`, { code: 'node-unknown' })
+  // ch-0012 p1 (docs/workers.md *Placement*): a run with a required worker moves elsewhere only by an explicit
+  // amendment (`amend`) through a channel that establishes the owner's authority (`authority: 'owner'`: the
+  // owner's own shell on the coordinator — not an executing attempt, not a command a worker forwarded). A name
+  // given with --by is who is recorded, never what authorizes. Otherwise the conflict is refused naming who set the
+  // requirement. Lock order: the run's lock (run.assign), then the store (its queued job follows, admissions bound
+  // to the earlier placement are withdrawn); a crash between them is repaired by the claim, which reads the record.
+  async assign(ws: Workspace, ref: RunRef, node: string, by: string, reason: string, via: string, o: { amend?: boolean; authority?: 'owner' | null } = {}): Promise<RunRecord & { placementNotes?: string[] }> {
+    const cfg = this.workers()
+    if (!cfg.workers[node]) throw new RequestError(400, `execution node "${node}" is not a worker of this area (${Object.keys(cfg.workers).sort().join(', ')})`, { code: 'node-unknown' })
     const space = await runSpace(ws, ref)
-    const r = await runOp(space, ref, { op: 'run.assign', node, reason } as never, { by, via })
-    this.run('UPDATE jobs SET worker = ?, note = NULL WHERE workspace = ? AND workflow = ? AND run = ? AND state = \'queued\'', node, ws.reg.id, ref.workflow, ref.run)
+    const before = (await readRun(space, ref)).record
+    if (!before) throw new RequestError(409, `run ${runKey(ref)} cannot be read`)
+    const pl = this.placementOf(before)
+    const bound = pl.constraint && pl.constraint.source !== 'manual' ? pl.constraint : null
+    if (space.copyOf?.copyless && !isLocalNode(cfg, node)) throw new RequestError(409, `run ${runKey(ref)} has no working copy by declaration (execution.copy: none); only a local worker of this coordinator performs it, not ${node}`, { code: 'copyless-remote' })
+    if (bound && node !== bound.node) {
+      const owner = bound.source === 'request' ? `the request required ${bound.node} (${bound.by} at ${bound.at}${pl.required?.via ? `, ${pl.required.via}` : ''})` : `${bound.by} amended it to ${bound.node} at seq ${bound.seq} (${bound.reason ?? ''})`
+      if (!o.amend) throw new RequestError(409, `run ${runKey(ref)} stays on ${pl.worker}: ${owner}. Moving it elsewhere is an amendment of that requirement by the owner: agdev core run assign ${runKey(ref)} --node ${node} --amend --reason "<why>" from the owner's shell. Nothing was changed.`, { code: 'placement-required', required: bound.node, source: bound.source, owner: bound.by })
+      if (o.authority !== 'owner') throw new RequestError(403, `run ${runKey(ref)}: amending its required worker (${owner}) needs the owner's authority, which this channel (${via}${process.env.WFE_ATTEMPT ? `, inside attempt ${process.env.WFE_ATTEMPT}` : ''}) does not establish; --by names who is recorded, not who may. Ask the owner (${bound.by}) or the person to amend it. Nothing was changed.`, { code: 'placement-authority', required: bound.node, owner: bound.by })
+    }
+    if (o.amend && !bound) throw new RequestError(400, `run ${runKey(ref)} has no required worker to amend (${pl.source} placed it); assign it without --amend`, { code: 'placement-nothing-to-amend' })
+    if (pl.uncertain && !o.amend && o.authority !== 'owner') throw new RequestError(409, `run ${runKey(ref)}'s placement history is uncertain (${pl.uncertain}); only the owner moves it now. Nothing was changed.`, { code: 'placement-uncertain' })
+    const r = await runOp(space, ref, { op: 'run.assign', node, reason, ...(o.amend && bound ? { amend: true } : {}) } as never, { by, via })
+    const notes = this.replaced(ws.reg.id, ref, this.stampOf(r.record), `${by} assigned it to ${node}`)
+    // ch-0012 p3: an assignment that approved a transfer queues its continuation.
+    if (activeTransfer(r.record)?.phase === 'assigned') notes.push(...await this.advanceTransfer(ws, ref))
+    return Object.assign(r.record, { placementNotes: notes })
+  }
+
+  // ---- transfers (ch-0012 p3, docs/runs.md *Transfers*) -------------------------------------------------------
+  //
+  // A running attempt asks to move its node's work to another worker of this installation. The record is the
+  // authority from intent to take-up (shared/run.ts Transfer); this store keeps a rebuildable index (transfers) so
+  // coordination finds a transfer that has no job, and holds queued jobs back (`transfer-held`) without spending
+  // their inputs. Lock order as P1: the run's lock (runOp) first, then the store.
+
+  // The transfer's identity across installations' records: the run's creation identity and the opening entry.
+  transferUid(rec: RunRecord, t: Pick<Transfer, 'id'>): string { return `${runUid(rec, createHash('sha256').update(canonicalJson(rec.history[0] ?? null)).digest('hex').slice(0, 16))}~${t.id}` } // the creation hash as observe.ts creationOf
+  // Why a worker cannot take part in a transfer now (null: it can). A remote worker says so in its facts
+  // (`transfer`, sent by releases that carry this phase); the local workers run this release.
+  transferSupport(worker: string): string | null {
+    const cfg = this.workers()
+    if (!cfg.workers[worker]) return `worker "${worker}" is not a worker of this area (${Object.keys(cfg.workers).sort().join(', ')})`
+    if (!this.isRemote(worker)) return null
+    const w = this.workersState().find(x => x.id === worker)
+    if (!w?.facts) return null // never heard from: it reports its release before it claims anything; the claim checks again
+    return w.facts.transfer ? null : `worker ${worker} runs a release without transfers (${w.facts.release?.slice(0, 12) ?? 'release not reported'}); it updates itself to the coordinator's release`
+  }
+  // Writes the run's transfers into the index (the record decides; this only mirrors).
+  // ch-0012 p4: `since` is when the current phase began — the history entry whose change put the transfer in it
+  // (transferPhaseEntry) — not the latest timestamp a field carries: a failed launch back to assigned, an authorized
+  // proceed and a retarget's inherited yield each had a stale fallback. A row whose identity (uid) is not the
+  // record's (a reused run name, a rewritten history) is rewritten whole, and the run's rows no transfer of the
+  // record names any more are retired (`retired`, a closed phase); the records keep the history.
+  indexTransfers(workspace: string, ref: RunRef, rec: RunRecord) {
+    const uids: string[] = []
+    for (const t of Object.values(rec.transfers ?? {})) {
+      const since = transferPhaseEntry(rec.history, t)?.at ?? t.closed?.at ?? t.launches.at(-1)?.ended?.at ?? t.launches.at(-1)?.at ?? t.assignment?.at ?? t.refusal?.at ?? t.publication?.at ?? t.yielded?.at ?? t.at
+      const uid = this.transferUid(rec, t)
+      uids.push(uid)
+      this.run('INSERT INTO transfers (workspace, workflow, run, transfer, uid, node, source, target, phase, since, checkpoint, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (workspace, workflow, run, transfer) DO UPDATE SET uid = excluded.uid, node = excluded.node, source = excluded.source, phase = excluded.phase, since = excluded.since, checkpoint = excluded.checkpoint, target = excluded.target, updated = excluded.updated WHERE transfers.uid != excluded.uid OR transfers.phase != excluded.phase OR transfers.since != excluded.since OR coalesce(transfers.checkpoint, -1) != coalesce(excluded.checkpoint, -1) OR transfers.target != excluded.target',
+        workspace, ref.workflow, ref.run, t.id, uid, t.node, t.from.worker, t.to, t.phase, since, t.publication?.checkpoint ?? null, now())
+    }
+    this.run(`UPDATE transfers SET phase = 'retired', updated = ? WHERE workspace = ? AND workflow = ? AND run = ? AND phase NOT IN (${TRANSFER_CLOSED_SQL}) AND uid NOT IN (${uids.map(() => '?').join(', ') || "''"})`, now(), workspace, ref.workflow, ref.run, ...uids)
+  }
+  private transferEvent(workspace: string, ref: RunRef, rec: RunRecord, t: Transfer, what: string) {
+    this.indexTransfers(workspace, ref, rec)
+    if (this.workers().coordination) this.event('transfer', { workspace, workflow: ref.workflow, run: ref.run, worker: t.to, detail: `transfer ${t.id} (${this.transferUid(rec, t)}) of ${t.node} from ${t.from.worker ?? 'the default'} to ${t.to}: ${what}`.slice(0, 500) })
+  }
+
+  // The source attempt's request (agdev core run transfer). Refused before anything is written when the target,
+  // copy, lane or a worker's release cannot carry it; the reducer refuses the rest (same worker, constraint,
+  // unresolved work). Accepted: the node waits on the transfer, the run's queued jobs are held back.
+  async requestTransfer(ws: Workspace, ref: RunRef, o: { node: string; to: string; reason: string; handoff: string; inputs?: string[]; attempt: string; by: string; via: string; receipt?: string }): Promise<{ record: RunRecord; transfer: Transfer; duplicate: boolean; notes: string[] }> {
+    const cfg = this.workers()
+    const space = await runSpace(ws, ref)
+    const rec = (await readRun(space, ref)).record
+    if (!rec) throw new RequestError(409, `run ${runKey(ref)} cannot be read`)
+    const seen = o.receipt ? rec.history.find(h => h.receipt === `transfer:${o.receipt}`) : undefined
+    if (!seen) {
+      const a = this.attemptRow(o.attempt)
+      if (!a || a.state === 'ended' || a.workspace !== ws.reg.id || a.workflow !== ref.workflow || a.run !== ref.run) throw new RequestError(409, `attempt ${o.attempt} is not an open attempt of run ${runKey(ref)}; a transfer is asked for by the attempt executing the node (WFE_ATTEMPT)`, { code: 'attempt-required' })
+      if (!cfg.workers[o.to]) throw new RequestError(404, `worker "${o.to}" is not a worker of this area (${Object.keys(cfg.workers).sort().join(', ')}); agdev core coordinate view lists them`, { code: 'worker-unknown' })
+      if (space.copyOf?.copyless && !isLocalNode(cfg, o.to)) throw new RequestError(409, `run ${runKey(ref)} has no working copy by declaration (execution.copy: none); only a local worker of this coordinator performs it, not ${o.to}`, { code: 'copyless-remote' })
+      if (space.copyOf?.treeless && !space.copyOf.copyless) throw new RequestError(409, `run ${runKey(ref)}'s working copy is missing here; nothing could be handed over`, { code: 'copy-missing' })
+      const lane = rec.executor.lane
+      if (lane && lane !== DEFAULT_LANE && !cfg.workers[o.to].lanes.includes(lane)) throw new RequestError(409, `run ${runKey(ref)} runs in lane ${lane}, which ${o.to} does not offer (${[DEFAULT_LANE, ...cfg.workers[o.to].lanes].join(', ')})`, { code: 'transfer-lane' })
+      for (const w of [a.worker ?? this.localWorker, o.to]) { const why = this.transferSupport(w); if (why) throw new RequestError(409, `${why}; the transfer is not recorded`, { code: 'transfer-unsupported', worker: w }) }
+    }
+    const r = await runOp(space, ref, { op: 'transfer.request', node: o.node, to: o.to, reason: o.reason, handoff: o.handoff, ...(o.inputs?.length ? { inputs: o.inputs } : {}), worker: this.nodeOf(rec), attempt: o.attempt, ...(o.receipt ? { receipt: `transfer:${o.receipt}` } : {}) } as never, { by: o.by, via: o.via })
+    const t = Object.values(r.record.transfers ?? {}).filter(x => x.node === o.node && x.from.attempt === o.attempt).at(-1)!
+    const notes: string[] = []
+    if (!r.duplicate) {
+      // Held back, not spent: the inputs stay owed and their jobs are restored after the take-up (continue).
+      const held = this.run('UPDATE jobs SET state = \'dropped\', note = ? WHERE workspace = ? AND workflow = ? AND run = ? AND state = \'queued\'', `transfer-held: transfer ${t.id} to ${t.to}; queued again by its input once the transfer no longer blocks it`, ws.reg.id, ref.workflow, ref.run)
+      if (Number(held.changes)) notes.push(`${held.changes} queued job${Number(held.changes) === 1 ? '' : 's'} of this run held back until the destination takes the transfer up.`)
+      this.transferEvent(ws.reg.id, ref, r.record, t, `requested by attempt ${o.attempt}: ${o.reason}`)
+    }
+    return { record: r.record, transfer: t, duplicate: !!r.duplicate, notes }
+  }
+  async withdrawTransfer(ws: Workspace, ref: RunRef, o: { transfer: string; reason: string; attempt: string; by: string; via: string }): Promise<RunRecord> {
+    const space = await runSpace(ws, ref)
+    const r = await runOp(space, ref, { op: 'transfer.withdraw', transfer: o.transfer, reason: o.reason, attempt: o.attempt } as never, { by: o.by, via: o.via })
+    const t = r.record.transfers?.[o.transfer]
+    if (t && !r.duplicate) this.transferEvent(ws.reg.id, ref, r.record, t, `withdrawn by its attempt: ${o.reason}`)
     return r.record
+  }
+  // An authorized resolution outside any attempt (the owner's shell, a person's page, a recovering agent). After it,
+  // what the record now owes is looked at again: publication of a retarget, coordination, a continuation.
+  async resolveTransfer(ws: Workspace, ref: RunRef, o: { transfer: string; action: 'withdraw' | 'proceed' | 'retarget'; to?: string; reason: string; by: string; via: string; authority: 'owner' | 'recovery' | 'person' | null }): Promise<{ record: RunRecord; notes: string[] }> {
+    if (!o.authority) throw new RequestError(403, `resolving transfer ${o.transfer} of run ${runKey(ref)} needs the owner's shell, a person's page or a recovery; this channel (${o.via}${process.env.WFE_ATTEMPT ? `, inside attempt ${process.env.WFE_ATTEMPT}` : ''}) is none of them. Nothing was changed.`, { code: 'transfer-authority' })
+    const cfg = this.workers()
+    if (o.action === 'retarget') {
+      if (!o.to || !cfg.workers[o.to]) throw new RequestError(404, `worker "${o.to ?? ''}" is not a worker of this area`, { code: 'worker-unknown' })
+      const why = this.transferSupport(o.to)
+      if (why) throw new RequestError(409, why, { code: 'transfer-unsupported', worker: o.to })
+    }
+    const space = await runSpace(ws, ref)
+    // A recovery resolves what it can establish (an uncertain source end, a refusal, a withdrawal); accepting an
+    // unverified copy as it is, or another destination, is the owner's or a person's.
+    if (o.authority === 'recovery') {
+      const cur = (await readRun(space, ref)).record?.transfers?.[o.transfer]
+      if (o.action === 'retarget' || (o.action === 'proceed' && cur?.phase === 'yielded')) throw new RequestError(403, `a recovery does not ${o.action === 'retarget' ? 'choose another destination' : 'accept an unverified source copy'} for transfer ${o.transfer}; that is the owner's (hand the hold over: agdev core run handoff). Nothing was changed.`, { code: 'transfer-authority' })
+    }
+    const r = await runOp(space, ref, { op: 'transfer.resolve', transfer: o.transfer, action: o.action, reason: o.reason, ...(o.to ? { to: o.to } : {}) } as never, { by: o.by, via: o.via })
+    const notes: string[] = []
+    const t = activeTransfer(r.record) ?? r.record.transfers?.[o.transfer]
+    if (t) this.transferEvent(ws.reg.id, ref, r.record, t, `${o.action}${o.to ? ` to ${o.to}` : ''} by ${o.by} (${o.authority}): ${o.reason}`)
+    if (o.action === 'withdraw' && !r.duplicate) {
+      // The node is running again with no attempt: the run continues where it is, by the resolution's own receipt.
+      if (!r.record.control.hold && hostOf(r.record.executor) === this.executor) { const j = this.enqueue(ws.reg.id, ref, 'resume', `transfer-withdrawn:${ws.reg.id}/${runKey(ref)}/${o.transfer}`, `resume: transfer ${o.transfer} withdrawn by ${o.by}: ${o.reason}`, this.nodeOf(r.record), this.stampOf(r.record)); notes.push(`Job ${j.id} continues ${t?.node ?? 'the node'} on ${this.nodeOf(r.record)}.`) }
+    }
+    notes.push(...await this.advanceTransfer(ws, ref))
+    return { record: (await readRun(space, ref)).record ?? r.record, notes }
+  }
+  // The source checkpoint of a transfer: the checkpoint after its source attempt (never an earlier one, never a
+  // later dispatch). Verified: published, or `nothing` without an error (nothing changed); a worker that holds no
+  // copy reports `nothing` with an error, which verifies nothing.
+  sourceCheckpoint(workspace: string, ref: RunRef, t: Transfer): CheckpointRow | null {
+    const attempt = t.yielded?.attempt ?? t.from.attempt
+    return this.one<CheckpointRow>('SELECT * FROM checkpoints WHERE workspace = ? AND workflow = ? AND run = ? AND attempt = ? ORDER BY id DESC LIMIT 1', workspace, ref.workflow, ref.run, attempt) ?? null
+  }
+  static verified(cp: CheckpointRow | null): boolean { return !!cp && (cp.state === 'published' || (cp.state === 'nothing' && !cp.error)) }
+
+  // One idempotent step for an open transfer, from whatever the record and the store say now (after a source end,
+  // a worker's publication, a decision, reconcile). Each effect re-reads the record and records under its lock.
+  async advanceTransfer(ws: Workspace, ref: RunRef): Promise<string[]> {
+    const notes: string[] = []
+    const space = await runSpace(ws, ref)
+    let rec = (await readRun(space, ref)).record
+    if (!rec || rec.cancelled) return notes
+    let t = activeTransfer(rec)
+    if (!t) { this.indexTransfers(ws.reg.id, ref, rec); return notes }
+    const cfg = this.workers()
+    // Clean end, publication unconfirmed: confirm the exact source checkpoint, or complete it once when the service
+    // stopped between the end and the checkpoint (local source only: a worker publishes its own copy).
+    if (t.phase === 'yielded') {
+      let cp = this.sourceCheckpoint(ws.reg.id, ref, t)
+      const src = this.attemptRow(t.yielded!.attempt)
+      if (!cp && src?.state === 'ended' && !this.isRemote(src.worker)) {
+        cp = await this.checkpoint(ws, ref, `after attempt ${src.id}: transfer ${t.id} (completed after a restart)`, src.id, src.baseline).catch(e => { notes.push(`transfer ${t!.id}: source publication failed: ${(e as Error).message}`); return null })
+      } else if (!cp && src?.state === 'ended' && this.isRemote(src.worker) && (src.worker ?? null) === (t.from.worker ?? null) && src.workspace === ws.reg.id && src.workflow === ref.workflow && src.run === ref.run) {
+        // ch-0012 p4: a remote source whose checkpoint row was never written (the service stopped between the end and
+        // the row): the worker finds what it owes only through that row (workerDue), so it is written now — for the
+        // verified source attempt only (the record's yielded attempt, this run, the worker the transfer names). The
+        // worker publishes from its own copy; one that holds none reports so, which verifies nothing.
+        cp = await this.checkpoint(ws, ref, `after attempt ${src.id}: transfer ${t.id} (owed to ${src.worker} after a restart)`, src.id, src.baseline).catch(e => { notes.push(`transfer ${t!.id}: source checkpoint not owed yet: ${(e as Error).message}`); return null })
+      } else if (cp && cp.mode !== 'worker' && !ExecStore.verified(cp) && cp.state !== 'nothing') {
+        cp = await this.publishCheckpoint(cp.id).catch(e => { notes.push(`transfer ${t!.id}: source publication retry: ${(e as Error).message}`); return cp })
+      }
+      if (!ExecStore.verified(cp)) {
+        notes.push(`transfer ${t.id}: source publication ${cp ? `checkpoint ${cp.id} is ${cp.state}${cp.error ? ` (${cp.error})` : ''}` : 'not made yet'}; ${cp?.mode === 'worker' || this.isRemote(src?.worker ?? null) ? `worker ${src?.worker ?? '?'} publishes it from its copy (its reconcile retries)` : !src || src.state !== 'ended' ? `the source attempt ${t.yielded!.attempt} is ${src ? src.state : 'not in this store'}; nothing is published before its end` : 'WFE retries it'}${cp?.state === 'nothing' && cp.error ? '; a missing copy is accepted only by an authorized resolution (agdev core run transfer-resolve --proceed)' : ''}`)
+        this.indexTransfers(ws.reg.id, ref, rec)
+        return notes
+      }
+      rec = (await runOp(space, ref, { op: 'transfer.publish', transfer: t.id, checkpoint: cp!.id, state: cp!.state === 'published' ? 'published' : 'nothing', ...(cp!.mode === 'worker' ? { note: `published by ${src?.worker ?? 'the source worker'} and aligned on the coordinator` } : {}), receipt: `transfer-publish:${t.id}:${cp!.id}` } as never, { by: this.executor, via: 'exec' })).record
+      t = activeTransfer(rec)!
+      this.transferEvent(ws.reg.id, ref, rec, t, `source copy verified (checkpoint ${cp!.id}, ${cp!.state})`)
+      notes.push(`transfer ${t.id}: source publication verified (checkpoint ${cp!.id})`)
+    }
+    // Published, no decision: coordination decides (its view and needs list it); without coordination WFE assigns it
+    // under the same checks, as a movable placement (no person's pin).
+    if (t.phase === 'published' && !cfg.coordination) {
+      try {
+        rec = (await runOp(space, ref, { op: 'run.assign', node: t.to, reason: `transfer ${t.id}: ${t.reason} (automatic: this area has no coordination)`, receipt: `transfer-assign:${t.id}` } as never, { by: this.executor, via: 'transfer' })).record
+        notes.push(...this.replaced(ws.reg.id, ref, this.stampOf(rec), `transfer ${t.id} moved it to ${t.to}`))
+        t = activeTransfer(rec)!
+        this.indexTransfers(ws.reg.id, ref, rec)
+        notes.push(`transfer ${t.id}: assigned to ${t.to} (automatic)`)
+      } catch (e) { notes.push(`transfer ${t.id}: not assigned: ${(e as Error).message}`); this.indexTransfers(ws.reg.id, ref, rec); return notes }
+    }
+    if (t.phase === 'published') { this.indexTransfers(ws.reg.id, ref, rec); if (cfg.coordination) await this.ensureCoordination().catch(() => null); return notes }
+    // Assigned: one continuation on the destination (continue derives it from the record).
+    if (t.phase === 'assigned') {
+      this.indexTransfers(ws.reg.id, ref, rec)
+      const c = await this.continue(space, ref)
+      if (c.job) notes.push(`transfer ${t.id}: job ${c.job.id} (${c.job.receipt}) for ${t.to}`)
+      else notes.push(`transfer ${t.id}: no job queued: ${c.why}`)
+      return notes
+    }
+    this.indexTransfers(ws.reg.id, ref, rec)
+    return notes
+  }
+  // ch-0012 p4 (docs/observation.md *Worker transfers*): what this store holds about one transfer, read only, for
+  // the observation and the inspection. Raw rows, never the scheduler's verdicts (except `awaitingDecision`, carried
+  // for comparison): Observer decides from these whether an effect is missing.
+  transferEvidence(workspace: string, ref: RunRef, rec: RunRecord, t: Transfer): TransferStoreEvidence {
+    const uid = this.transferUid(rec, t)
+    const index = this.one<TransferRow>('SELECT * FROM transfers WHERE workspace = ? AND workflow = ? AND run = ? AND transfer = ?', workspace, ref.workflow, ref.run, t.id) ?? null
+    const cp = t.yielded ? this.sourceCheckpoint(workspace, ref, t) : null
+    const entered = transferPhaseEntry(rec.history, t)
+    const from = entered?.at ?? t.at
+    const decisions = this.all<DecisionRow>('SELECT * FROM decisions WHERE workspace = ? AND workflow = ? AND run = ? AND at >= ? AND action != \'note\' ORDER BY id', workspace, ref.workflow, ref.run, from)
+    const d = [...decisions].reverse().find(x => x.state === 'applied') ?? null
+    const rc = d?.reconsider ? JSON.parse(d.reconsider) as Reconsider : null
+    // Every event after the deferral of a kind it named, taken or not: consumption does not undo that it happened.
+    const due = d?.action === 'defer' && rc?.on?.length ? this.one<CoordinationEventRow>(`SELECT * FROM coordination_events WHERE at > ? AND kind IN (${rc.on.map(() => '?').join(', ')}) ORDER BY id LIMIT 1`, d.at, ...rc.on) ?? null : null
+    const owed = t.phase === 'assigned' ? `transfer:${ref.workflow}/${ref.run}/${t.id}@${t.launches.length}` : null
+    const jobs = this.all<JobRow>('SELECT * FROM jobs WHERE workspace = ? AND workflow = ? AND run = ? AND (state IN (\'queued\', \'claimed\') OR receipt LIKE ? OR (created >= ? AND note LIKE \'transfer-held%\')) ORDER BY id', workspace, ref.workflow, ref.run, `transfer:%/${t.id}@%`, t.at)
+    const last = t.launches.at(-1)
+    const attempt = last ? this.attemptRow(last.attempt) ?? null : null
+    const claimAttempt = jobs.find(j => j.state === 'claimed')?.attempt
+    const claimed = claimAttempt ? this.attemptRow(claimAttempt) ?? null : null
+    const states = this.workersState()
+    const worker = (id: string | null) => {
+      const w = states.find(x => x.id === (id ?? this.workers().default))
+      return w ? { id: w.id, state: w.state, accepting: w.accepting, heartbeatAt: w.at, transfer: this.transferSupport(w.id) === null, local: w.local } : null
+    }
+    const cfg = this.workers()
+    return {
+      uid, index: index ? { phase: index.phase, since: index.since, uid: index.uid, target: index.target, updated: index.updated } : null,
+      checkpoint: cp ? { id: cp.id, attempt: cp.attempt, state: cp.state, mode: cp.mode, error: cp.error, created: cp.created, updated: cp.updated, verified: ExecStore.verified(cp) } : null,
+      decisions: decisions.slice(-5).map(x => ({ id: x.id, at: x.at, by: x.by, action: x.action, worker: x.worker, scope: x.scope, job: x.job, state: x.state, reconsider: x.reconsider ? JSON.parse(x.reconsider) as Reconsider : null })),
+      decision: d ? { id: d.id, at: d.at, by: d.by, action: d.action, worker: d.worker, scope: d.scope, job: d.job, state: d.state, reconsider: rc } : null,
+      dueEvent: due ? { id: due.id, kind: due.kind, at: due.at, taken: !!due.taken_by } : null,
+      owed, jobs: jobs.map(j => ({ id: j.id, receipt: j.receipt, kind: j.kind, state: j.state, worker: j.worker, decision: j.decision, decisionId: j.decision_id, deferUntil: j.defer_until, note: j.note, created: j.created, claimed: j.claimed, attempt: j.attempt, owedReceipt: !!owed && j.receipt === owed })),
+      attempt: attempt ? { id: attempt.id, worker: attempt.worker, state: attempt.state, began: attempt.began, ended: attempt.ended, outcome: attempt.outcome } : null,
+      sourceAttempt: (() => { const a = this.attemptRow(t.yielded?.attempt ?? t.from.attempt); return a ? { id: a.id, worker: a.worker, state: a.state, began: a.began, ended: a.ended, outcome: a.outcome } : null })(),
+      claim: claimed ? { id: claimed.id, worker: claimed.worker, state: claimed.state, began: claimed.began, ended: claimed.ended } : null,
+      source: worker(t.from.worker), target: worker(t.to),
+      coordination: !!cfg.coordination, awaitingDecision: cfg.coordination && t.phase === 'published' ? this.transfersAwaitingDecision().some(x => x.workspace === workspace && x.workflow === ref.workflow && x.run === ref.run && x.transfer === t.id) : null,
+      repairs: this.transferRepairs(uid),
+    }
+  }
+
+  // ---- transfer repair (ch-0012 p4, docs/runs.md *Repairing a stalled transfer*) -------------------------------
+  //
+  // The recovery role's guarded request that WFE restore ONE missing effect of a transfer, through the same routines
+  // as the normal path, each phase-specific (never a broad advance that could apply a later effect outside the
+  // inspected basis). Journal: `transfer_repairs`, created on first use (no store version change, so P3's rollback
+  // boundary stays store v14). Receipt `transfer-repair:<incident>:<transfer uid>:<effect>:<phase seq>:g<generation>`.
+  private _trepairs = false
+  private ensureTransferRepairs() {
+    if (this._trepairs) return
+    this.db.exec(`CREATE TABLE IF NOT EXISTS transfer_repairs (receipt TEXT PRIMARY KEY, uid TEXT NOT NULL, incident TEXT NOT NULL, effect TEXT NOT NULL, basis TEXT NOT NULL,
+      by TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS transfer_repairs_uid ON transfer_repairs (uid);`)
+    this._trepairs = true
+  }
+  transferRepairs(uid: string): TransferRepairRow[] {
+    this.ensureTransferRepairs()
+    return this.all<{ receipt: string; uid: string; incident: string; effect: string; basis: string; by: string; state: TransferRepairRow['state']; outcome: string; detail: string | null; updated: string }>('SELECT * FROM transfer_repairs WHERE uid = ? ORDER BY created', uid)
+      .map(r => ({ receipt: r.receipt, uid: r.uid, incident: r.incident, effect: r.effect, basis: JSON.parse(r.basis) as TransferBasis, by: r.by, state: r.state, outcome: r.outcome, detail: (r.detail ?? '').slice(0, 500), at: r.updated }))
+  }
+  // The one effect the evidence allows now, with what must hold for it, or why none.
+  static proposeTransferRepair(rec: RunRecord, f: import('./observe.ts').TransferFacts | null): TransferProposal {
+    const none = (why: string, basis: TransferBasis | null = null): TransferProposal => ({ effect: 'none', why, prerequisites: [], basis })
+    if (!f) return none('the run has no transfer')
+    const basis: TransferBasis = { transfer: f.uid ?? f.id, phase: f.phase, phaseSeq: f.entered?.seq ?? null, generation: f.generation, revision: f.placement.revision }
+    if (!f.open) return none(`transfer ${f.id} is ${f.phase}: nothing is owed`, basis)
+    if (rec.cancelled) return none('the run is cancelled', basis)
+    if (rec.control.hold) return none(`the run is held (${rec.control.hold.kind}${rec.control.hold.cause ? `, ${rec.control.hold.cause.code}` : ''}): ${rec.control.hold.kind === 'stopped' || rec.control.hold.handoff ? 'a person\'s hold stays theirs' : 'ordinary recovery lifts it (agdev core run recover), not a transfer repair'}`, basis)
+    if (rec.control.stop) return none('a stop is pending', basis)
+    if (rec.control.attempt) return none(`attempt ${rec.control.attempt.id} is open: it moves the transfer itself`, basis)
+    if (!f.store) return none(`the executor's store cannot be read: ${f.unavailable.store ?? 'unknown'}`, basis)
+    if (f.contradictions.some(c => !c.startsWith('index ') && !c.includes('publication is not recorded'))) return none(`the evidence disagrees (${f.contradictions.join('; ')}): inspect again later`, basis)
+    const st = f.store
+    const cp = st.checkpoint
+    const pre = (...p: string[]) => p
+    switch (f.phase) {
+      case 'yielded': {
+        if (!cp) {
+          if (st.sourceAttempt && st.sourceAttempt.state !== 'ended') return none(`the source attempt ${st.sourceAttempt.id} is ${st.sourceAttempt.state}; its end makes the checkpoint`, basis)
+          return { effect: 'resubmit-checkpoint', why: `no checkpoint of the source attempt ${f.yielded?.attempt} exists: ${st.source && !st.source.local ? `owe it to ${st.source.id} (its due path publishes from its own copy)` : 'WFE makes and publishes it'}`, prerequisites: pre('the source attempt ended', 'still no checkpoint of it', 'phase still yielded at the same entry'), basis }
+        }
+        if (cp.verified) return { effect: 'record-publication', why: `checkpoint ${cp.id} is ${cp.state}; the transfer's publication is not recorded`, prerequisites: pre(`checkpoint ${cp.id} still verified`, 'phase still yielded at the same entry'), basis }
+        if (cp.state === 'nothing' && cp.error) return none(`checkpoint ${cp.id}: ${cp.error} — only the owner accepts a missing copy (agdev core run transfer-resolve --proceed)`, basis)
+        if (cp.mode === 'worker') return none(`checkpoint ${cp.id} (${cp.state}) is published by worker ${st.source?.id ?? '?'} from its own copy; it is owed there already (its due path retries)`, basis)
+        return { effect: 'resubmit-checkpoint', why: `checkpoint ${cp.id} is ${cp.state}${cp.error ? ` (${cp.error})` : ''}: WFE publishes it again`, prerequisites: pre(`checkpoint ${cp.id} not verified`, 'phase still yielded at the same entry'), basis }
+      }
+      case 'published': {
+        if (st.coordination) {
+          if (!st.index || st.index.phase !== 'published' || st.index.uid !== st.uid) return { effect: 'restore-need', why: `coordination cannot see the transfer (index ${st.index ? `${st.index.phase}, ${st.index.uid}` : 'row missing'}): rewrite the row from the record and ask coordination to look`, prerequisites: pre('phase still published at the same entry'), basis }
+          return none('the need is visible to coordination; its decision is coordination\'s (agdev core coordinate view)', basis)
+        }
+        if (f.placement.constraint && f.placement.constraint.node !== f.target) return none(`the run must be performed on ${f.placement.constraint.node} (${f.placement.constraint.source}): only the owner amends or retargets`, basis)
+        return { effect: 'derive-assignment', why: `no coordination here: WFE's automatic assignment to ${f.target} is owed`, prerequisites: pre('phase still published at the same entry', 'placement revision unchanged'), basis }
+      }
+      case 'assigned': {
+        const open = st.jobs.filter(j => j.state === 'queued' || j.state === 'claimed')
+        if (open.length) return none(`job ${open.at(-1)!.id} (${open.at(-1)!.receipt}, ${open.at(-1)!.state}) is the continuation; admission and the claim go on`, basis)
+        return { effect: 'derive-continuation', why: `assigned to ${f.target} with no open job and no attempt: the continuation ${st.owed} is owed`, prerequisites: pre('no open job', 'no open attempt', 'phase still assigned at the same entry and generation'), basis }
+      }
+      default: return none(`transfer ${f.id} is ${f.phase}: ${f.next.holder} — ${f.next.text}`, basis)
+    }
+  }
+  // The run's record for an inspection or a repair (one place, read under no lock: the repair's own effects re-read it
+  // under the run's lock through runOp and continue).
+  protected async transferRecord(ws: Workspace, ref: RunRef): Promise<RunRecord> {
+    const rec = (await readRun(await runSpace(ws, ref), ref)).record
+    if (!rec) throw new RequestError(409, `run ${runKey(ref)} cannot be read`)
+    return rec
+  }
+  async inspectTransfer(ws: Workspace, ref: RunRef): Promise<TransferInspection> {
+    const rec = await this.transferRecord(ws, ref)
+    const { transferFacts, creationOf } = await import('./observe.ts')
+    const uid = runUid(rec, creationOf(rec))
+    const facts = transferFacts(rec, ws.reg.id, ref, this, uid)
+    const f = facts.find(x => x.open) ?? facts.at(-1) ?? null
+    return { run: uid, ref: runKey(ref), workspace: ws.reg.id, recordSeq: rec.seq, transfer: f, proposal: ExecStore.proposeTransferRepair(rec, f),
+      record: { hold: rec.control.hold?.kind ?? null, stop: !!rec.control.stop, cancelled: !!rec.cancelled, attempt: rec.control.attempt?.id ?? null } }
+  }
+  async repairTransfer(ws: Workspace, ref: RunRef, o: { transfer: string; effect: string; phaseSeq: number; generation: number; revision: string; incident: string; reason: string; actor: { by: string; attempt: string; run: string } }): Promise<TransferRepairResult> {
+    if (!o.incident.trim() || !o.reason.trim()) throw new RequestError(400, 'a repair names its incident and its reason', { code: 'repair-shape' })
+    if (!(TRANSFER_REPAIR_EFFECTS as readonly string[]).includes(o.effect)) throw new RequestError(400, `effect is one of ${TRANSFER_REPAIR_EFFECTS.join(', ')}`, { code: 'repair-shape' })
+    const key = join(this.ctx.area, '.local', 'exec', 'transfer-repair', createHash('sha256').update(o.transfer).digest('hex').slice(0, 24))
+    mkdirSync(dirname(key), { recursive: true })
+    try { return await withLock(key, () => this.repairTransferLocked(ws, ref, o), { what: `the repair of transfer ${o.transfer}`, timeoutMs: 20_000 }) } catch (e) {
+      if (e instanceof LockTimeout) throw new RequestError(409, `another repair of ${o.transfer} runs now; inspect again and repeat with the fresh evidence`, { code: 'repair-busy' })
+      throw e
+    }
+  }
+  private async repairTransferLocked(ws: Workspace, ref: RunRef, o: Parameters<ExecStore['repairTransfer']>[2]): Promise<TransferRepairResult> {
+    this.ensureTransferRepairs()
+    const receipt = `transfer-repair:${o.incident}:${o.transfer}:${o.effect}:${o.phaseSeq}:g${o.generation}`
+    const ins = await this.inspectTransfer(ws, ref)
+    const prior = this.one<{ state: TransferRepairRow['state']; outcome: string; detail: string | null; effect: string }>('SELECT * FROM transfer_repairs WHERE receipt = ?', receipt)
+    if (prior && prior.state !== 'started') return { receipt, effect: prior.effect, outcome: prior.outcome, state: prior.state, written: false, recorded: true, detail: prior.detail ?? '', inspection: ins }
+    const refuse = (code: string, why: string): TransferRepairResult => ({ receipt, effect: o.effect, outcome: code, state: 'refused', written: false, recorded: false, detail: why, inspection: ins })
+    const f = ins.transfer
+    const b = ins.proposal.basis
+    if (!f || !b || b.transfer !== o.transfer) return refuse('transfer-changed', `the run's transfer is ${b?.transfer ?? 'none'}, not ${o.transfer}`)
+    // A started row whose effect is durably there (a crash after the effect, before the answer) is settled from that proof.
+    const proof = (): string | null => {
+      const st = f.store
+      switch (o.effect) {
+        case 'resubmit-checkpoint': return st?.checkpoint && (st.checkpoint.verified || st.checkpoint.mode === 'worker' && st.checkpoint.state === 'pending') ? `checkpoint ${st.checkpoint.id} is ${st.checkpoint.state}` : f.phase !== 'yielded' ? `the transfer is ${f.phase}` : null
+        case 'record-publication': return f.phase !== 'yielded' ? `the publication is recorded (${f.phase})` : null
+        case 'restore-need': return st?.index?.phase === 'published' && st.index.uid === st.uid ? 'the index shows the published transfer' : f.phase !== 'published' ? `the transfer is ${f.phase}` : null
+        case 'derive-assignment': return f.phase !== 'published' ? `the transfer is ${f.phase}` : null
+        case 'derive-continuation': { const j = st?.jobs.find(x => x.state === 'queued' || x.state === 'claimed'); return j ? `job ${j.id} (${j.receipt}) is ${j.state}` : f.phase !== 'assigned' || f.generation !== o.generation ? `the transfer is ${f.phase} (generation ${f.generation})` : null }
+      }
+      return null
+    }
+    if (prior) {
+      const p = proof()
+      if (p) { this.run('UPDATE transfer_repairs SET state = \'done\', outcome = ?, detail = coalesce(detail, \'\') || ?, updated = ? WHERE receipt = ?', 'applied', `\nsettled from its durable proof after an interruption: ${p}`, now(), receipt); return { receipt, effect: o.effect, outcome: 'applied', state: 'done', written: false, recorded: true, detail: `settled from its durable proof: ${p}`, inspection: ins } }
+    }
+    // The target as the caller saw it, or nothing is written.
+    if (b.phaseSeq !== o.phaseSeq || b.generation !== o.generation || b.revision !== o.revision) return refuse('stale', `the transfer moved since the evidence you acted on: phase ${b.phase} entered at seq ${b.phaseSeq} (you saw ${o.phaseSeq}), generation ${b.generation} (${o.generation}), placement ${b.revision} (${o.revision}); inspect again`)
+    if (ins.proposal.effect === 'none') return refuse('no-repair', ins.proposal.why)
+    if (ins.proposal.effect !== o.effect) return refuse('other-effect', `the evidence allows ${ins.proposal.effect} now, not ${o.effect}: ${ins.proposal.why}`)
+    const at = now()
+    if (!prior) this.run('INSERT INTO transfer_repairs (receipt, uid, incident, effect, basis, by, actor, reason, state, outcome, detail, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'started\', \'started\', ?, ?, ?)',
+      receipt, o.transfer, o.incident, o.effect, JSON.stringify(b), o.actor.by, JSON.stringify(o.actor), o.reason.slice(0, 1000), ins.proposal.why.slice(0, 500), at, at)
+    const notes: string[] = []
+    let state: 'done' | 'refused' = 'done'
+    try {
+      const rec = await this.transferRecord(ws, ref)
+      const t = activeTransfer(rec)!
+      const space = () => runSpace(ws, ref)
+      switch (o.effect as TransferRepairEffect) {
+        case 'resubmit-checkpoint': {
+          const cp = this.sourceCheckpoint(ws.reg.id, ref, t)
+          const src = this.attemptRow(t.yielded!.attempt)
+          if (!cp && src?.state === 'ended') { const c = await this.checkpoint(ws, ref, `after attempt ${src.id}: transfer ${t.id} (repair ${o.incident})`, src.id, src.baseline); notes.push(`checkpoint ${c.id} ${c.mode === 'worker' ? `owed to ${src.worker} (its due path publishes it)` : c.state}`) }
+          else if (cp && cp.mode !== 'worker') { const c = await this.publishCheckpoint(cp.id); notes.push(`checkpoint ${c.id} ${c.state}${c.error ? ` (${c.error})` : ''}`) }
+          else notes.push('nothing to resubmit (the evidence changed under the lock)')
+          break
+        }
+        case 'record-publication': {
+          const cp = this.sourceCheckpoint(ws.reg.id, ref, t)!
+          const src = this.attemptRow(t.yielded!.attempt)
+          const r2 = (await runOp(await space(), ref, { op: 'transfer.publish', transfer: t.id, checkpoint: cp.id, state: cp.state === 'published' ? 'published' : 'nothing', ...(cp.mode === 'worker' ? { note: `published by ${src?.worker ?? 'the source worker'} and aligned on the coordinator` } : {}), receipt: `transfer-publish:${t.id}:${cp.id}` } as never, { by: this.executor, via: 'exec' })).record
+          this.transferEvent(ws.reg.id, ref, r2, activeTransfer(r2)!, `source copy verified (checkpoint ${cp.id}, ${cp.state}; repair ${o.incident})`)
+          notes.push(`transfer ${t.id}: publication recorded (checkpoint ${cp.id})`)
+          break
+        }
+        case 'restore-need': {
+          this.indexTransfers(ws.reg.id, ref, rec)
+          this.event('reconsider', { workspace: ws.reg.id, workflow: ref.workflow, run: ref.run, worker: t.to, detail: `transfer ${t.id} (${o.transfer}) of ${t.node} to ${t.to} is published and awaits a decision (repair ${o.incident})`.slice(0, 500) })
+          await this.ensureCoordination().catch(() => null)
+          notes.push(`index rewritten from the record; coordination asked to look (reconsider event)`)
+          break
+        }
+        case 'derive-assignment': {
+          const r2 = (await runOp(await space(), ref, { op: 'run.assign', node: t.to, reason: `transfer ${t.id}: ${t.reason} (automatic: this area has no coordination; repair ${o.incident})`, receipt: `transfer-assign:${t.id}` } as never, { by: this.executor, via: 'transfer' })).record
+          notes.push(...this.replaced(ws.reg.id, ref, this.stampOf(r2), `transfer ${t.id} moved it to ${t.to}`))
+          this.indexTransfers(ws.reg.id, ref, r2)
+          notes.push(`transfer ${t.id}: assigned to ${t.to}`)
+          break
+        }
+        case 'derive-continuation': {
+          const c = await this.continue(await space(), ref)
+          notes.push(c.job ? `job ${c.job.id} (${c.job.receipt}, ${c.job.state}) for ${t.to}` : `no job queued: ${c.why}`)
+          if (!c.job) state = 'refused'
+          break
+        }
+      }
+    } catch (e) { notes.push(`the ${o.effect} failed: ${(e as Error).message.slice(0, 300)}`); state = 'refused' }
+    const after = await this.inspectTransfer(ws, ref)
+    const outcome = state === 'refused' ? 'not-applied' : 'applied'
+    this.run('UPDATE transfer_repairs SET state = ?, outcome = ?, detail = ?, updated = ? WHERE receipt = ?', state, outcome, [ins.proposal.why, ...notes].join('\n').slice(0, 2000), now(), receipt)
+    return { receipt, effect: o.effect, outcome, state, written: true, recorded: true, detail: [ins.proposal.why, ...notes].join('\n'), inspection: after }
+  }
+  // What the coordination view shows of open transfers (from the index, refreshed by reconcile).
+  openTransfers(): TransferRow[] { return this.all<TransferRow>(`SELECT * FROM transfers WHERE phase NOT IN (${TRANSFER_CLOSED_SQL}) ORDER BY since`) }
+  // A transfer that needs coordination's decision: published, and no decision about the run since it was published
+  // that still stands (a deferral not due yet, a refusal). An unavailable target does not make it ask again: the
+  // decision's reconsideration (until, on worker-available) does.
+  // ch-0012 p4: only a disposition of this transfer counts — a deferral of the run (indefinite: until a later decision;
+  // with `until` or `on`: until it is due), or an assignment, start or refusal naming its target (the index may lag the
+  // record by a reconcile). A standing start on the source, a no-op assignment to where the run already is, or a note
+  // never suppresses a still-published transfer. A deferral's named event is read from the durable event log, taken
+  // or not: a turn that consumed the event without deciding, or a restart, does not make the need disappear.
+  transfersAwaitingDecision(): TransferRow[] {
+    const t = now()
+    return this.all<TransferRow>('SELECT * FROM transfers WHERE phase = \'published\' ORDER BY since').filter(x => {
+      const d = this.one<DecisionRow>('SELECT * FROM decisions WHERE workspace = ? AND workflow = ? AND run = ? AND state = \'applied\' AND at >= ? AND (action = \'defer\' OR (action IN (\'refuse\', \'assign\', \'start\') AND worker = ?)) ORDER BY id DESC LIMIT 1', x.workspace, x.workflow, x.run, x.since, x.target)
+      if (!d) return true
+      if (d.action !== 'defer') return false
+      const rc = d.reconsider ? JSON.parse(d.reconsider) as Reconsider : {}
+      if (rc.until && rc.until <= t) return true
+      return !!rc.on?.length && !!this.one(`SELECT 1 FROM coordination_events WHERE at > ? AND kind IN (${rc.on.map(() => '?').join(', ')}) LIMIT 1`, d.at, ...rc.on)
+    })
   }
 
   // project_migration p7: every run of this area that an execution host
@@ -1747,7 +2352,7 @@ export class ExecStore {
       if (job) throw new RequestError(409, `run ${runKey(ref)} is not held and job ${job.id} (${job.kind}) is ${job.state}: its continuation is owned`, { code: 'recover-owned' })
     }
     const r = await runOp(space, ref, { op: 'run.recover', incident: o.incident, attempt: o.attempt, reason: o.reason, ...(agent ? { agent } : {}), receipt } as never, { by, via: o.via, expectSeq: o.expectSeq })
-    const job = hostOf(r.record.executor) === this.executor ? this.enqueue(ws.reg.id, ref, 'resume', `recover:${ws.reg.id}/${runKey(ref)}/${o.incident}/${o.attempt}`, `recover: incident ${o.incident} (${o.reason})`, this.nodeOf(r.record)) : null
+    const job = hostOf(r.record.executor) === this.executor ? this.enqueue(ws.reg.id, ref, 'resume', `recover:${ws.reg.id}/${runKey(ref)}/${o.incident}/${o.attempt}`, `recover: incident ${o.incident} (${o.reason})`, this.nodeOf(r.record), this.stampOf(r.record)) : null
     return { record: r.record, job, duplicate: !!r.duplicate }
   }
 
@@ -1763,7 +2368,7 @@ export class ExecStore {
     if (r.record.presentations) {
       const { Presenter } = await import('./present.ts')
       const pr = new Presenter({ registryFile: this.ctx.registryFile, area: this.ctx.area, by })
-      try { cleanup = await pr.stop(ws, ref, 'all', { by }) } catch (e) { cleanup = [{ presentation: '*', ok: false, detail: (e as Error).message }] } finally { pr.close() }
+      try { cleanup = await pr.stop(ws, ref, 'all', { by, waitMs: 20_000 }) } catch (e) { cleanup = [{ presentation: '*', ok: false, detail: (e as Error).message }] } finally { pr.close() }
     }
     // What its human reviews started (p17) is stopped through the owning runs.
     for (const v of Object.values(r.record.reviews ?? {}).filter(hostOwes)) {
@@ -1886,6 +2491,14 @@ export class ExecStore {
       if (typeof aligned === 'string') { state = 'attention'; error = `published by ${worker}, but the coordinator's record copy could not follow: ${aligned}` }
     }
     this.run('UPDATE checkpoints SET state = ?, steps = ?, error = ?, updated = ? WHERE id = ?', state, JSON.stringify(result.steps), error, now(), id)
+    // ch-0012 p3: a remote source's publication of a transfer, reported and aligned: the transfer goes on.
+    if (state === 'published' || state === 'nothing') {
+      const ws = await this.workspace(cp.workspace).catch(() => null)
+      const ref = { workflow: cp.workflow, run: cp.run }
+      const rec = ws ? (await readRun(ws, ref).catch(() => ({ record: undefined }))).record : undefined
+      const t = rec ? activeTransfer(rec) : null
+      if (ws && t && t.phase === 'yielded' && t.yielded?.attempt === cp.attempt) for (const n of await this.advanceTransfer(ws, ref).catch(e => [`transfer ${t.id}: ${(e as Error).message}`])) console.error(`[wfe] ${runKey(ref)}: ${n}`)
+    }
     return this.one<CheckpointRow>('SELECT * FROM checkpoints WHERE id = ?', id)!
   }
 
@@ -2113,6 +2726,8 @@ export class ExecStore {
       notes.push(`attempt ${a.id} (${a.workflow}/${a.run}): process gone; recorded ${r.outcome}`)
     }
     const reg = await loadRegistry(this.ctx.registryFile)
+    // ch-0012 p4: runs the index still lists as transferring (a record that no longer names its transfer retires it).
+    const indexed = new Set(this.openTransfers().map(x => `${x.workspace}\0${x.workflow}\0${x.run}`))
     for (const w of reg.workspaces) {
       if (!(await available(w))) continue
       const ws = new Workspace(w)
@@ -2128,6 +2743,13 @@ export class ExecStore {
           rec = (await readRun(ws, ref)).record
         }
         if (s.executorHost !== this.executor) continue
+        // ch-0012 p3: an open transfer is advanced from its last durable fact (publication, policy, continuation),
+        // whether or not the run is held; the index is rewritten from the record.
+        if (rec?.transfers) {
+          if (activeTransfer(rec) && !rec.control.attempt) for (const n of await this.advanceTransfer(ws, ref).catch(e => [`${(e as Error).message}`])) notes.push(`${w.id} ${s.ref}: ${n}`)
+          else this.indexTransfers(w.id, ref, rec)
+          rec = (await readRun(ws, ref)).record
+        } else if (rec && indexed.has(`${w.id}\0${s.workflow}\0${s.run}`)) this.indexTransfers(w.id, ref, rec)
         if (!rec || rec.cancelled || rec.control.hold || rec.control.attempt) continue
         const jobs = this.all<JobRow>('SELECT * FROM jobs WHERE workspace = ? AND workflow = ? AND run = ?', w.id, s.workflow, s.run)
         // Whatever the record owes whose job was lost or never queued (chat_stall p1).
@@ -2140,7 +2762,7 @@ export class ExecStore {
         if (lift && (!lastEnd || lift.seq > lastEnd.seq) && rec.execution.state !== 'completed' && !jobs.some(x => x.state === 'queued' || x.state === 'claimed')) {
           const receipt = lift.op === 'run.resume' ? `resume:${w.id}/${s.ref}/${lift.seq}` : `recover:${w.id}/${s.ref}/${String((lift as { incident?: string }).incident)}/${String((lift as { attempt?: string }).attempt)}`
           if (!this.one<JobRow>('SELECT * FROM jobs WHERE receipt = ?', receipt)) {
-            this.enqueue(w.id, ref, 'resume', receipt, `${lift.op === 'run.resume' ? 'resume' : 'recover'}: queued again (its job was lost after seq ${lift.seq})`, this.nodeOf(rec))
+            this.enqueue(w.id, ref, 'resume', receipt, `${lift.op === 'run.resume' ? 'resume' : 'recover'}: queued again (its job was lost after seq ${lift.seq})`, this.nodeOf(rec), this.stampOf(rec))
             notes.push(`${w.id} ${s.ref}: ${lift.op} at seq ${lift.seq} queued again`)
           }
         }
@@ -2163,16 +2785,28 @@ export class ExecStore {
 
   // The latest standing decision about a run (a `start` or `defer` of scope
   // `run`, applied, on this worker), or null.
-  private standing(workspace: string, ref: RunRef, worker: string): DecisionRow | null {
+  // ch-0012 p1: a start stands only for the placement it was made at — the same revision, or (a row from before
+  // revisions were kept) made after the run's last placement change. A deferral is about time, not place: it stands.
+  private standing(workspace: string, ref: RunRef, worker: string, stamp: PlacementStamp | null = null): DecisionRow | null {
     const d = this.one<DecisionRow>('SELECT * FROM decisions WHERE workspace = ? AND workflow = ? AND run = ? AND action IN (\'start\', \'defer\') AND state = \'applied\' ORDER BY id DESC LIMIT 1', workspace, ref.workflow, ref.run)
     if (!d || d.scope !== 'run') return null
-    return d.worker === null || d.worker === worker ? d : null
+    if (!(d.worker === null || d.worker === worker)) return null
+    if (d.action === 'start' && !this.boundHolds(d, stamp)) return null
+    return d
+  }
+  // Whether a start decision still authorizes the run's current placement (ch-0012 p1). Without a stamp (a caller
+  // that did not read the record) only a revisioned decision is trusted no further than its worker.
+  boundHolds(d: Pick<DecisionRow, 'placement' | 'at' | 'worker'>, stamp: PlacementStamp | null): boolean {
+    if (!stamp) return true
+    if (d.worker && d.worker !== stamp.node) return false
+    if (d.placement) return d.placement === stamp.revision
+    return Date.parse(d.at) >= Date.parse(stamp.since)
   }
   // Applies a run's standing decision to a job that has none yet; returns
   // what it did, or null when the job keeps awaiting a decision.
-  private standingAdmission(job: JobRow, worker: string): { ok: boolean; decision: number } | null {
+  private standingAdmission(job: JobRow, worker: string, stamp: PlacementStamp | null = null): { ok: boolean; decision: number } | null {
     if (job.decision) return null
-    const d = this.standing(job.workspace, { workflow: job.workflow, run: job.run }, worker)
+    const d = this.standing(job.workspace, { workflow: job.workflow, run: job.run }, worker, stamp)
     if (!d) return null
     const rc = d.reconsider ? JSON.parse(d.reconsider) as Reconsider : {}
     this.run('UPDATE jobs SET decision = ?, decision_id = ?, defer_until = ? WHERE id = ? AND state = \'queued\' AND decision IS NULL', d.action, d.id, d.action === 'defer' ? rc.until ?? null : null, job.id)
@@ -2186,10 +2820,13 @@ export class ExecStore {
   // no ordinary attempt, and has no other admitted job waiting to be claimed.
   // The admission is a decision `by: rule` of scope run, as warden's starts
   // are; everything else still awaits warden's turn.
-  private ruleAdmission(job: JobRow, worker: string | null): { rule: 'workflows' | 'idle'; decision: number } | null {
+  // ch-0012 p1: idle capacity admits only eligible work — the job's worker is the run's current placement (the
+  // stamp), known here and not blocked; the decision is bound to that placement revision.
+  private ruleAdmission(job: JobRow, worker: string | null, stamp: PlacementStamp | null = null): { rule: 'workflows' | 'idle'; decision: number } | null {
     const cfg = this.workers()
     const admit = cfg.coordination?.admit
     if (!admit || job.decision) return null
+    if (stamp && worker && stamp.node !== worker) return null
     let rule: 'workflows' | 'idle' | null = null
     let why = ''
     if (admit.workflows.includes(`${job.workspace}/${job.workflow}`)) { rule = 'workflows'; why = `rule admit.workflows: ${job.workspace}/${job.workflow} is admitted when queued` }
@@ -2197,21 +2834,30 @@ export class ExecStore {
       const w = this.workersState().find(x => x.id === worker)
       const open = this.all<AttemptRow>('SELECT id, lane FROM attempts WHERE state != \'ended\' AND worker = ?', worker).filter(x => !isCoordinationLane(cfg, worker, x.lane ?? DEFAULT_LANE))
       const admitted = this.all<JobRow>('SELECT * FROM jobs WHERE state IN (\'queued\', \'claimed\') AND decision = \'start\' AND coalesce(worker, ?) = ? AND id != ?', cfg.default, worker, job.id).filter(j => !isCoordinationRun(cfg, j.workspace, j.workflow))
-      if (w && w.state === 'available' && w.accepting && !w.degraded && !open.length && !admitted.length) { rule = 'idle'; why = `rule admit.idle: ${worker} holds no ordinary attempt and nothing else admitted` }
+      // fixes/stall p5: a durable managed process holds its reservation on the worker after its attempt ended.
+      const jobsThere = this.outstandingProcesses(worker)
+      if (w && w.state === 'available' && w.accepting && !w.degraded && !open.length && !admitted.length && !jobsThere.length) { rule = 'idle'; why = `rule admit.idle: ${worker} holds no ordinary attempt, no durable managed process and nothing else admitted` }
     }
     if (!rule) return null
-    const id = Number(this.run('INSERT INTO decisions (at, by, action, workspace, workflow, run, job, worker, scope, reason, state, detail) VALUES (?, \'rule\', \'start\', ?, ?, ?, ?, ?, \'run\', ?, \'applied\', ?)',
-      now(), job.workspace, job.workflow, job.run, job.id, rule === 'idle' ? worker : null, why, `admit.${rule}`).lastInsertRowid)
+    const id = Number(this.run('INSERT INTO decisions (at, by, action, workspace, workflow, run, job, worker, scope, reason, state, detail, placement) VALUES (?, \'rule\', \'start\', ?, ?, ?, ?, ?, \'run\', ?, \'applied\', ?, ?)',
+      now(), job.workspace, job.workflow, job.run, job.id, rule === 'idle' ? worker : null, why, `admit.${rule}`, stamp?.revision ?? null).lastInsertRowid)
     this.run('UPDATE jobs SET decision = \'start\', decision_id = ?, defer_until = NULL WHERE id = ? AND state = \'queued\' AND decision IS NULL', id, job.id)
     job.decision = 'start'; job.decision_id = id
     return { rule, decision: id }
   }
   // Whether a queued ordinary job may be claimed by this worker now (p4).
-  admission(job: JobRow, worker: string): Admission {
-    if (!job.decision) this.standingAdmission(job, worker)
+  // ch-0012 p1: a start admits only the placement it was made for; one made for another worker or an earlier
+  // placement revision no longer authorizes the job, which goes back to awaiting a decision (said in its note and in
+  // a reconsider event, so coordination sees it).
+  admission(job: JobRow, worker: string, stamp: PlacementStamp | null = null): Admission {
+    if (!job.decision) this.standingAdmission(job, worker, stamp)
     const d = job.decision_id ? this.one<DecisionRow>('SELECT * FROM decisions WHERE id = ?', job.decision_id) ?? null : null
     if (job.decision === 'start') {
-      if (d && d.worker && d.worker !== worker) return { ok: false, why: `decided to start on ${d.worker} (decision ${d.id}), but the run is assigned to ${worker}; awaiting warden's decision`, awaiting: true, decision: d.id }
+      if (d && ((d.worker && d.worker !== worker) || !this.boundHolds(d, stamp))) {
+        const why = `decision ${d.id} admitted it ${d.worker ? `on ${d.worker}` : ''}${d.placement ? ` at placement ${d.placement}` : ` at ${d.at}`}, but the run is now placed on ${worker}${stamp ? ` (${stamp.revision} since ${stamp.since})` : ''}; that admission no longer holds — awaiting the coordination decision`
+        this.unadmit(job, why)
+        return { ok: false, why, awaiting: true, decision: d.id }
+      }
       return { ok: true, decision: job.decision_id, how: d?.scope === 'run' && d.job !== job.id ? 'standing' : 'decision' }
     }
     if (job.decision === 'defer') {
@@ -2220,6 +2866,29 @@ export class ExecStore {
       return { ok: false, why: `deferred by ${d?.by ?? 'coordination'} (decision ${d?.id ?? job.decision_id}): ${d?.reason ?? ''}${when ? `; reconsidered ${when}` : '; reconsidered at coordination\'s next look'}`, awaiting: false, decision: d?.id ?? null }
     }
     return { ok: false, why: 'awaiting the coordination decision', awaiting: true, decision: null }
+  }
+
+  // ch-0012 p1: a queued job's start no longer holds (its run moved): it awaits a decision again, visibly.
+  unadmit(job: JobRow, why: string) {
+    const r = this.run('UPDATE jobs SET decision = NULL, decision_id = NULL, defer_until = NULL, note = ? WHERE id = ? AND state = \'queued\' AND decision = \'start\'', why.slice(0, 500), job.id)
+    if (Number(r.changes) === 1) this.event('reconsider', { workspace: job.workspace, workflow: job.workflow, run: job.run, job: job.id, worker: job.worker, detail: `placement changed: ${why}`.slice(0, 500) })
+    job.decision = null; job.decision_id = null
+  }
+  // After a run's placement changed (ch-0012 p1): its queued job follows the new worker; a start admitted for the
+  // old placement is withdrawn (a deferral is about time and stays); the new placement's standing start, if any,
+  // applies. Returns what happened, for the caller's answer.
+  replaced(workspace: string, ref: RunRef, stamp: PlacementStamp, cause: string): string[] {
+    const notes: string[] = []
+    for (const job of this.all<JobRow>('SELECT * FROM jobs WHERE workspace = ? AND workflow = ? AND run = ? AND state = \'queued\'', workspace, ref.workflow, ref.run)) {
+      this.run('UPDATE jobs SET worker = ?, note = NULL WHERE id = ? AND state = \'queued\'', stamp.node, job.id)
+      job.worker = stamp.node
+      if (job.decision === 'start') {
+        const d = job.decision_id ? this.one<DecisionRow>('SELECT * FROM decisions WHERE id = ?', job.decision_id) ?? null : null
+        if (!d || !this.boundHolds(d, stamp)) { this.unadmit(job, `${cause}: the admission of decision ${job.decision_id ?? '?'} was for the earlier placement`); notes.push(`Job ${job.id}: its admission (decision ${job.decision_id ?? '?'}) was for the earlier placement; it awaits a decision for ${stamp.node}.`) }
+      }
+      if (!job.decision) { const a = this.standingAdmission(job, stamp.node, stamp); if (a) notes.push(`Job ${job.id}: ${a.ok ? 'admitted' : 'deferred'} on ${stamp.node} by standing decision ${a.decision}.`) }
+    }
+    return notes
   }
 
   // Appends one event for warden (p4). Nothing is woken here: the claim,
@@ -2259,6 +2928,9 @@ export class ExecStore {
       if (rc.until && rc.until <= t) why.push(`deferral of ${j.workspace} ${j.workflow}/${j.run} is due since ${rc.until}`)
       else if (rc.on?.length && pending.some(e => rc.on!.includes(e.kind) && e.at > (d?.at ?? ''))) why.push(`deferral of ${j.workspace} ${j.workflow}/${j.run} named ${rc.on.join(', ')}, which happened`)
     }
+    // ch-0012 p3: a published transfer with no standing decision (it may have no job at all).
+    const tw = this.transfersAwaitingDecision()
+    if (tw.length) why.push(`${tw.length} transfer${tw.length === 1 ? '' : 's'} awaiting a decision (${tw.slice(0, 5).map(x => `${x.workspace} ${x.workflow}/${x.run} ${x.transfer} → ${x.target}`).join(', ')})`)
     const asked = pending.filter(e => e.kind === 'reconsider')
     if (asked.length) why.push(`${asked.length} reconsideration request${asked.length === 1 ? '' : 's'} (${asked.slice(0, 3).map(e => e.detail ?? '').join('; ')})`)
     return { yes: why.length > 0, why }
@@ -2370,7 +3042,9 @@ export class ExecStore {
   // the record are read now; a basis the caller names that no longer holds
   // makes the decision stale: nothing is applied and the changed facts are
   // answered. A placement a person chose is not moved.
-  async decide(o: { action: DecisionRow['action']; workspace: string; ref: RunRef; worker?: string; scope?: 'run' | 'job'; reason: string; observations?: string[]; assumptions?: string[]; reconsider?: Reconsider; basis?: string; by?: string; attempt?: string; via: string }): Promise<{ decision: DecisionRow; applied: boolean; changed?: { basis: string; facts: Record<string, unknown> }; job: JobRow | null; record: RunRecord | null; notes: string[] }> {
+  // ch-0012 p1: the answer says apart what changed (`effects`: an assignment, a standing permission, a job's
+  // admission) and, when that cannot advance the run by itself, what it waits for (`blockers`).
+  async decide(o: { action: DecisionRow['action']; workspace: string; ref: RunRef; worker?: string; scope?: 'run' | 'job'; reason: string; observations?: string[]; assumptions?: string[]; reconsider?: Reconsider; basis?: string; by?: string; attempt?: string; via: string }): Promise<{ decision: DecisionRow; applied: boolean; changed?: { basis: string; facts: Record<string, unknown> }; job: JobRow | null; record: RunRecord | null; notes: string[]; effects?: DecisionEffects; blockers?: AdvanceBlocker[] }> {
     const cfg = this.workers()
     const ws = await this.workspace(o.workspace)
     const space = await runSpace(ws, o.ref)
@@ -2394,9 +3068,10 @@ export class ExecStore {
     const facts = () => this.basisFacts(o.workspace, o.ref, rec, job, node)
     const notes: string[] = []
     const scope = o.scope ?? (o.action === 'note' || o.action === 'assign' ? 'job' : 'run')
+    let revision = placementOf(rec).revision // the placement this decision is made at (after a move: the new one)
     const insert = (state: DecisionRow['state'], detail: string | null, worker: string | null, batch: number | null) => {
-      const id = Number(this.run('INSERT INTO decisions (at, by, action, workspace, workflow, run, job, worker, scope, reason, observations, assumptions, reconsider, basis, state, detail, agent, batch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        now(), by, o.action, o.workspace, o.ref.workflow, o.ref.run, job?.id ?? null, worker, scope, o.reason, o.observations?.length ? JSON.stringify(o.observations) : null, o.assumptions?.length ? JSON.stringify(o.assumptions) : null, o.reconsider && (o.reconsider.until || o.reconsider.on?.length) ? JSON.stringify(o.reconsider) : null, o.basis ?? null, state, detail, agent ? JSON.stringify(agent) : null, batch).lastInsertRowid)
+      const id = Number(this.run('INSERT INTO decisions (at, by, action, workspace, workflow, run, job, worker, scope, reason, observations, assumptions, reconsider, basis, state, detail, agent, batch, placement) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        now(), by, o.action, o.workspace, o.ref.workflow, o.ref.run, job?.id ?? null, worker, scope, o.reason, o.observations?.length ? JSON.stringify(o.observations) : null, o.assumptions?.length ? JSON.stringify(o.assumptions) : null, o.reconsider && (o.reconsider.until || o.reconsider.on?.length) ? JSON.stringify(o.reconsider) : null, o.basis ?? null, state, detail, agent ? JSON.stringify(agent) : null, batch, revision).lastInsertRowid)
       return this.one<DecisionRow>('SELECT * FROM decisions WHERE id = ?', id)!
     }
     const batch = agent ? this.one<CoordinationBatchRow>('SELECT * FROM coordination_batches WHERE attempt = ?', agent.attempt)?.id ?? null : null
@@ -2409,11 +3084,22 @@ export class ExecStore {
       const d = insert('applied', null, null, batch)
       return { decision: d, applied: true, job, record: rec, notes: ['The note reaches the run\'s agent in its next brief (and agdev core coordinate notes shows it now).'] }
     }
+    // ch-0012 p3: a published transfer is coordination's to approve (assign or start --worker <its target>), defer
+    // (with a reconsideration) or refuse (the requester's parent or the owner is told, nothing moves).
+    const tr = activeTransfer(rec)
+    if (o.action === 'refuse') {
+      if (!tr || tr.phase !== 'published') throw new RequestError(409, `run ${runKey(o.ref)} has no published transfer to refuse${tr ? ` (transfer ${tr.id} is ${tr.phase})` : ''}`, { code: 'transfer-none' })
+      const r2 = await runOp(space, o.ref, { op: 'transfer.refuse', transfer: tr.id, reason: o.reason } as never, { by, via: 'coordination' })
+      const d = insert('applied', `transfer ${tr.id} to ${tr.to} refused`, tr.to, batch)
+      this.transferEvent(o.workspace, o.ref, r2.record, activeTransfer(r2.record)!, `refused by ${by}: ${o.reason}`)
+      return { decision: d, applied: true, job, record: r2.record, notes: [`Transfer ${tr.id} refused: ${tr.node} stays parked; the owner or a recovery resolves it (agdev core run transfer-resolve ${runKey(o.ref)} ${tr.id} --withdraw | --proceed | --retarget <worker>). A delegating parent is told (needs-person).`] }
+    }
     // Where the run runs (p4): a move is a run.assign between attempts,
     // recorded as warden's; a placement a person chose, or anyone's explicit
     // assignment, is a constraint this does not override.
     let worker = o.worker ?? node
     let record = rec
+    let assigned: DecisionEffects['assigned'] = null
     if ((o.action === 'assign' || o.action === 'start') && o.worker && o.worker !== node) {
       if (!cfg.workers[o.worker]) throw new RequestError(400, `execution node "${o.worker}" is not a worker of this area (${Object.keys(cfg.workers).sort().join(', ')})`, { code: 'node-unknown' })
       const constraint = this.placementConstraint(rec)
@@ -2425,13 +3111,21 @@ export class ExecStore {
         const d = insert('refused', `not moved: ${(e as Error).message}`, o.worker, batch)
         throw new RequestError(409, `${(e as Error).message} (decision ${d.id} recorded as refused)`, { code: 'assign-refused', decision: d.id })
       }
-      this.run('UPDATE jobs SET worker = ?, note = NULL WHERE workspace = ? AND workflow = ? AND run = ? AND state = \'queued\'', o.worker, o.workspace, o.ref.workflow, o.ref.run)
+      revision = placementOf(record).revision
+      notes.push(...this.replaced(o.workspace, o.ref, this.stampOf(record), `coordination moved it to ${o.worker}`))
       worker = o.worker
       notes.push(`Moved: from its next attempt ${runKey(o.ref)} runs on ${o.worker} (was ${node}).${this.sessionNote(rec, o.worker)}`)
+      assigned = { from: node, to: o.worker, revision }
     }
+    const queuedNow = () => this.one<JobRow>('SELECT * FROM jobs WHERE workspace = ? AND workflow = ? AND run = ? AND state = \'queued\'', o.workspace, o.ref.workflow, o.ref.run) ?? null
     if (o.action === 'assign') {
       const d = insert('applied', null, worker, batch)
-      return { decision: d, applied: true, job, record, notes }
+      // ch-0012 p3: the assignment approved a transfer: its continuation is queued now (admission still applies).
+      if (assigned && activeTransfer(record)?.phase === 'assigned') notes.push(...await this.advanceTransfer(ws, o.ref))
+      const j = queuedNow()
+      const blockers = j ? [] : this.advanceBlockers(o.workspace, o.ref, record)
+      if (!j) notes.push(`No job is queued: the move alone starts nothing.${blockers.length ? ` ${blockers.map(b => b.text).join('; ')}.` : ''}`)
+      return { decision: d, applied: true, job: j, record, notes, effects: { assigned, standing: null, admitted: null, deferred: null, queuedJob: j?.id ?? null }, blockers }
     }
     // start / defer: the job now, and (scope run) the run's later jobs.
     if (o.action === 'start' && rec.control.attempt) throw new RequestError(409, `run ${runKey(o.ref)} is already executing (attempt ${rec.control.attempt.id})`, { code: 'attempt-open' })
@@ -2442,21 +3136,52 @@ export class ExecStore {
       // An earlier decision on this job is superseded by this one.
       this.run('UPDATE decisions SET state = \'superseded\' WHERE job = ? AND id != ? AND state = \'applied\' AND action IN (\'start\', \'defer\')', job.id, d.id)
     }
-    if (o.action === 'start') notes.push(job ? `Job ${job.id} (${job.kind}) starts on ${worker} when its executor next claims${scope === 'run' ? '; the run\'s later jobs on that worker start without another decision until one says otherwise' : ''}.` : `Standing: the run's later jobs on ${worker} start without another decision until one says otherwise.`)
+    if (o.action === 'start') notes.push(job ? `Job ${job.id} (${job.kind}) starts on ${worker} when its executor next claims${scope === 'run' ? '; the run\'s later jobs on that worker start without another decision until one says otherwise' : ''}.` : `Standing: the run's later jobs on ${worker} start without another decision until one says otherwise (bound to placement ${revision}; a move ends it).`)
     else notes.push(`${job ? `Job ${job.id} waits` : 'The run\'s jobs wait'}${o.reconsider?.until ? ` until ${o.reconsider.until}` : ''}${o.reconsider?.on?.length ? ` or until ${o.reconsider.on.join(', ')}` : ''}${!o.reconsider?.until && !o.reconsider?.on?.length ? ' until a later decision' : ''}.`)
-    return { decision: d, applied: true, job: job ? this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', job.id)! : null, record, notes }
+    // ch-0012 p3: a start that moved the run approved its transfer: the continuation is queued under that standing start.
+    if (assigned && activeTransfer(record)?.phase === 'assigned' && !job) notes.push(...await this.advanceTransfer(ws, o.ref))
+    const effects: DecisionEffects = { assigned, standing: o.action === 'start' && scope === 'run' ? { worker, revision } : null, admitted: o.action === 'start' && job ? { job: job.id, worker } : null, deferred: o.action === 'defer' ? { job: job?.id ?? null } : null, queuedJob: job?.id ?? null }
+    const blockers = job ? [] : this.advanceBlockers(o.workspace, o.ref, record)
+    if (o.action === 'start' && !job) notes.push(`No job is queued now, so nothing starts yet${blockers.length ? `: ${blockers.map(b => `${b.text}${b.holder ? ` (next: ${b.holder})` : ''}${b.wake ? `; wakes on ${b.wake}` : ''}`).join('; ')}` : ''}.`)
+    return { decision: d, applied: true, job: job ? this.one<JobRow>('SELECT * FROM jobs WHERE id = ?', job.id)! : null, record, notes, effects, blockers }
   }
   // Why a run's placement is not warden's to change (p4): the request named
   // the node, or someone other than coordination assigned it last.
+  // ch-0012 p1: read from the one placement calculation; an amendment is a constraint too, and a history the
+  // calculation cannot explain blocks any automatic move.
   placementConstraint(rec: RunRecord): string | null {
-    const last = rec.assignments?.at(-1)
-    if (last) {
-      const entry = rec.history.find(h => h.seq === last.seq) as { via?: string } | undefined
-      if (entry?.via !== 'coordination') return `${last.by} assigned it to ${last.node} (${last.reason})`
-      return null
+    const pl = placementOf(rec)
+    if (pl.uncertain) return `its placement history is uncertain (${pl.uncertain}); only the owner moves it`
+    const c = pl.constraint
+    if (!c) return null
+    if (c.source === 'request') return `the request required ${c.node} (${c.by}${pl.required?.via ? `, ${pl.required.via}` : ''}${pl.required?.replayed ? '; replayed from executor.placed' : ''})`
+    if (c.source === 'amendment') return `${c.by} amended its required worker to ${c.node} at seq ${c.seq} (${c.reason ?? ''})`
+    return `${c.by} assigned it to ${c.node} (${c.reason ?? ''})`
+  }
+  // ch-0012 p1: when a permission alone cannot advance the run — what it waits for, who acts next, what wakes it.
+  advanceBlockers(workspace: string, ref: RunRef, rec: RunRecord): AdvanceBlocker[] {
+    const out: AdvanceBlocker[] = []
+    const cfg = this.workers()
+    const node = this.nodeOf(rec)
+    const pl = placementOf(rec)
+    if (pl.uncertain) out.push({ kind: 'placement-uncertain', text: pl.uncertain, holder: 'the owner' })
+    if (!cfg.workers[node]) out.push({ kind: 'worker-unknown', text: `worker ${node} is not configured here; nothing falls back`, holder: 'the owner', wake: 'the worker restored in workers.json, or an amendment' })
+    else if (this.isRemote(node)) {
+      const w = this.workersState().find(x => x.id === node)
+      if (w && (w.state !== 'available' || !w.accepting)) out.push({ kind: 'worker-unavailable', text: `worker ${node} is ${w.state}${w.accepting ? '' : ', not accepting new runs'}`, holder: `${node}'s host`, wake: `${node} available again (worker-available event)` })
     }
-    if (rec.executor.placed === 'request') return `the request named ${rec.executor.node} as its execution node`
-    return null
+    if (rec.cancelled) { out.push({ kind: 'cancelled', text: 'the run is cancelled' }); return out }
+    if (rec.execution.state === 'completed') { out.push({ kind: 'completed', text: 'the run is completed' }); return out }
+    if (rec.control.attempt) out.push({ kind: 'attempt-open', text: `attempt ${rec.control.attempt.id} is open`, holder: rec.executor.name, wake: 'its end (attempt-ended event)' })
+    if (rec.control.hold) out.push({ kind: 'held', text: `held (${rec.control.hold.kind}): ${rec.control.hold.reason}`, holder: 'a person (run resume) or recovery', wake: 'run.resume / run.recover' })
+    if (rec.control.stop) out.push({ kind: 'stop-pending', text: 'a stop is pending', holder: 'the executor' })
+    const queued = this.one<JobRow>('SELECT * FROM jobs WHERE workspace = ? AND workflow = ? AND run = ? AND state IN (\'queued\', \'claimed\') ORDER BY id DESC LIMIT 1', workspace, ref.workflow, ref.run)
+    if (!queued && !rec.control.attempt) {
+      const owed = owedInputs(rec)
+      if (!owed.length) out.push({ kind: 'no-job', text: 'no job is queued and nothing the record owes the run asks for another attempt', holder: rec.executor.name, wake: 'an input recorded for the run (an answer, an instruction, a child\'s fact), a resume or a recovery — a permission or a move alone starts nothing' })
+      for (const [id, n] of Object.entries(rec.nodes)) if (n.state === 'waiting' && n.wait) out.push({ kind: 'waiting', text: `node ${id} waits: ${n.wait.reason}`, holder: n.wait.holder, wake: 'external' in n.wait.on ? `external ${(n.wait.on as { external: string }).external}` : JSON.stringify(n.wait.on), deadline: n.wait.deadline ?? null })
+    }
+    return out
   }
   private sessionNote(rec: RunRecord, worker: string): string {
     const cur = currentSession(rec)
@@ -2509,7 +3234,7 @@ export class ExecStore {
         try { request = readFileSync(join(space.copyOf?.recordRoot ?? space.root, runDir(ref), r.input.file), 'utf8').replace(/\s+/g, ' ').trim().slice(0, 600) } catch { request = null }
         const p = [...r.history].reverse().find(e => ['node.progress', 'node.start', 'node.complete', 'question.ask', 'node.wait', 'delegation.dispatch'].includes(e.op))
         return { readable: true, project: r.project, request, active: r.execution.active, ready: r.execution.ready, progress: p ? { op: p.op, at: p.at, node: (p as { node?: string }).node ?? null, text: (p as { text?: string; outcome?: string }).text ?? (p as { outcome?: string }).outcome ?? null } : null,
-          situation: situation(r), hold: r.control.hold?.kind ?? null, placed: r.executor.placed ?? null, constraint: this.placementConstraint(r), requester: r.input.requester ?? r.input.author ?? null, created: r.created, seq: r.seq }
+          situation: situation(r), hold: r.control.hold?.kind ?? null, placed: r.executor.placed ?? null, constraint: this.placementConstraint(r), requester: r.input.requester ?? r.input.author ?? null, created: r.created, seq: r.seq, placement: (() => { const p = placementOf(r); return { revision: p.revision, required: p.required?.node ?? null, source: p.source, uncertain: p.uncertain } })() }
       } catch (e) { return { readable: false, project: null, request: `(${(e as Error).message})`, active: [], ready: [], progress: null, situation: null, hold: null, placed: null, constraint: null, requester: null, created: null, seq: null } }
     }
     for (const w of this.workersState()) {
@@ -2532,14 +3257,24 @@ export class ExecStore {
       const servable = (w?.profiles && j.note?.includes('does not offer')) || j.note?.includes('login is lost') || j.note?.includes('closed to new runs') ? false : true
       queued.push({ job: j.id, workspace: j.workspace, workflow: j.workflow, run: j.run, project: f.project, kind: j.kind, reason: j.reason, created: j.created, worker, lane: j.worker ? laneOn(cfg.workers[worker], undefined) : DEFAULT_LANE,
         admission: j.decision === 'start' ? 'admitted' : j.decision === 'defer' ? 'deferred' : 'awaiting', decision: d ? { id: d.id, by: d.by, at: d.at, action: d.action, scope: d.scope, reason: d.reason, reconsider: d.reconsider ? JSON.parse(d.reconsider) as Reconsider : null } : null,
-        note: j.note, servable, request: f.request, requester: f.requester, created_run: f.created, ready: f.ready, situation: f.situation, placed: f.placed, constraint: f.constraint, basis: f.seq !== null ? this.basisFacts(j.workspace, ref, { seq: f.seq, control: { hold: f.hold ? { kind: f.hold } : null, attempt: null }, executor: { node: worker } } as never, j, worker).basis : null })
+        note: j.note, servable, request: f.request, requester: f.requester, created_run: f.created, ready: f.ready, situation: f.situation, placed: f.placed, constraint: f.constraint, placement: f.placement ?? null, basis: f.seq !== null ? this.basisFacts(j.workspace, ref, { seq: f.seq, control: { hold: f.hold ? { kind: f.hold } : null, attempt: null }, executor: { node: worker } } as never, j, worker).basis : null })
     }
     const stall = this.coordinationStall()
     const open = this.openBatch()
     return { schema: 'ag.wfe-coordination.v1', observedAt, configured: !!cfg.coordination, coordination: cfg.coordination, turn: open ? { id: open.id, state: open.state, run: open.run, attempt: open.attempt, since: open.created } : null,
       stalled: stall, recentTurns: this.recentBatches(5).map(b => ({ id: b.id, state: b.state, run: b.run, created: b.created, ended: b.ended, outcome: b.outcome, decisions: b.decisions, error: b.error })),
       workers, queued, decisions: this.recentDecisions(12).map(d => ({ ...d, observations: d.observations ? JSON.parse(d.observations) as string[] : null, assumptions: d.assumptions ? JSON.parse(d.assumptions) as string[] : null, reconsider: d.reconsider ? JSON.parse(d.reconsider) as Reconsider : null, agent: d.agent ? JSON.parse(d.agent) as RecoveryAgent : null })),
-      events: this.pendingEvents(), needs: this.needsCoordination() }
+      events: this.pendingEvents(), needs: this.needsCoordination(),
+      // ch-0012 p3: open transfers, with or without a job: who holds the move and what it waits for.
+      transfers: await Promise.all(this.openTransfers().map(async x => {
+        const ref = { workflow: x.workflow, run: x.run }
+        const rec = await this.workspace(x.workspace).then(ws => readRun(ws, ref)).then(r => r.record ?? null).catch(() => null)
+        const t = rec?.transfers?.[x.transfer]
+        const cp = t ? this.sourceCheckpoint(x.workspace, ref, t) : null
+        const nx = t ? transferNext(t) : null
+        return { workspace: x.workspace, workflow: x.workflow, run: x.run, transfer: x.transfer, uid: x.uid, node: x.node, from: x.source, to: x.target, phase: t?.phase ?? x.phase, since: x.since, reason: t?.reason ?? null, holder: nx?.holder ?? null, next: nx?.text ?? null,
+          checkpoint: cp ? { id: cp.id, state: cp.state, error: cp.error } : null, placement: rec ? placementOf(rec).revision : null, awaitingDecision: this.transfersAwaitingDecision().some(y => y.uid === x.uid) }
+      })) }
   }
 
   // ---- views ------------------------------------------------------------------------------
@@ -2719,8 +3454,181 @@ export class ExecStore {
         queued: jobs.map(j => ({ id: j.id, workspace: j.workspace, workflow: j.workflow, run: j.run, kind: j.kind, note: j.note, decision: j.decision, deferUntil: j.defer_until })),
         profiles: offered?.offer?.profiles ? Object.keys(offered.offer.profiles).sort() : null, facts: offered?.facts ?? null, load: offered?.facts?.load ?? null,
         ...((release: string | null) => ({ release, coordinatorRelease: ours, releaseDiffers: release && ours ? release !== ours : null }))(w.local ? ours : offered?.facts?.release ?? null),
-        update: w.local ? null : offered?.facts?.update ?? null, health, degraded, gate, accepting }
+        update: w.local ? null : offered?.facts?.update ?? null, health, degraded, gate, accepting,
+        ...this.managedOf(w.id, offered?.facts?.managed ?? null) }
     })
+  }
+
+  // ---- managed processes (fixes/stall p5, docs/workers.md *Managed processes*) ---------------------
+
+  // Durable managed processes of a worker not ended, or ended with their result not yet recorded.
+  outstandingProcesses(worker: string): ProcessRow[] {
+    return this.all<ProcessRow>('SELECT * FROM processes WHERE worker = ? AND scope = \'durable\' AND (state != \'ended\' OR delivered IS NULL) ORDER BY reported', worker)
+  }
+  private managedOf(worker: string, facts: ManagedFacts | null): Pick<WorkerState, 'managed' | 'durableJobs'> {
+    const durable = this.outstandingProcesses(worker).map(p => ({ id: p.id, scope: p.scope, name: p.name, state: p.state, workspace: p.workspace, workflow: p.workflow, run: p.run, node: p.node, deadline: p.deadline,
+      resources: p.resources ? JSON.parse(p.resources) as Record<string, unknown> : null, outcome: p.outcome, cleanup: p.cleanup, reported: p.reported }))
+    const attempt = (facts?.instances ?? []).filter(i => i.scope === 'attempt' && i.state !== 'ended').map(i => ({ id: i.id, scope: i.scope, name: i.name ?? null, state: i.state, workspace: i.owner?.workspace ?? null, workflow: i.owner?.workflow ?? null,
+      run: i.owner?.run ?? null, node: i.owner?.node ?? null, deadline: i.deadline ?? null, resources: i.resources ?? null, outcome: null, cleanup: null, reported: facts?.at ?? null }))
+    const caps = facts?.capabilities as { durable?: boolean } | null | undefined
+    return { managed: [...durable, ...attempt], durableJobs: facts ? !!caps?.durable : null }
+  }
+  // A worker's report of its durable managed processes and their ended results: each result is recorded in its run
+  // once by its receipt (process.result) and continues the run (ExecStore.continue: never a held or cancelled one);
+  // each instance's latest state is kept for views and admission. Answers the results it recorded (the worker then
+  // stops sending them) and the stops it should carry out: the run cancelled or completed, the node no longer
+  // waiting on it, or a stop requested in the record (process.stop).
+  // fixes/ch0010 p2: `obligations` are those stops, structured (ag.process-stop.v1: handle, worker, the launch the run
+  // bound, the run's creation UID, cause, a stable receipt); a p2 worker applies them only to the matching record.
+  // `stops` (handle → reason) keeps the lifecycle causes for a worker before p2; an agent's or a person's recorded
+  // stop is sent only as an obligation, never as an unchecked handle.
+  async processSync(worker: string, report: { instances?: ManagedSummary[]; results?: ManagedDelivery[]; repairs?: RepairReport[]; refusals?: { id: string; receipt: string; code: string; detail?: string }[] }): Promise<{ acks: { id: string; receipt: string }[]; stops: Record<string, string>; obligations: ProcessStopObligation[]; notes: string[]; repairAcks: { id: string; receipt: string }[] }> {
+    const notes: string[] = []
+    const acks: { id: string; receipt: string }[] = []
+    // fixes/stall p6: the outcomes of guarded cleanup repairs, recorded once by receipt; acknowledged so the worker may
+    // prune its receipt. An outcome for a receipt this store never requested is acknowledged and noted, never credited.
+    const repairAcks: { id: string; receipt: string }[] = []
+    for (const r of report.repairs ?? []) {
+      if (typeof r?.id !== 'string' || typeof r.receipt !== 'string') continue
+      const row = this.one<CleanupRepairRow>('SELECT * FROM process_repairs WHERE receipt = ?', r.receipt)
+      if (!row) notes.push(`${r.id}: repair ${r.receipt} was not requested here; its outcome is kept on ${worker} as evidence only`)
+      else if (row.worker !== worker || row.handle !== r.id) { notes.push(`${r.id}: repair ${r.receipt} belongs to ${row.worker}/${row.handle}; refused`); continue }
+      else if (row.state !== 'done') this.run('UPDATE process_repairs SET state = \'done\', outcome = ?, code = NULL, detail = ?, updated = ? WHERE receipt = ?',
+        JSON.stringify({ result: r.result ?? null, action: r.action ?? null, cleanup: r.cleanup ?? null, before: r.before ?? null, after: r.after ?? null, at: r.at ?? null, generation: r.generation ?? null, revision: r.revision ?? null }),
+        `${r.action ?? '?'} → ${r.result ?? '?'}`, now(), r.receipt)
+      repairAcks.push({ id: r.id, receipt: r.receipt })
+    }
+    for (const r of report.refusals ?? []) {
+      const row = typeof r?.receipt === 'string' ? this.one<CleanupRepairRow>('SELECT * FROM process_repairs WHERE receipt = ?', r.receipt) : null
+      if (row && row.worker === worker && row.state === 'requested') this.run('UPDATE process_repairs SET state = \'refused\', code = ?, detail = ?, updated = ? WHERE receipt = ?', String(r.code ?? 'refused'), String(r.detail ?? '').slice(0, 500), now(), r.receipt)
+    }
+    const stops: Record<string, string> = {}
+    const obligations: ProcessStopObligation[] = []
+    const { creationOf } = await import('./observe.ts')
+    const at = now()
+    const records = new Map<string, Promise<{ ws: Awaited<ReturnType<ExecStore['workspace']>>; ref: RunRef; record: RunRecord } | null>>()
+    const recordOf = (o: ManagedSummary['owner']) => {
+      if (!o?.workspace || !o.workflow || !o.run) return Promise.resolve(null)
+      const key = `${o.workspace}:${o.workflow}/${o.run}`
+      if (!records.has(key)) records.set(key, (async () => {
+        try {
+          const ws = await this.workspace(o.workspace!)
+          const ref = { workflow: o.workflow!, run: o.run! }
+          const record = (await readRun(ws, ref)).record
+          return record ? { ws, ref, record } : null
+        } catch { return null }
+      })())
+      return records.get(key)!
+    }
+    const upsert = (i: ManagedSummary, delivered: string | null) => this.run(`INSERT INTO processes (id, worker, workspace, workflow, run, node, scope, name, state, revision, deadline, resources, outcome, cleanup, progress, delivered, reported)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET state = excluded.state, revision = excluded.revision, outcome = excluded.outcome, cleanup = excluded.cleanup,
+      progress = excluded.progress, delivered = coalesce(processes.delivered, excluded.delivered), reported = excluded.reported WHERE processes.worker = excluded.worker`,
+      i.id, worker, i.owner?.workspace ?? null, i.owner?.workflow ?? null, i.owner?.run ?? null, i.owner?.node ?? null, i.scope, i.name ?? null, i.state, i.revision ?? null, i.deadline ?? null,
+      i.resources ? JSON.stringify(i.resources) : null, i.outcome?.work ?? null, (i as { cleanupNow?: { state?: string } }).cleanupNow?.state ?? i.cleanup?.state ?? null, i.progress ?? null, delivered, at)
+    for (const i of report.instances ?? []) {
+      if (i.scope !== 'durable' || typeof i.id !== 'string') continue
+      upsert(i, null)
+      const got = await recordOf(i.owner)
+      const p = got?.record.processes?.[i.id]
+      if (!got || !p) { if (i.state !== 'ended') notes.push(`${i.id}: no run records it; left to its deadline`); continue }
+      if (p.worker !== worker) { notes.push(`${i.id}: registered for ${p.worker}, not ${worker}; ignored`); continue }
+      const r = got.record
+      const uid = runUid(r, creationOf(r))
+      const ln = (i as { launch?: string }).launch
+      // A recreated run under the same name, or another launch under the same handle, is not this reservation.
+      if (i.owner?.uid && i.owner.uid !== uid) { notes.push(`${i.id}: reported for run ${i.owner.uid}, the record is ${uid}; ignored`); continue }
+      if (ln && p.launch && ln !== p.launch) { notes.push(`${i.id}: launch ${ln} is not the run's ${p.launch}; ignored`); continue }
+      const n = r.nodes[p.node]
+      const cause = r.cancelled ? 'run-cancelled' : r.execution.state === 'completed' ? 'run-completed' : p.stop ? 'requested' : n?.state === 'cancelled' ? 'node-cancelled' : null
+      const why = r.cancelled ? `the run was cancelled by ${r.cancelled.by}`
+        : r.execution.state === 'completed' ? 'the run is completed'
+          : p.stop ? `stop requested by ${p.stop.by}: ${p.stop.reason}`
+            : n?.state === 'cancelled' ? `node ${p.node} was cancelled`
+              : null
+      if (why && cause && i.state !== 'ended') {
+        if (cause !== 'requested') stops[i.id] = why
+        obligations.push({ schema: 'ag.process-stop.v1', id: i.id, worker, launch: p.launch ?? p.stop?.launch ?? null, reservation: p.receipt, runUid: uid, cause, reason: why.slice(0, 300),
+          receipt: `process-stop:${i.id}:${cause === 'requested' ? p.stop!.seq : cause}` })
+      }
+      if (i.state !== 'ended' && ((i.state === 'running' && p.state === 'registered') || (ln && !p.launch))) {
+        await runOp(got.ws, got.ref, { op: 'process.observe', process: i.id, status: i.state === 'running' ? 'running' : i.state, detail: `supervised on ${worker} (${i.containment?.kind ?? 'unknown containment'})`, ...(ln ? { launch: ln } : {}) } as never, { by: `worker ${worker}`, via: 'worker' }).catch(e => notes.push(`${i.id}: observation not recorded: ${(e as Error).message}`))
+      }
+    }
+    for (const d of report.results ?? []) {
+      const receipt = d.result?.receipt
+      if (typeof d.id !== 'string' || typeof receipt !== 'string' || receipt !== `process-result:${d.id}`) { notes.push(`${String(d.id)}: a result without its receipt; ignored`); continue }
+      const got = await recordOf(d.owner)
+      const p = got?.record.processes?.[d.id]
+      if (!got || !p) { notes.push(`${d.id}: no run records it; its result stays on ${worker}`); continue }
+      if (p.worker !== worker) { notes.push(`${d.id}: registered for ${p.worker}, not ${worker}; its result is refused`); continue }
+      if (d.owner?.uid && d.owner.uid !== runUid(got.record, creationOf(got.record))) { notes.push(`${d.id}: its result belongs to run ${d.owner.uid}, not this record's; refused`); continue }
+      const o = d.result.outcome ?? { work: 'unknown' }
+      const files = d.result.outputs?.files ?? []
+      if (!p.result) {
+        try {
+          await runOp(got.ws, got.ref, { op: 'process.result', process: d.id, work: o.work, exit: o.exit ?? null, detail: o.detail ?? '', cleanup: d.result.cleanup?.state ?? 'unknown', outputs: files.slice(0, 2000),
+            missing: d.result.outputs?.missing ?? [], count: files.length, receipt } as never, { by: `worker ${worker}`, via: 'worker' })
+        } catch (e) {
+          if ((e as { code?: string }).code !== 'process-result-exists') { notes.push(`${d.id}: result not recorded: ${(e as Error).message}`); continue }
+        }
+        const c = await this.continue(got.ws, got.ref).catch(e => ({ job: null, why: (e as Error).message }))
+        notes.push(`${d.id}: result ${o.work} recorded in ${runKey(got.ref)}; ${c.job ? `job ${c.job.id} continues it` : `not continued now: ${c.why}`}`)
+      }
+      upsert(d, at)
+      this.run('UPDATE processes SET delivered = coalesce(delivered, ?) WHERE id = ?', at, d.id)
+      acks.push({ id: d.id, receipt })
+    }
+    return { acks, stops, obligations, notes, repairAcks }
+  }
+
+  // ---- guarded cleanup repairs (fixes/stall p6, docs/workers.md *Managed processes*) ---------------------
+
+  cleanupRepairs(worker?: string): CleanupRepairRow[] {
+    return worker ? this.all<CleanupRepairRow>('SELECT * FROM process_repairs WHERE worker = ? ORDER BY requested', worker) : this.all<CleanupRepairRow>('SELECT * FROM process_repairs ORDER BY requested')
+  }
+  // A recovery attempt's request, already authorized by the caller (cli/cmd-process.ts). One receipt per incident and
+  // immutable target: the same payload returns the same row; another expected revision is refused unless the earlier
+  // request was refused as stale (then the same receipt is asked again on the fresh inspection). A finished repair
+  // is never asked again automatically.
+  requestCleanup(o: { incident: string; worker: string; handle: string; launch: string; expectRevision: number; reason: string; actor: Record<string, unknown> }): { row: CleanupRepairRow; duplicate: boolean } {
+    const receipt = `cleanup:${o.incident}:${o.worker}/${o.handle}#${o.launch}`
+    const at = now()
+    const until = new Date(Date.now() + 600_000).toISOString()
+    const prior = this.one<CleanupRepairRow>('SELECT * FROM process_repairs WHERE receipt = ?', receipt)
+    if (prior) {
+      if (prior.expect_revision === o.expectRevision && prior.state !== 'refused') return { row: prior, duplicate: true }
+      if (prior.state === 'refused' && ['revision', 'expired', 'stale', 'busy'].includes(prior.code ?? '')) {
+        this.run('UPDATE process_repairs SET expect_revision = ?, reason = ?, actor = ?, state = \'requested\', code = NULL, detail = NULL, requested = ?, valid_until = ?, dispatched = NULL, tries = tries + 1, updated = ? WHERE receipt = ?',
+          o.expectRevision, o.reason.slice(0, 1000), JSON.stringify(o.actor), at, until, at, receipt)
+        return { row: this.one<CleanupRepairRow>('SELECT * FROM process_repairs WHERE receipt = ?', receipt)!, duplicate: false }
+      }
+      throw new RequestError(409, `${receipt} was already requested at revision ${prior.expect_revision} (${prior.state}${prior.code ? `: ${prior.code}` : ''}); a changed request is refused. Inspect again and report what you found`, { code: 'receipt-conflict', receipt, state: prior.state })
+    }
+    this.run('INSERT INTO process_repairs (receipt, incident, worker, handle, launch, expect_revision, reason, actor, state, requested, valid_until, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'requested\', ?, ?, ?)',
+      receipt, o.incident, o.worker, o.handle, o.launch, o.expectRevision, o.reason.slice(0, 1000), JSON.stringify(o.actor), at, until, at)
+    return { row: this.one<CleanupRepairRow>('SELECT * FROM process_repairs WHERE receipt = ?', receipt)!, duplicate: false }
+  }
+  // What this worker is asked to repair now (its heartbeat answer). Checked again here, at dispatch: the request is
+  // still valid, and the worker's latest inspection shows the same launch at the expected revision (or our own claim).
+  // A stale or changed target is refused here and never dispatched; a replacement worker has no such launch.
+  cleanupsDue(worker: string): { receipt: string; handle: string; launch: string; expectRevision: number; incident: string; reason: string; validUntil: number }[] {
+    let rows: CleanupRepairRow[]
+    try { rows = this.all<CleanupRepairRow>('SELECT * FROM process_repairs WHERE worker = ? AND state = \'requested\'', worker) } catch { return [] }
+    if (!rows.length) return []
+    const hb = this.one<{ offer: string | null }>('SELECT offer FROM heartbeat WHERE name = ?', worker)
+    const facts = hb?.offer ? (JSON.parse(hb.offer) as { facts?: WorkerFacts }).facts : undefined
+    const inst = (facts?.managed?.instances ?? []) as (ManagedSummary & { launch?: string; repair?: { receipt?: string } })[]
+    const out = []
+    for (const r of rows) {
+      const refuse = (code: string, detail: string) => this.run('UPDATE process_repairs SET state = \'refused\', code = ?, detail = ?, updated = ? WHERE receipt = ?', code, detail, now(), r.receipt)
+      if (Date.parse(r.valid_until) < Date.now()) { refuse('expired', `not carried out before ${r.valid_until}`); continue }
+      const x = inst.find(i => i.id === r.handle)
+      if (x && x.launch && x.launch !== r.launch) { refuse('launch', `${r.handle} is launch ${x.launch} on ${worker} now, not ${r.launch}`); continue }
+      if (x && x.repair?.receipt !== r.receipt && typeof x.revision === 'number' && x.revision !== r.expect_revision) { refuse('revision', `${r.handle} moved to revision ${x.revision} before dispatch (expected ${r.expect_revision}); inspect again`); continue }
+      if (!r.dispatched) this.run('UPDATE process_repairs SET dispatched = ?, updated = ? WHERE receipt = ?', now(), now(), r.receipt)
+      out.push({ receipt: r.receipt, handle: r.handle, launch: r.launch, expectRevision: r.expect_revision, incident: r.incident, reason: r.reason, validUntil: Date.parse(r.valid_until) / 1000 })
+    }
+    return out
   }
 
   // ---- observation (observer p3, docs/observation.md) -----------------------------------
@@ -2849,6 +3757,9 @@ export function claimNode(rec: RunRecord, receipt: string): string | null {
   const graph = graphOfState(rec)
   if (!graph) return null
   const open = (id: string | null | undefined): id is string => !!id && !!rec.nodes[id] && !['completed', 'cancelled'].includes(rec.nodes[id].state)
+  // ch-0012 p3: a transfer's continuation begins with the transferred node, whatever the job's receipt.
+  const t = activeTransfer(rec)
+  if (t && (t.phase === 'assigned' || t.phase === 'launched') && open(t.node)) return t.node
   const m = /^(answer|delegation|review|node):[^/]+\/[^/]+\/[^/]+\/(.+)$/.exec(receipt)
   if (m) {
     const key = m[2].split('/')[0]

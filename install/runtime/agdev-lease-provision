@@ -1,0 +1,154 @@
+#!/bin/bash
+# agdev-lease-provision: make (or remove) a worker's pool of execution identities (fixes/ch0010 p3).
+#
+# Run once per host by its owner, with sudo:
+#   sudo install/runtime/agdev-lease-provision --worker-user <account> --procs-root <path> [--pool N] [--prefix agrun]
+#   sudo install/runtime/agdev-lease-provision --worker-user <account> --procs-root <path> --remove
+#   install/runtime/agdev-lease-provision --plan …            (no sudo: prints what it would do, changes nothing)
+#
+# Makes, on macOS (dscl) or Linux (useradd):
+#   group <prefix>            primary group of the identities (not staff/admin/sudo/docker)
+#   group agdevw              the worker account only: may read lease roots (the copy, the exit mark)
+#   users <prefix>01..NN      non-admin, no password, no login shell, hidden; home /var/agdev/leases/<id> (2750 id:agdevw)
+#   /usr/local/libexec/agdev/agdev-lease                      root-owned launcher (copied from this folder)
+#   /etc/sudoers.d/agdev-leases                               <worker> may run only the launcher, only as the pool
+#   <procs root>/../isolation.json                            {"mode": "observe", "pool": [...]} (worker-owned)
+# Linux: with --gpu, the identities join `render` (compute only; never `video` or the desktop session).
+#
+# Never: changes the worker account's home, its permissions or credentials; creates a login keychain; adds an
+# identity to admin/staff/sudo/docker. --remove refuses while a lease is held (state not free) or a process of a
+# pool identity runs, and deletes only what this script made.
+set -euo pipefail
+
+WORKER="" PROCS="" POOL=4 PREFIX="agrun" REMOVE=0 PLAN=0 GPU=0
+BASE="/var/agdev/leases" LIBEXEC="/usr/local/libexec/agdev" SUDOERS="/etc/sudoers.d/agdev-leases"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --worker-user) WORKER="$2"; shift 2 ;;
+    --procs-root) PROCS="$2"; shift 2 ;;
+    --pool) POOL="$2"; shift 2 ;;
+    --prefix) PREFIX="$2"; shift 2 ;;
+    --gpu) GPU=1; shift ;;
+    --remove) REMOVE=1; shift ;;
+    --plan) PLAN=1; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$WORKER" ] && [ -n "$PROCS" ] || { sed -n '2,12p' "$0"; exit 2; }
+[[ "$POOL" =~ ^[0-9]+$ ]] && [ "$POOL" -ge 1 ] && [ "$POOL" -le 32 ] || { echo "--pool 1..32" >&2; exit 2; }
+[[ "$PREFIX" =~ ^[a-z][a-z0-9]{1,12}$ ]] || { echo "--prefix: lower-case letters and digits" >&2; exit 2; }
+id "$WORKER" >/dev/null 2>&1 || { echo "no account $WORKER" >&2; exit 2; }
+OS="$(uname -s)"
+IDS=(); for i in $(seq 1 "$POOL"); do IDS+=("$(printf '%s%02d' "$PREFIX" "$i")"); done
+CONF="$(dirname "$PROCS")/isolation.json"
+LEASES="$(dirname "$PROCS")/leases"
+
+do_() { if [ "$PLAN" = 1 ]; then echo "would: $*"; else "$@"; fi; }
+[ "$PLAN" = 1 ] || [ "$(id -u)" = 0 ] || { echo "run with sudo (or --plan to see the changes)" >&2; exit 2; }
+
+free_id() {  # a free uid/gid >= $1 on this host
+  local n="$1"
+  if [ "$OS" = Darwin ]; then
+    while dscl . -search /Users UniqueID "$n" | grep -q . || dscl . -search /Groups PrimaryGroupID "$n" | grep -q .; do n=$((n+1)); done
+  else
+    while getent passwd "$n" >/dev/null || getent group "$n" >/dev/null; do n=$((n+1)); done
+  fi
+  echo "$n"
+}
+
+group_exists() { if [ "$OS" = Darwin ]; then dscl . -read "/Groups/$1" >/dev/null 2>&1; else getent group "$1" >/dev/null; fi; }
+user_exists() { id "$1" >/dev/null 2>&1; }
+
+make_group() {
+  group_exists "$1" && return 0
+  if [ "$OS" = Darwin ]; then
+    local g; g="$(free_id 640)"
+    do_ dscl . -create "/Groups/$1"; do_ dscl . -create "/Groups/$1" PrimaryGroupID "$g"; do_ dscl . -create "/Groups/$1" RealName "agdev $1"
+  else
+    do_ groupadd --system "$1"
+  fi
+}
+
+make_user() {
+  local u="$1" home="$BASE/$1"
+  if ! user_exists "$u"; then
+    if [ "$OS" = Darwin ]; then
+      local uid gid; uid="$(free_id 640)"; gid="$(dscl . -read "/Groups/$PREFIX" PrimaryGroupID 2>/dev/null | awk '{print $2}' || true)"
+      [ "$PLAN" = 1 ] && gid="${gid:-<new>}"
+      do_ dscl . -create "/Users/$u"
+      do_ dscl . -create "/Users/$u" UniqueID "$uid"
+      do_ dscl . -create "/Users/$u" PrimaryGroupID "$gid"
+      do_ dscl . -create "/Users/$u" UserShell /usr/bin/false
+      do_ dscl . -create "/Users/$u" NFSHomeDirectory "$home"
+      do_ dscl . -create "/Users/$u" RealName "agdev execution identity $u"
+      do_ dscl . -create "/Users/$u" Password '*'
+      do_ dscl . -create "/Users/$u" IsHidden 1
+    else
+      do_ useradd --system --gid "$PREFIX" --home-dir "$home" --no-create-home --shell /usr/sbin/nologin "$u"
+      [ "$GPU" = 1 ] && getent group render >/dev/null && do_ usermod -aG render "$u"
+    fi
+  fi
+  do_ mkdir -p "$home/tmp"
+  do_ chown -R "$u:agdevw" "$home"
+  do_ chmod 2750 "$home" "$home/tmp"
+}
+
+check_user() {  # an identity must hold none of these groups
+  local u="$1" bad=""
+  for g in admin wheel staff sudo adm docker lxd libvirt _developer; do
+    if [ "$OS" = Darwin ]; then
+      group_exists "$g" && dsmemberutil checkmembership -U "$u" -G "$g" 2>/dev/null | grep -q "is a member" && bad="$bad $g"
+    else
+      id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$g" && bad="$bad $g"
+    fi
+  done
+  [ -z "$bad" ] || { echo "$u is a member of:$bad — refusing" >&2; exit 3; }
+}
+
+remove_all() {
+  for u in "${IDS[@]}"; do
+    user_exists "$u" || continue
+    if pgrep -U "$u" >/dev/null 2>&1; then echo "$u still has processes: settle its lease first" >&2; exit 3; fi
+    if [ -f "$LEASES/$u.json" ] && ! grep -q '"state": "free"' "$LEASES/$u.json"; then echo "$u: lease not free ($LEASES/$u.json)" >&2; exit 3; fi
+  done
+  do_ rm -f "$SUDOERS"
+  for u in "${IDS[@]}"; do
+    user_exists "$u" || continue
+    if [ "$OS" = Darwin ]; then do_ dscl . -delete "/Users/$u"; else do_ userdel "$u"; fi
+    do_ rm -rf "${BASE:?}/$u"
+  done
+  do_ rm -f "$LIBEXEC/agdev-lease"
+  if [ -f "$CONF" ]; then do_ rm -f "$CONF"; fi
+  echo "removed: ${IDS[*]} (groups $PREFIX and agdevw kept: remove them by hand if nothing else uses them)"
+}
+
+if [ "$REMOVE" = 1 ]; then remove_all; exit 0; fi
+
+make_group "$PREFIX"
+make_group agdevw
+if [ "$OS" = Darwin ]; then do_ dseditgroup -o edit -a "$WORKER" -t user agdevw; else do_ usermod -aG agdevw "$WORKER"; fi
+do_ mkdir -p "$BASE"; do_ chown root:"$( [ "$OS" = Darwin ] && echo wheel || echo root)" "$BASE"; do_ chmod 0755 "$BASE"
+for u in "${IDS[@]}"; do make_user "$u"; done
+[ "$PLAN" = 1 ] || for u in "${IDS[@]}"; do check_user "$u"; done
+
+do_ mkdir -p "$LIBEXEC"
+do_ install -o root -m 0755 "$HERE/agdev-lease" "$LIBEXEC/agdev-lease"
+RUNAS="$(IFS=,; echo "${IDS[*]}")"
+RULE="# agdev execution identities (fixes/ch0010 p3): the worker may run only the launcher, only as the pool.
+Defaults:$WORKER !requiretty
+$WORKER ALL=($RUNAS) NOPASSWD: $LIBEXEC/agdev-lease"
+if [ "$PLAN" = 1 ]; then echo "would write $SUDOERS:"; echo "$RULE"; else
+  TMP="$(mktemp)"; echo "$RULE" > "$TMP"
+  visudo -cf "$TMP" >/dev/null || { rm -f "$TMP"; echo "sudoers rule did not validate" >&2; exit 3; }
+  install -o root -m 0440 "$TMP" "$SUDOERS"; rm -f "$TMP"
+fi
+
+POOLJSON="$(printf '"%s",' "${IDS[@]}")"; POOLJSON="[${POOLJSON%,}]"
+CONFJSON="{\"mode\": \"observe\", \"pool\": $POOLJSON, \"launcher\": \"$LIBEXEC/agdev-lease\", \"base\": \"$BASE\"}"
+if [ "$PLAN" = 1 ]; then echo "would write $CONF: $CONFJSON"; else
+  echo "$CONFJSON" > "$CONF"; chown "$WORKER" "$CONF"; chmod 0644 "$CONF"
+fi
+echo "done: ${IDS[*]} on $OS; the worker reports readiness as facts.managed.isolation (mode observe)."
+echo "The worker account must start a new session (or the service restart) to hold the agdevw group."

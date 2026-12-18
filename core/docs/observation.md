@@ -52,13 +52,88 @@ also when its record cannot be read here):
 | `child` | `{uid, workspace, ref, situation, execution, waitingFor, hold, failed}` read from the child's own record, or null before it exists |
 | `pending` | facts relayed to this run that wake it and are not taken up (`{n, type, at}`) |
 | `unrelayed` | facts of the child's history not yet recorded on this run (`{type, childSeq, at, wakes}`; `at` is when the child's history made the fact tellable — a completion, when the attempt that completed it ended): a growing list means the relay is not running |
+| `transfers`, `next` | (fixes/stall p1) the next moves that are not simply the child's — `{question, item, actor: parent\|wfe\|person, who, why, text, since, delivery}`, where `delivery` is the delivery journal's `{outcome, code, attempts, firstBlocked, nextRetry, blocker}` for an item (never its words) — and the state they give (`answer-owed`, `delivering`, `awaiting-person`, …). Every open delegation has them, whatever its siblings do. `state` keeps its earlier meaning for readers that do not know these yet |
 | `delivery` | before a child exists: the request's delivery — local: WFE's direct-delivery journal (`applied`, `refused`, `failed`, `not-delivered`; `old-route` for a delegation dispatched on the retired notifier → intake route, which nothing delivers now); remote: the agdev link's (`not-queued`, …) |
+
+### Transfer evidence (fixes/stall p2)
+
+`evidence` (where execution is configured) is the same facts `agdev core delegate inspect` returns
+(`DelegateStore.deliveryEvidence`), independent of `transfers`: what Observer's delivery pass decides from and
+verifies against. Never an item's words, an answer's text or a raw error text.
+
+| Field | Content |
+| --- | --- |
+| `scope` | `direct` (an open local delegation WFE delivers; the only scope with items), `peer` (the agdev link's own rules), `old-route`, `closed` |
+| `parentUid`, `binding` | the parent's UID; `{state, childUid, problem}` — `bound` (the child's record was read and is the bound run), `unbound`, `unreadable`, `deleted`, `mismatch` (another run under the child's name). Only `bound` gives application and take-up facts |
+| `store`, `storeProblem` | whether the delivery journal could be read; an absent row in a readable journal is `journal.state = absent`, an unreadable journal `unavailable` |
+| `seqs` | `{parent, child}`: both records' sequence numbers as read (a repair names them as its expected revisions) |
+| `jobs`, `parent`, `child` | the open job of each run (`{id, kind, state, created}`), each run's hold (`{kind, human}`: a person's stop or hand-off), open attempt, and the child's execution state |
+| `personWaits` | the parent's open linked questions to a person for this delegation's questions (`run ask --relays`) |
+| `queued`, `head` | how many items have no delivery outcome yet, and the first of them in the parent's order (the head the others wait behind) |
+| `items` | every unresolved item (inspection: every item), below |
+
+An item: `{item, kind, number, receipt, question, questionEvent, recorded: {at, parentSeq, forChild}, queue: {position,
+head, behind} | null, journal: {state, attempts, firstBlocked, lastAttempt, nextRetry, code, permanent, exhausted, relay,
+relayAttempts, alerted, owedSince}, application: {state, childSeq}, outcome: {type, event, at, code, correction,
+readByParent}, takeUp: {state, at}, settlement: {state, at}, obligation: {actor, why, since}, repairs: [...], resolved}`.
+
+- `journal.state`: `absent` (never attempted, or recorded before the journal), `failed`, `applied`, `refused`,
+  `retired`, `unavailable`. `permanent`: the code is one the child's refusal can never change by resending (P1's
+  classification). `alerted`: the owner alert's status as one word (`sent`, `no route`, `failed`). `owedSince`: when a
+  settled outcome became owed to the parent (its relay pending).
+- `application`: the child holds the item's receipt (`applied`, with the child's seq) or not (`absent`).
+- `outcome`: the `applied` / `answer-refused` event told to the parent, and whether the parent read it.
+- `takeUp`: the child's own use of what was applied — an answer the child took up (`taken-up`) or another answer it
+  took up (`other-answer`), an instruction acknowledged, a correction taken up or addressed.
+- `settlement`: the question settled without this item: answered elsewhere (a Catalog answer, anyone else's answer),
+  superseded (a later answer of the same delegation, such as a correction), withdrawn, or the child ended.
+- `repairs`: the guarded repairs recorded for the item (`{receipt, incident, operation, outcome, by, at}`;
+  [delegation.md](delegation.md) *Repairing a stalled transfer*).
+- `resolved`: settled independently, retired, refused with nothing owed, or applied and taken up by the child. A
+  refusal that requires a correction stays unresolved until the parent records the corrected item or the question
+  settles.
 
 A delegate node's wait names its responsible party: `delegation:<child
 uid>` (the child's move — the child is observed as a run of its own),
 `delegation-unbound:<delegation uid>` (no child yet), or `executor` when a
 relayed fact waits for this run's agent and no job is queued (an unowned
 continuation, recoverable like any other).
+
+## Worker transfers (ch-0012 p4)
+
+A run whose record has a worker transfer ([runs.md](runs.md) *Transfers*) carries `transfers: [...]`: its open
+transfer and its last closed one, whatever the waiting summary (`waiting`) says — a hold, a queued job or an open
+attempt may win the summary while the transfer still owes an effect. These are not a delegation's question/item
+`transfers` above. The record is read first: a transfer missing from WFE's index, or whose event was taken or lost, is
+still listed, because nothing here is found through the index. The hand-off text, the inputs and worker-private facts
+are never included.
+
+| Field | Authority | Content |
+| --- | --- | --- |
+| `id`, `node`, `source`, `target`, `previous`, `requested` | record (`transfer.request`, a retarget) | `t<seq>`; the node; `{worker, attempt}` of the source; the destination; the superseded transfer |
+| `uid` | record + store (`ExecStore.transferUid`) | `<run uid>~<id>`, unique across reused run names |
+| `run` | record (creation entry) | the run's UID |
+| `phase`, `open` | record | the current phase (reducer); closed phases are `taken-up`, `withdrawn`, `superseded`, `cancelled` |
+| `entered` | record history | `{seq, at, by, op}` of the entry whose `change.transfer` put the transfer in this phase — the phase clock. An index refresh, an unrelated node update, a note or a repeated permission never moves it. Null (and `absent: phase-entry`) when the history cannot place it |
+| `revision`, `placement` | record (P1 `placementOf`) | the placement revision at intent; now: `{node, revision, constraint, uncertain}` |
+| `generation`, `launches` | record | destination launches so far (the owed continuation's receipt ends `@generation`) and each `{attempt, seq, at, ended}` |
+| `yielded`, `publication`, `refusal`, `assignment`, `takenUp`, `closed`, `resolutions` | record | each transition's entry (no reasons' text for refusals and closures) |
+| `next`, `owner`, `trigger` | derived from the record and `store.checkpoint.mode` | who moves next (`agent`, `wfe`, `worker`, `coordination`, `person`, `none`) and what wakes it (`attempt-end`, `publication`, `decision`, `continuation`, `node-start`, `resolution`, `none`) |
+| `hold` | record | the run's hold `{kind, human, cause}`: a person's stop or hand-off, or `transfer-untaken` |
+| `recordSeq` | record | the record's seq as read (the observation reads it twice; `source.consistent`) |
+| `store.index` | exec store (`transfers`) | the index row `{phase, since, uid, target, updated}` — compared, never trusted |
+| `store.checkpoint` | exec store (`checkpoints`) | the source attempt's own checkpoint `{id, attempt, state, mode, error, verified}`; `mode: worker` is published by the remote source worker |
+| `store.decisions`, `store.decision`, `store.dueEvent` | exec store (`decisions`, `coordination_events`) | decisions about the run since the phase entry (the last five), the last applied one, and the first event a deferral named that happened after it — taken or not |
+| `store.owed`, `store.jobs` | record (`owedInputs`) + exec store (`jobs`) | the receipt the record owes (assigned) and the run's open jobs, the transfer's own jobs and the jobs held back for it, each with `owedReceipt` |
+| `store.attempt`, `store.claim` | exec store (`attempts`) | the last destination attempt's row; the attempt a claimed job made |
+| `store.source`, `store.target` | exec store (worker heartbeats, facts) | `{state, accepting, heartbeatAt, transfer, local}`: `transfer` false for a remote worker whose release cannot take part |
+| `store.coordination`, `store.awaitingDecision` | configuration; scheduler | whether coordination decides here; the scheduler's own verdict, for comparison only — a monitor does not use it as the health test |
+| `absent`, `unavailable`, `contradictions` | derived | what is missing (`phase-entry`, `index`, `source-checkpoint`, `continuation-job`), what could not be read, and facts that disagree (index phase or uid, an ended destination attempt the record has open, a verified checkpoint without the publication recorded) |
+
+A job queued under another receipt (an answer, a resume) can be a valid launch: once the transfer is assigned the
+claim begins whatever open job the run has with the transfer's evidence, and `continue` returns that job instead of
+queuing a second one (one open job per run). So "no job with the owed receipt" is not a missing effect while another
+open job exists; "no open job, no open attempt, assigned" is.
 
 ## `agdev core observe [--json] [--workspace <id>] [--run <wf>/<run>] [--terminal] [--view work] [--max-age <s>] [--local]`
 
@@ -119,7 +194,7 @@ One run:
 | `process` | the open (or last) attempt's host facts: `{attempt, state: launching \| running \| ended, host, local, pid, alive, began, ended, exit, signal, outcome, stopRequested, session: {id, resumed} \| null (from the record), group: {members, cpuSeconds} \| null, log: {last, bytes, turns, session, problem, openTool: {name, since, timeoutSeconds, summary} \| null, ended: {subtype, stopReason} \| null, backgroundStopped, partial}}`; `alive`/`group`/`log` are `null` with a reason in `unavailable` when not observable here. `log.ended` is the harness's own end of the session; `backgroundStopped` counts background tasks the harness reported stopped (they die with the session); `partial` says the tail did not reach the log's start |
 | `queue` | `{job: {id, kind, state, created, reason, receipt, decision, decisionId, deferUntil, reconsider, admission, blocked} \| null, position, ahead: [{uid, kind, state}]}` — `admission` (p4): `awaiting` (warden's decision), `deferred` (`deferUntil`, `reconsider`), `admitted` (its node's next claim), `claimed`; an area without coordination reads `admitted`; `blocked` (fixes/run_selflock): `{since, reason}` while the run's own state keeps the queued job from starting (its context cannot be prepared), else null |
 | `inputs` | `{questions: [{id, node, to, asked, state}], answeredNotTakenUp: [q…], instructionsPending: n}` |
-| `waiting` | `{reason, responsible, since}` — what the run waits for and whose move it is: `person:<name>`, `executor` (an answer recorded, ready work, an admitted job), `coordination` (p4: a queued job awaiting warden's decision or deferred by it), `external:<ref>`, `recovery` (an interrupted/unknown hold; `person:<to>` once it is handed off, failure_farming p2) or `none`. Input the record owes the executor with no job — every entry of `owedInputs()` but the work readings: an answer not taken up (also to a question no node waits on), a child's fact, an instruction, a correction, requested changes, released work ([runs.md *Continuation*](runs.md#continuation-fixeschat_stall-p1)) — is `executor`, its reasons joined, before any waiting node's holder is named (fixes/run_selflock, fixes/chat_stall p1): the same list the status and the scheduler read, so owed input is never read as a child's or a person's move |
+| `waiting` | `{reason, responsible, since, actor?}` — (fixes/stall p1) `actor: {kind: person\|delegated-agent\|wfe\|agent, name, delegation?}` tells a child's question to the agent that delegated it (by the binding) from a person's, and names WFE when a delegation's delivery is pending; `responsible` keeps its earlier values for the installed Observer until P2 reads `actor` — what the run waits for and whose move it is: `person:<name>`, `executor` (an answer recorded, ready work, an admitted job), `coordination` (p4: a queued job awaiting warden's decision or deferred by it), `external:<ref>`, `recovery` (an interrupted/unknown hold; `person:<to>` once it is handed off, failure_farming p2) or `none`. Input the record owes the executor with no job — every entry of `owedInputs()` but the work readings: an answer not taken up (also to a question no node waits on), a child's fact, an instruction, a correction, requested changes, released work ([runs.md *Continuation*](runs.md#continuation-fixeschat_stall-p1)) — is `executor`, its reasons joined, before any waiting node's holder is named (fixes/run_selflock, fixes/chat_stall p1): the same list the status and the scheduler read, so owed input is never read as a child's or a person's move |
 | `progress` | `{seq, at, op, by, attempt}` of the last report the run's agent made itself (an executor operation in its name); null when it never reported |
 | `recoveries` | `run.recover` entries: `{seq, at, by, incident, attempt, agent: {run, attempt}}` |
 | `publication` | `{failed: [{id, kind, error}], attention: […], pending: […]}` checkpoints that are not published |
@@ -203,6 +278,28 @@ The record is re-read only when its size, modification time or inode
 changed (the service's cache); an attempt's log is read incrementally from
 its last offset (`server/activity.ts`); process facts come from one `ps`
 call for the whole observation.
+
+## Managed process cleanup (fixes/stall p6)
+
+`managedProcesses: {workers: [...]}` is the worker-level projection of managed processes (`server/managed.ts`), the
+same one `agdev core exec processes` and `agdev core process inspect` print. Per worker:
+
+| Field | Content |
+| --- | --- |
+| `evidence`, `why` | `ok`; `unsupported` (no managed facts, or no inspection generation: a release before p6); `unavailable` (no heartbeat for 120 s); `stale` (the last scan failed, or is over 60 s old); `incomplete` (a record could not be read). Only `ok` supports an action |
+| `inspection` | `{at, generation, lastSuccess, ageSeconds, complete, status, problem, everyMs, reportMs}`: the scan's own facts, never the heartbeat's time |
+| `instances[]` | below |
+
+Per instance: `worker`, `handle`, `launch` (immutable), `revision`, `scope`, `name`, `state`, `owner` (`workspace`,
+`workflow`, `run`, `node`, `attempt`), `runUid` (the owner run's UID when it is observed here), `lifetime` (`created`,
+`started`, `ended`, `deadline`, `graceSeconds`), `containment`, `stop` (`kind`: requested, stopping, deadline;
+`reason`, `at`), `ownership` (`boot`, `supervisor`, `workload`, `survivors`), `work` (`state`, `exit`; no free-text
+detail), `cleanup` (as the instance recorded it), `cleanupNow` (a finished repair's, else the same), `delivery`,
+`repair` (the worker's receipt: `receipt`, `incident`, `state`, `action`, `result`, `before`, `after`, `generation`,
+`acked`), `request` (the coordinator's receipt for it: `receipt`, `state`, `code`, `incident`, `validUntil`) and
+`problem` (an unreadable record). No command line, environment, path, token or exception text.
+
+An instance absent from a worker's list is never evidence that it ended or was cleaned up.
 
 ## Process evidence
 

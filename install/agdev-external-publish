@@ -83,6 +83,14 @@ Scope (improve_publish p2): each publication records its selections and the answ
 selection no answered one covers (new, or wider: an exclude removed, a file outside every answered tree, a run's
 file added) is a scope change: `build` prints it, `stage` refuses it (code scope) without --scope-answer
 <project>/<workflow>/<run>#<question>. New files under an answered [[tree]] and narrowing are not scope changes.
+fixes/stall p3: `build` prints the change as one `scope_proposal` (version, digest, target, baseline, graph) that WFE
+binds to the question asked about it (run ask --scope-proposal). `stage --scope-answer` (with --owner, the same run)
+resolves the decision through WFE's lookup ($WFE_URL, or 127.0.0.1:$WFE_PORT, or the installation's [ports] wfe) and,
+before the journal or a checkout is touched, verifies the integrated candidate against it: the target, graph and
+destinations, each repository's baseline, its scope change exactly the approved items, its contract the decided one
+with only the declined items' grounded [[local]] exclusions (and their entries removed), and its rebuilt candidate
+equal to that permitted reconstruction from the decided input. `verify` runs the same checks and writes nothing.
+Codes scope-decision (the decision cannot be used) and scope-mismatch (the candidate is not what it permits).
 A missing or malformed `because` refuses build and stage (code contract).
 
 Ownership: `stage --owner O` records who a staging belongs to (a workflow run); `push`, `resolve` and `abort`
@@ -91,7 +99,7 @@ staging over another owner's unfinished staging needs `--take-over <reason>` (re
 
 Standard library only; Python >= 3.11. Exit status 1 with `agdev-external-publish [<code>]: <reason>` on any
 refusal; codes: conflict, stale-public-head, unavailable-source, child-not-public, graph, contract, check-failed,
-checkout-state, owner, busy, infrastructure, usage, rule, scope, hold.
+checkout-state, owner, busy, infrastructure, usage, rule, scope, scope-decision, scope-mismatch, hold.
 
 Rules (agdev docs/mycatalog.md, Rules): a catalog's rules.yaml refuses a candidate that holds a braindump kept
 private by a tag rule, or a public projects.yaml whose because names one; and on an installation with a catalog,
@@ -1760,14 +1768,22 @@ def public_url(destination: str, parent: str) -> str:
     return destination
 
 
-def recorded_scope(scope: dict, scope_answer: str | None) -> list[dict]:
-    """The scope a publication records: every selection with the answer it is published under."""
+def recorded_scope(scope: dict, scope_answer: str | None, verification: dict | None = None) -> list[dict]:
+    """The scope a publication records: every selection with the answer it is published under (the run-level ground)
+    and, for a selection this staging's verified decision approved, the question and the decision's receipt."""
     answer = f"answer:{scope_answer.split('#', 1)[0]}" if scope_answer else None
-    return [{k: v for k, v in {**i, "answer": i.get("answer") or answer}.items() if v is not None} for i in scope["items"]]
+    out = []
+    for i in scope["items"]:
+        x = {**i, "answer": i.get("answer") or answer}
+        if not i.get("answer") and verification:
+            x.update(question=verification["ref"], decision=verification.get("receipt"), event=verification.get("event"))
+        out.append({k: v for k, v in x.items() if v is not None})
+    return out
 
 
 def stage_repo(ctx: Ctx, root: Node, node: Node, journal: dict, results: dict, message: str, op: dict,
-               extra_secrets: list[str], scope: dict | None = None, scope_answer: str | None = None) -> dict:
+               extra_secrets: list[str], scope: dict | None = None, scope_answer: str | None = None,
+               verification: dict | None = None) -> dict:
     checkout = checkout_of(ctx, root, node, journal)
     state = repo_state(journal, node, checkout, ctx)
     branch = state["branch"]
@@ -1784,7 +1800,7 @@ def stage_repo(ctx: Ctx, root: Node, node: Node, journal: dict, results: dict, m
             return {"public_commit": entry["public_commit"], "action": "already published"}
     info, tree = candidate_tree(ctx, node.repo, node.rev, node.contract_path, checkout, links, True, extra_secrets)
     previous = published[-1] if published else None
-    record = recorded_scope(scope, scope_answer) if scope else None
+    record = recorded_scope(scope, scope_answer, verification) if scope else None
     staged = entries(state, "staged")
     if previous and previous["candidate_tree"] == tree:
         pair = {"source_rev": node.rev, "candidate_tree": tree, "public_commit": previous["public_commit"],
@@ -1873,7 +1889,252 @@ def stage_repo(ctx: Ctx, root: Node, node: Node, journal: dict, results: dict, m
     return {"public_commit": commit, "action": "staged"}
 
 
-SCOPE_ANSWER_RE = None
+# ---------------------------------------------------------------- the decision behind a widening (fixes/stall p3)
+
+SCOPE_ANSWER_FORM = re.compile(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?#[A-Za-z0-9_.-]+$")
+
+
+def wfe_origin() -> str:
+    """The WFE service the decision is read from: $WFE_URL, else http://127.0.0.1:$WFE_PORT, else the installation's
+    [ports] wfe (config/instance.toml beside data/area), else 8098."""
+    if os.environ.get("WFE_URL"):
+        return os.environ["WFE_URL"].rstrip("/")
+    port = os.environ.get("WFE_PORT")
+    if not port:
+        area = installation_area()
+        conf = area.parents[1] / "config" / "instance.toml" if area else None
+        if conf and conf.is_file():
+            try:
+                port = str((tomllib.loads(conf.read_text(encoding="utf-8")).get("ports") or {}).get("wfe") or "")
+            except (OSError, tomllib.TOMLDecodeError):
+                port = ""
+    return f"http://127.0.0.1:{port or 8098}"
+
+
+def decision_lookup(ref: str) -> dict:
+    """WFE's read-only lookup of a bound question's decision (core server/scopeDecision.ts). Any failure refuses."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    url = f"{wfe_origin()}/api/catalog/publication/decision?ref={urllib.parse.quote(ref, safe='')}"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read())
+            code, why = (body.get("detail") or {}).get("code"), body.get("error")
+        except (ValueError, AttributeError):
+            code, why = None, str(e)
+        raise Refusal.coded("scope-decision", f"--scope-answer {ref}: WFE has no usable decision ({code or e.code}): {why}. "
+                            "Nothing was written")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise Refusal.coded("scope-decision", f"--scope-answer {ref}: the decision lookup at {url} is unavailable ({e}). "
+                            "Nothing was written; retry once WFE answers")
+
+
+def contract_norm(contract: dict) -> str:
+    c = dict(contract)
+    if "local" in c:
+        c["local"] = sorted(c["local"], key=lambda e: str(e.get("path", "")).strip("/"))
+    return json.dumps(c, sort_keys=True, default=str)
+
+
+def permitted_contract(original: dict, current: dict, declined: list[dict], approved: list[dict], run_ref: str) -> tuple[dict, list[str]]:
+    """The original contract with only what the decision allows a rebuild to change: each declined selection's entry
+    removed (a [[tree]] stays) and the [[local]] exclusions for declined paths, grounded on this answer, added."""
+    import copy
+    edited, why = copy.deepcopy(original), []
+    for item in declined:
+        det = item.get("detail") or {}
+        kind = det.get("kind")
+        if kind and kind != "tree":
+            edited[kind] = [e for e in edited.get(kind, []) if key_of({"kind": kind, **e}) != key_of(det)]
+    path_of = lambda e: str(e.get("path", "")).strip("/")
+    before = {path_of(e) for e in original.get("local", [])}
+    now = {path_of(e): e for e in current.get("local", [])}
+    for path in sorted(before - set(now)):
+        why.append(f"[[local]] {path} of the original input was removed (that widens what is public)")
+    declined_adds = [a for i in declined for a in i.get("adds", [])]
+    approved_adds = [a for i in approved for a in i.get("adds", [])]
+    added = []
+    for path, e in sorted(now.items()):
+        if path in before:
+            continue
+        if e.get("because") != f"answer:{run_ref}":
+            why.append(f"[[local]] {path} is grounded {e.get('because')!r}, not on this answer (answer:{run_ref})")
+        if not any(a == path or a.startswith(path + "/") for a in declined_adds):
+            why.append(f"[[local]] {path} excludes nothing the decision declined")
+        if any(a == path or a.startswith(path + "/") for a in approved_adds):
+            why.append(f"[[local]] {path} also excludes an approved path")
+        added.append(e)
+    if added:
+        edited["local"] = list(edited.get("local", [])) + added
+    return edited, why
+
+
+def build_links(node: Node, journal: dict) -> dict[str, tuple[str, str]]:
+    """As `build` resolves them: each child's published commit at its revision, if any."""
+    links = {}
+    for child in node.children:
+        state = journal["repositories"].get(child.id, {})
+        match = [p for p in state.get("publications", []) if p["source_rev"] == child.rev and p.get("public_commit")]
+        links[child.path] = (match[-1]["public_commit"] if match else "", public_url(child.contract["destination"], node.contract["destination"]))
+    return links
+
+
+def candidate_files(ctx: Ctx, node: Node, rev: str, contract: dict, links: dict, gitlinks: list | None = None) -> str:
+    """The tree of a candidate built in temporary storage: its files only, or with the given gitlinks (as `build`)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "candidate"
+        build(ctx, node.repo, rev, contract, out, links, [s["path"] for s in contract.get("submodule", [])])
+        git(Path(tmp), "init", "-q")
+        return tree_of(Path(tmp), out, [(path, commit) for path, commit in (gitlinks or []) if commit and commit != "not yet staged"])
+
+
+def verify_decision(ctx: Ctx, root: Node, order: list[Node], scopes: dict, journal: dict, owner: str | None, ref: str) -> dict:
+    """fixes/stall p3: the decision `ref` names, resolved through WFE, against the integrated candidate. Read-only.
+    Refuses `scope-decision` (not usable for this staging) or `scope-mismatch` (the candidate is not what it allows)."""
+    run_ref, _, qid = ref.partition("#")
+    if owner != run_ref:
+        raise Refusal.coded("scope-decision", f"--scope-answer {ref} is the decision of {run_ref}; this staging's owner is "
+                            f"{owner or 'not named'} (stage --owner {run_ref}). Nothing was written")
+    d = decision_lookup(ref)
+    p, dec, b = d.get("proposal") or {}, d.get("decision") or {}, d.get("binding") or {}
+    if not d.get("applicable"):
+        raise Refusal.coded("scope-decision", f"--scope-answer {ref} does not apply: {d.get('why')}. Nothing was written")
+    if proposal_digest(p) != p.get("digest") or p.get("digest") != b.get("digest") or dec.get("digest") != b.get("digest") \
+            or dec.get("event") != b.get("event") or (d.get("question") or {}).get("event") != b.get("event"):
+        raise Refusal.coded("scope-decision", f"--scope-answer {ref}: the decision, its binding and the proposal evidence do "
+                            "not agree (digest or question event). Nothing was written")
+    keys = [i["key"] for i in p.get("items", [])]
+    approved, declined = set(dec.get("approve", [])), set(dec.get("decline", []))
+    if approved | declined != set(keys) or approved & declined:
+        raise Refusal.coded("scope-decision", f"--scope-answer {ref}: the decision is not a partition of the proposal. Nothing was written")
+    problems: list[str] = []
+    if p.get("target") != root.id:
+        problems.append(f"the decision is about {p.get('target')}; this staging's root is {root.id}")
+    prepos = {r["id"]: r for r in p.get("repositories", [])}
+    nodes = {n.id: n for n in order}
+    if set(prepos) != set(nodes):
+        problems.append(f"the graph differs: decided {sorted(prepos)}, now {sorted(nodes)}")
+    edges = {(e["parent"], e["child"], e["path"]) for e in p.get("edges", [])}
+    now_edges = {(n.id, c.id, c.path) for n in order for c in n.children}
+    if edges != now_edges:
+        problems.append(f"the graph's links differ: decided {sorted(edges)}, now {sorted(now_edges)}")
+    out = {}
+    for node in order:
+        pr = prepos.get(node.id)
+        if pr is None:
+            continue
+        where = f"{node.id}"
+        sc = scopes[node.id]
+        if pr.get("destination") != node.contract.get("destination"):
+            problems.append(f"{where}: the destination is {node.contract.get('destination')}, the decision's {pr.get('destination')}")
+        state = journal["repositories"].get(node.id)
+        last = (entries(state, "published") or [None])[-1] if state else None
+        base = pr.get("baseline") or {}
+        if base.get("source_rev") != (last["source_rev"] if last else None) or base.get("answered_by") != sc["answered_by"]:
+            problems.append(f"{where}: the baseline changed since the decision ({base.get('answered_by')} → {sc['answered_by']})")
+        items = [i for i in p["items"] if i["repository"] == node.id]
+        want = [i for i in items if i["key"] in approved]
+        gone = [i for i in items if i["key"] in declined]
+        have = {f"{node.id} {label_of(c['kind'], c)}": c for c in sc["change"]}
+        for k in have:
+            if k in declined:
+                problems.append(f"{where}: {k} was declined and is selected again")
+            elif k not in approved:
+                problems.append(f"{where}: {k} widens the scope and the decision does not name it")
+        for i in want:
+            c = have.get(i["key"])
+            if c is None:
+                problems.append(f"{where}: {i['key']} was approved and is no longer this candidate's scope change (assess again)")
+                continue
+            if sorted(c["adds"]) != sorted(i["adds"]):
+                extra = sorted(set(c["adds"]) - set(i["adds"]))
+                problems.append(f"{where}: {i['key']} adds {', '.join(extra[:5]) or 'other files'} beyond what was approved" if extra
+                                else f"{where}: {i['key']} adds other files than were approved")
+            if c.get("because") != i.get("because"):
+                problems.append(f"{where}: {i['key']} is grounded {c.get('because')!r}, the decision's {i.get('because')!r}")
+            if c["group"] != i["group"]:
+                problems.append(f"{where}: {i['key']} is in group {c['group']}, decided in {i['group']}")
+        # The candidate: the original input with only the permitted edits, rebuilt, against the integrated build.
+        try:
+            original = load_contract(node.repo, pr["source_rev"], node.contract_path)
+        except Refusal as r:
+            problems.append(f"{where}: the decided input {pr['source_rev'][:12]} cannot be read ({r})")
+            continue
+        permitted, why = permitted_contract(original, node.contract, gone, want, run_ref)
+        problems += [f"{where}: {w}" for w in why]
+        if contract_norm(permitted) != contract_norm(node.contract):
+            problems.append(f"{where}: the contract differs from the decided one beyond the declined items' exclusions")
+        try:
+            assessed = candidate_files(ctx, node, pr["source_rev"], original, build_links(node, journal), pr.get("gitlinks"))
+            permitted_tree = candidate_files(ctx, node, pr["source_rev"], permitted, build_links(node, journal))
+            current_tree = candidate_files(ctx, node, node.rev, node.contract, build_links(node, journal))
+        except Refusal as r:
+            problems.append(f"{where}: the candidate cannot be rebuilt for comparison ({r.code}: {r})")
+            continue
+        if assessed != pr["candidate_tree"]:
+            problems.append(f"{where}: the decided candidate {pr['candidate_tree'][:12]} cannot be rebuilt from its pinned input (got {assessed[:12]})")
+        if current_tree != permitted_tree:
+            problems.append(f"{where}: the integrated candidate ({node.rev[:12]}, tree {current_tree[:12]}) differs from what the "
+                            f"decision permits ({pr['source_rev'][:12]} with {len(gone)} declined, tree {permitted_tree[:12]})")
+        out[node.id] = {"source_rev": node.rev, "decided_rev": pr["source_rev"], "decided_tree": pr["candidate_tree"],
+                        "permitted_tree": permitted_tree, "candidate_files_tree": current_tree,
+                        "approved": [i["key"] for i in want], "declined": [i["key"] for i in gone],
+                        "adds": sorted(a for i in want for a in i["adds"]),
+                        "links": [{"path": c.path, "child": c.id} for c in node.children]}
+    if problems:
+        raise Refusal.coded("scope-mismatch", f"--scope-answer {ref} ({dec.get('mode')}, proposal {p.get('version')}) does not "
+                            "cover this candidate; nothing was written. Assess again, and ask again on a new proposal when the "
+                            "scope changed:\n" + "\n".join(f"  {x}" for x in problems))
+    return {"ref": ref, "run": run_ref, "question": qid, "event": b.get("event"), "receipt": dec.get("receipt"),
+            "seq": dec.get("seq"), "mode": dec.get("mode"), "decider": dec.get("decider"), "authority": dec.get("authority"),
+            "transmitter": dec.get("transmitter"), "version": p.get("version"), "digest": p.get("digest"),
+            "verified_at": now(), "repositories": out}
+
+
+def preflight(ctx: Ctx, rev: str, journal: dict, owner: str | None, scope_answer: str | None) -> dict:
+    """Everything stage checks before it writes (shared with `verify`): the graph, grounds, the scope change, the
+    decision behind a widening, the holds. Read-only; the caller holds the publication lock."""
+    root = discover(ctx, rev)
+    order = postorder(root)
+    problems = validate(ctx, root, journal)
+    if problems:
+        raise Refusal.coded("graph", "graph problems: " + "; ".join(problems))
+    if scope_answer and not SCOPE_ANSWER_FORM.match(scope_answer):
+        raise Refusal.coded("usage", f"--scope-answer {scope_answer!r}: <project>/<workflow>/<run>#<question>, the run "
+                            "and its bound question the owner or Omni answered (e.g. publisher/publish/run-031#q1)")
+    # improve_publish p2: the scope change of every repository of the graph, before anything is written.
+    scopes = {node.id: scope_of(ctx, node, journal) for node in order}
+    ungrounded = [f"{nid}: {m}" for nid, sc in scopes.items() for m in sc["not_grounded"]]
+    changed = {nid: sc for nid, sc in scopes.items() if sc["change"]}
+    if ungrounded and (GROUNDS_REQUIRED or changed):
+        raise Refusal.coded("contract", "not grounded (every selection names why it is public: because = rule:<id> | "
+                            "answer:<project>/<workflow>/<run> | project): " + "; ".join(ungrounded))
+    if changed and not scope_answer:
+        raise Refusal.coded("scope", "this candidate widens what is public; it needs one bound decision on exactly this "
+                            "list (ask once with run ask --scope-proposal, then stage --scope-answer <run>#<question>):\n" + "\n".join(
+                                f"{nid}:\n" + "\n".join("  " + l for l in change_lines(sc)) for nid, sc in changed.items()))
+    # fixes/stall p3: an answer is verified whenever one is named (a full decline too); none is looked up otherwise.
+    verification = verify_decision(ctx, root, order, scopes, journal, owner, scope_answer) if scope_answer else None
+    holds = ctx.read_holds()
+    for node in order:  # improve_publish p3: what the owner asked to keep local is not staged while its change is pending
+        hold_refusal(held_selection(holds, node.id, selected_source_paths(node.repo, node.rev, node.contract)),
+                     node.id, node.rev, "this candidate")
+    return {"root": root, "order": order, "scopes": scopes, "changed": changed, "holds": holds, "verification": verification}
+
+
+def cmd_verify(ctx: Ctx, rev: str, owner: str | None, scope_answer: str | None) -> dict:
+    """stage's checks without staging: what it would verify, and nothing written."""
+    disclosure_refusal(ctx)
+    with ctx.lock():
+        journal = ctx.read_journal()
+        pre = preflight(ctx, rev, journal, owner, scope_answer)
+        return {"root": pre["root"].id, "root_rev": pre["root"].rev, "order": [n.id for n in pre["order"]],
+                "scope_change": {nid: [label_of(c["kind"], c) for c in sc["change"]] for nid, sc in pre["changed"].items()},
+                "scope_verification": pre["verification"], "written": False}
 
 
 def cmd_stage(ctx: Ctx, rev: str, message: str, extra_secrets: list[str], owner: str | None = None,
@@ -1887,37 +2148,17 @@ def cmd_stage(ctx: Ctx, rev: str, message: str, extra_secrets: list[str], owner:
             raise Refusal.coded("owner", f"the last staging ({previous['id']}, {previous['status']}) belongs to {held} "
                                 "and is unfinished: restaging would replace its candidate. Wait for it, or pass "
                                 "--take-over <reason> once that owner has finished")
-        root = discover(ctx, rev)
-        order = postorder(root)
-        problems = validate(ctx, root, journal)
-        if problems:
-            raise Refusal.coded("graph", "graph problems: " + "; ".join(problems))
-        if scope_answer:
-            import re
-            if not re.match(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*/run-[a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?#[A-Za-z0-9_.-]+$", scope_answer):
-                raise Refusal.coded("usage", f"--scope-answer {scope_answer!r}: <project>/<workflow>/<run>#<question>, the run "
-                                    "and its question the owner or Omni answered (e.g. publisher/publish/run-031#q1)")
-        # improve_publish p2: the scope change of every repository of the graph, before anything is written.
-        scopes = {node.id: scope_of(ctx, node, journal) for node in order}
-        ungrounded = [f"{nid}: {m}" for nid, sc in scopes.items() for m in sc["not_grounded"]]
-        changed = {nid: sc for nid, sc in scopes.items() if sc["change"]}
-        if ungrounded and (GROUNDS_REQUIRED or changed):
-            raise Refusal.coded("contract", "not grounded (every selection names why it is public: because = rule:<id> | "
-                                "answer:<project>/<workflow>/<run> | project): " + "; ".join(ungrounded))
-        if changed and not scope_answer:
-            raise Refusal.coded("scope", "this candidate widens what is public; it needs one answer on exactly this list "
-                                "(ask once, then stage --scope-answer <run>#<question>):\n" + "\n".join(
-                                    f"{nid}:\n" + "\n".join("  " + l for l in change_lines(sc)) for nid, sc in changed.items()))
-        holds = ctx.read_holds()
-        for node in order:  # improve_publish p3: what the owner asked to keep local is not staged while its change is pending
-            hold_refusal(held_selection(holds, node.id, selected_source_paths(node.repo, node.rev, node.contract)),
-                         node.id, node.rev, "this candidate")
+        # fixes/stall p3: every check, the decision's included, before an operation is superseded or anything written.
+        pre = preflight(ctx, rev, journal, owner, scope_answer)
+        root, order, scopes, changed, holds, verification = (pre[k] for k in ("root", "order", "scopes", "changed", "holds", "verification"))
         op = {"id": now(), "command": "stage", "root": root.id, "root_rev": root.rev,
               "order": [n.id for n in order], "status": "staging", "notes": [], "repositories": {}}
         if owner:
             op["owner"] = owner
-        if changed:
+        if scope_answer:
             op["scope_answer"] = scope_answer
+            op["scope_verification"] = verification
+        if changed:
             op["scope_change"] = {nid: [{k: c[k] for k in ("kind", "group", "adds", "because") if k in c} |
                                         {"selection": label_of(c["kind"], c)} for c in sc["change"]] for nid, sc in changed.items()}
         if previous and previous["status"] in UNFINISHED and held != owner:
@@ -1929,7 +2170,7 @@ def cmd_stage(ctx: Ctx, rev: str, message: str, extra_secrets: list[str], owner:
         results: dict[str, dict] = {}
         for node in order:
             results[node.id] = stage_repo(ctx, root, node, journal, results, message, op, extra_secrets,
-                                          scopes[node.id], scope_answer)
+                                          scopes[node.id], scope_answer, verification)
             op["repositories"][node.id] = {"source_rev": node.rev, **results[node.id]}
             ctx.write_journal(journal)
         op["status"] = "staged" if any(r["action"] == "staged" for r in results.values()) else "nothing to push"
@@ -2350,7 +2591,7 @@ def cmd_facts(ctx: Ctx, rev: str, with_runs: bool) -> dict:
            "repositories": [], "holds": holds, "operation": None}
     op = last_stage(journal)
     if op:
-        out["operation"] = {k: op.get(k) for k in ("id", "status", "owner", "scope_answer", "scope_change", "root_rev", "completed_at")}
+        out["operation"] = {k: op.get(k) for k in ("id", "status", "owner", "scope_answer", "scope_verification", "scope_change", "root_rev", "completed_at")}
     for node in postorder(root):
         state = journal["repositories"].get(node.id)
         published = entries(state, "published") if state else []
@@ -2431,14 +2672,45 @@ def cmd_facts(ctx: Ctx, rev: str, with_runs: bool) -> dict:
     return out
 
 
-def scope_proposal(report_repos: list[dict]) -> dict:
-    """The build's scope change as one proposal with stable item keys and a version (a digest of the candidate trees
-    and the items): what the page offers for one answer with item-level exclusions."""
+def canonical(doc) -> bytes:
+    """fixes/stall p3: the one canonical encoding WFE shares (core shared/canonical.ts canonicalJson): sorted keys, no
+    whitespace, UTF-8 without ASCII escaping."""
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def proposal_digest(doc: dict) -> str:
+    return "sha256:" + hashlib.sha256(canonical({k: v for k, v in doc.items() if k != "digest"})).hexdigest()
+
+
+def proposal_version(repos: list[dict], items: list[dict]) -> str:
+    """The short identity (16 hex) over the repositories' {id, candidate_tree, source_rev} and the items'
+    {key, repository, selection, group, adds, because}, as before fixes/stall p3 (json.dumps defaults)."""
+    core_repos = [{k: r[k] for k in ("id", "candidate_tree", "source_rev")} for r in repos]
+    core_items = [{k: i.get(k) for k in ("key", "repository", "selection", "group", "adds", "because")} for i in items]
+    return hashlib.sha256(json.dumps({"repositories": core_repos, "items": core_items}, sort_keys=True).encode()).hexdigest()[:16]
+
+
+SELECTION_FIELDS = ("kind", "public", "from", "exclude", "path", "id", "files", "revision")
+
+
+def scope_proposal(report_repos: list[dict], root: dict | None = None) -> dict:
+    """The build's scope change as one proposal with stable item keys, a version (the short identity of the candidate
+    trees and the items) and, since fixes/stall p3, everything staging verifies against: the target and root revision,
+    each repository's destination, place in the graph, baseline (the answered scope it widens) and local exclusions,
+    each item's selection, and the full digest over all of it (canonical JSON). WFE binds a question to it."""
     items = [{"key": f"{r['id']} {label_of(c['kind'], c)}", "repository": r["id"], "selection": label_of(c["kind"], c),
-              "group": c["group"], "adds": c["adds"], "because": c.get("because")} for r in report_repos for c in r["scope_change"]]
-    repos = [{"id": r["id"], "candidate_tree": r["candidate_tree"], "source_rev": r["source_rev"]} for r in report_repos]
-    version = hashlib.sha256(json.dumps({"repositories": repos, "items": items}, sort_keys=True).encode()).hexdigest()[:16]
-    return {"schema": "agdev.publication.v1.scope-proposal", "version": version, "repositories": repos, "items": items}
+              "group": c["group"], "adds": c["adds"], "because": c.get("because"),
+              "detail": {k: c[k] for k in SELECTION_FIELDS if k in c}} for r in report_repos for c in r["scope_change"]]
+    repos = [{"id": r["id"], "candidate_tree": r["candidate_tree"], "source_rev": r["source_rev"],
+              **({k: r[k] for k in ("destination", "path", "parent", "baseline", "local", "gitlinks") if k in r})}
+             for r in report_repos]
+    doc = {"schema": "agdev.publication.v1.scope-proposal", "version": proposal_version(repos, items),
+           "repositories": repos, "items": items}
+    if root is not None:
+        doc.update(target=root["id"], root_rev=root["rev"], contract=root["contract"],
+                   edges=[{"parent": r["parent"], "child": r["id"], "path": r["path"]} for r in report_repos if r.get("parent")])
+        doc["digest"] = proposal_digest(doc)
+    return doc
 
 
 # ---------------------------------------------------------------- plan / build / status / convert
@@ -2467,6 +2739,7 @@ def cmd_build(ctx: Ctx, rev: str, out: Path, extra_secrets: list[str]) -> dict:
     journal = ctx.read_journal()
     root = discover(ctx, rev)
     report = {"root": root.id, "problems": validate(ctx, root, journal), "repositories": []}
+    parents = {c.id: n.id for n in postorder(root) for c in n.children}
     for node in postorder(root):
         links = {}
         for child in node.children:
@@ -2483,7 +2756,13 @@ def cmd_build(ctx: Ctx, rev: str, out: Path, extra_secrets: list[str]) -> dict:
             tree = tree_of(Path(tmp), out / node.name, [g for g in info["gitlinks"] if g[1]])
         info["gitlinks"] = [(path, commit or "not yet staged") for path, commit in info["gitlinks"]]
         scope = scope_of(ctx, node, journal)
+        last = (entries(journal["repositories"].get(node.id) or {"publications": []}, "published") or [None])[-1]
         report["repositories"].append({"id": node.id, "source_rev": node.rev, "out": (out / node.name).as_posix(),
+                                       "destination": node.contract["destination"], "path": node.path,
+                                       "parent": parents.get(node.id),
+                                       "baseline": {"answered_by": scope["answered_by"],
+                                                    "source_rev": last["source_rev"] if last else None,
+                                                    "candidate_tree": last["candidate_tree"] if last else None},
                                        "candidate_tree": tree, "files": len(info["files"]), "inputs": info["inputs"],
                                        "gitlinks": info["gitlinks"], "findings": findings,
                                        "private_names": {"searched": sorted(private_projects()), "allowed": kept},
@@ -2495,7 +2774,7 @@ def cmd_build(ctx: Ctx, rev: str, out: Path, extra_secrets: list[str]) -> dict:
             raise Refusal.coded("contract", f"{node.id} is not grounded: " + "; ".join(scope["not_grounded"]))
         held = held_selection(ctx.read_holds(), node.id, selected_source_paths(node.repo, node.rev, node.contract))
         report["repositories"][-1]["holds"] = [{"path": h["path"], "request": h["request"], "selects": p[:10]} for h, p in held]
-    report["scope_proposal"] = scope_proposal(report["repositories"])
+    report["scope_proposal"] = scope_proposal(report["repositories"], {"id": root.id, "rev": root.rev, "contract": ctx.contract})
     return report
 
 
@@ -2634,9 +2913,12 @@ def main() -> None:
     parser.add_argument("--contract", default=DEFAULT_CONTRACT, help="root contract path inside the source repository")
     parser.add_argument("--secrets", action="append", default=[], help="extra workspace KEY=VALUE file to search for")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "build", "stage"):
+    for name in ("plan", "build", "stage", "verify"):
         sub = commands.add_parser(name)
         sub.add_argument("--rev", default="HEAD")
+        if name == "verify":
+            sub.add_argument("--owner", help="the run the staging would belong to, e.g. publisher/publish/run-003")
+            sub.add_argument("--scope-answer", metavar="RUN#QUESTION", help="the bound question whose decision to verify")
         if name == "build":
             sub.add_argument("--out", type=Path, required=True)
         if name == "stage":
@@ -2680,6 +2962,8 @@ def main() -> None:
             result = cmd_build(ctx, args.rev, args.out.resolve(), args.secrets)
         elif args.command == "stage":
             result = cmd_stage(ctx, args.rev, args.message, args.secrets, args.owner, args.take_over, args.scope_answer)
+        elif args.command == "verify":
+            result = cmd_verify(ctx, args.rev, args.owner, args.scope_answer)
         elif args.command == "runs":
             result = cmd_runs(ctx, args.rev)
         elif args.command == "facts":
