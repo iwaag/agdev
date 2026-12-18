@@ -182,14 +182,24 @@ function submoduleSource(source: string, url: string, path: string): string {
 // submodules at the commits it pins. Fast-forward only.
 export async function acquire(ctx: SummonContext, src: { url: string; commit: string; path?: string; project?: string }, o: AcquireOptions, steps: SummonStep[]): Promise<AcquiredRepo> {
   const g = needGitea(ctx)
-  if (!COMMIT_PATTERN.test(src.commit)) throw new Refusal(`"${src.commit}" is not a full commit id (40 hex)`)
+  // A 7-39 hex abbreviation is resolved after the fetch, and only when it names one commit there; a plan's
+  // commit stays a full id (the catalog checks that), so what a plan pins is never ambiguous.
+  const abbreviated = !COMMIT_PATTERN.test(src.commit) && /^[0-9a-f]{7,39}$/.test(src.commit)
+  if (!abbreviated && !COMMIT_PATTERN.test(src.commit)) throw new Refusal(`"${src.commit}" is not a commit id: give 40 hex, or an abbreviation of 7 or more hex digits (it is expanded against ${src.url} after fetching)`)
   const name = o.name ?? repositoryName(src.url)
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(name)) throw new Refusal(`"${name}" (from ${src.url}) is not a repository name`)
+  const path = src.path ?? '.'
+  const mirror = await fetchMirror(ctx, src.url, o.fetched)
+  if (abbreviated) {
+    const r = await git(mirror, ['rev-parse', '--verify', '-q', `${src.commit}^{commit}`])
+    const full = r.stdout.trim()
+    if (r.code !== 0 || !COMMIT_PATTERN.test(full)) throw new Refusal(`${src.url} has no single commit starting ${src.commit} (unknown or ambiguous); give more digits or the full 40-hex id (git rev-parse in a clone expands it)`)
+    steps.push({ name: `expand ${src.commit}`, status: 'done', detail: `${src.commit} is ${full} in ${src.url}` })
+    src = { ...src, commit: full }
+  }
   const key = `${name}@${src.commit}`
   const known = o.seen.get(key)
   if (known) return known
-  const path = src.path ?? '.'
-  const mirror = await fetchMirror(ctx, src.url, o.fetched)
   if ((await git(mirror, ['cat-file', '-e', `${src.commit}^{commit}`])).code !== 0) throw new Refusal(`${src.url} has no commit ${src.commit} (on any branch)`)
   if (src.project) {
     const pt = await git(mirror, ['show', `${src.commit}:project.yaml`])
@@ -917,7 +927,7 @@ async function servedRelease(deployDir: string): Promise<string | null> {
   return readlink(join(deployDir, 'current')).catch(() => null)
 }
 // The last deployment per destination folder (who, which roles, how it ended, what was served after it).
-interface DeployRecord { project: string; roles: string[]; status: 'done' | 'failed'; at: string; serving: string | null; detail: string }
+interface DeployRecord { project: string; roles: string[]; status: 'done' | 'failed'; at: string; serving: string | null; detail: string; commit?: string }
 const deploymentsFile = (area: string) => join(summonDir(area), 'deployments.json')
 
 // ---- apply ---------------------------------------------------------------------------
@@ -1078,10 +1088,16 @@ export async function apply(ctx: SummonContext, o: { plan?: string; dryRun?: boo
         const changedHolder = mine.some(role => prevRoles?.roles?.[role] && prevRoles.roles[role]!.project !== project)
         const last = deployState[dir]
         const failedBefore = last?.project === project && last.status === 'failed'
+        // The checkout's HEAD against the commit of this folder's last successful deployment by this project:
+        // a workspace advanced by `summon acquire` (or by hand) since then is served from the old build.
+        // A record without a commit (written before this was kept) counts as unknown: deployed once more.
+        const headNow = ws.path && !willObtain.has(project) ? (await git(sourceRootOf(ws.path), ['rev-parse', '--verify', '-q', 'HEAD'])).stdout.trim() : ''
+        const stale = !!headNow && last?.project === project && last.status === 'done' && last.commit !== headNow
         const why = touched.has(project) || willObtain.has(project) ? 'obtained or moved'
           : missing.length ? `${missing.join(', ')} missing`
             : changedHolder ? 'the holder changed'
-              : failedBefore ? `the last deployment failed (${last.at})` : null
+              : failedBefore ? `the last deployment failed (${last.at})`
+                : stale ? (last.commit ? `the workspace is at ${short(headNow)}, deployed ${short(last.commit)}` : `the workspace is at ${short(headNow)}; the last deployment recorded no commit`) : null
         if (!why) continue
         const serving = await servedRelease(deployDir)
         entries.find(e => e.project === project)?.actions.push('deploy')
@@ -1089,7 +1105,8 @@ export async function apply(ctx: SummonContext, o: { plan?: string; dryRun?: boo
         const src = sourceRootOf(ws.path)
         const record = async (status: 'done' | 'failed', detail: string) => {
           const now = await servedRelease(deployDir)
-          deployState[dir] = { project, roles: mine, status, at: new Date().toISOString(), serving: now, detail }
+          const commit = (await git(src, ['rev-parse', '--verify', '-q', 'HEAD'])).stdout.trim() || undefined
+          deployState[dir] = { project, roles: mine, status, at: new Date().toISOString(), serving: now, detail, ...(status === 'done' && commit ? { commit } : {}) }
           await mkdir(summonDir(ctx.area), { recursive: true })
           await atomicWrite(deploymentsFile(ctx.area), `${JSON.stringify(deployState, null, 1)}\n`)
           deployments.push({ name: `deploy ${project}`, status, detail: status === 'done' ? `${mine.join(', ')}: ${detail}` : `${mine.join(', ')}: ${detail}; still serving: ${now ?? 'nothing'}` })

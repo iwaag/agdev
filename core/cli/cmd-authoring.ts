@@ -1096,7 +1096,7 @@ first authoring prompt and the prompt for executing a workflow.
 
 --installed-url <url> (workflow_editor p13): the operating area's authoring
 entry instead, written by the release script: <area>/authoring/AGENTS.md and
-CLAUDE.md, using <area>/bin/wfe, the installed docs and the published editor
+CLAUDE.md, using <area>/bin/agdev core, the installed docs and the published editor
 URL. It sits beside the workspaces, never above them, so executing agents'
 harnesses do not load it.` },
   { name: "nodes", run: cmdNodes, help: NODES_HELP },

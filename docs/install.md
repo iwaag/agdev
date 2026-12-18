@@ -130,7 +130,7 @@ $A bootstrap-projects --dry-run && $A bootstrap-projects      # the summoner arr
 The core starts headless: it has no browser page of its own (purify_agdev p2). The CLI is
 `W="sudo -u agdev-exec /srv/agdev/data/area/bin/agdev core"`; the API answers at
 `http://<public_host>:8082/wfe/api/` (and on the service port, `/api/`). Gitea is
-`http://<public_host>:8080/` (the owner's password is in `/srv/agdev/config/secrets/gitea_owner_password`).
+`http://<public_host>:<gitea port>/` (`[ports] gitea` in `instance.toml`, default 8080; the owner's password is in `/srv/agdev/config/secrets/gitea_owner_password`).
 `/wfe/` answers 503 naming the `editor-page` role and `/hangout/` the `conversation-page` role until
 projects fill them. From the CLI: write what this machine is for in the system context, then request
 `summoner/propose` with your wish, which can include the pages (the editor page: project `agdevgui`,
@@ -488,6 +488,51 @@ state, and the outcome reaches the owner directly, through the alert sender. The
 rollback: a failed health check leaves the release selected, with evidence in
 `lifecycle/updates/<id>.json` and a store copy in `lifecycle/backups/<id>/`. A person or the
 development host repairs with `agdevctl` (or `agdev-remote repair`), or by deploying another commit.
+
+### Which launcher a site has, by core version
+
+The CLI of an installed core is `<area>/bin/wfe` before the agdev_core_redesign p6 rename, and
+`<area>/bin/agdev core …` after it (the public core `3358dad` is after it; a site reports `460e423` as one before it, not checked against the
+public history here). No `bin/wfe` is written after the rename, and an installer-written one is removed on the next activation. `agdev core` does not exist before the rename. A site
+that has not taken the newer core keeps `bin/wfe`; use what `ls <area>/bin` shows. A guide that writes `$W` names the
+launcher of the core it was written for.
+
+### Changing the Gitea port
+
+`[ports] gitea` (default 8080) is where the owned Gitea listens. `init`/`activate` refuse a port that is in use
+(`ports in use on this host: gitea=8080`); on WSL2 in mirrored networking mode a Windows service can hold it.
+Choose another port in `instance.toml` before the first `init` (`gitea = 8081`; `web`, `wfe` and `present`
+are set the same way) and use it wherever a guide writes 8080. Changing it on an installation that already exists
+also changes every remote and registered URL that names it, which this guide has no tested recipe for: do it at
+an idle point and check `agdevctl status` and `git ls-remote` against the Gitea afterwards.
+
+### Taking a newer core (`activate`) and going back
+
+Merge the public core into the site's `<owner>/agdev` on its Gitea, push, then `agdevctl activate main`
+(or request it through `agdev-update request <full sha>`). `activate` stops the native services, selects the
+release, starts them, and prints the health check; the check is the last step, so a failure of it leaves the new
+release selected and running. There is no automatic rollback. To go back, activate the earlier commit
+(`agdevctl activate <earlier full sha>`, or `agdev-update request <earlier full sha> --reason …`): a release
+reads the same settings, so none need rewriting. When the health check itself cannot run (the old tool
+calling a launcher the new release removed), nothing else was skipped: see `agdevctl status` (release,
+services running) and run `agdevctl activate main` again with the installed tool, which is by then the newer one.
+
+An `agdevctl` from before p5 (a9e65e0) checks health through `<area>/bin/wfe`; run with a release built after p6
+(which removes that launcher) it ends `FileNotFoundError … bin/wfe`, exit 1, *after* the release was selected and the
+services and web were started: the health print is the only step `activate` has after that. The running tool is the old
+one, but the activation already installed the new `agdevctl` in `config/install/`. Check with
+`config/install/agdevctl --config config/instance.toml status` (release, services running); nothing needs undoing, and
+a later `activate` (a full stop, select, start, check) runs the new tool. This tool, and `agdev-child`, `agdev-remote`
+and the release script, no longer call `bin/wfe` anywhere; only a stale old installed tool does.
+
+### Who may reach `/wfe/` and the API
+
+None of the core's HTTP surfaces (`/wfe/`, `/wfe/api/`, the service port, a guild page) has a login. The core
+binds `bind` (default `0.0.0.0`) and answers anyone who can reach `<public_host>:<web port>`. The `--origins` list only
+decides which *browser pages* may write (a cross-origin check, not authentication); a script can still send a write.
+Keep the port on a trusted network or behind a firewall or reverse proxy that authenticates; `bind = "127.0.0.1"`
+limits it to the host. Worker and peer routes use bearer tokens, and the instance id catches a wrong destination
+(see *Instance identity*); that is not user authentication either. This run adds none.
 
 ## Workers
 

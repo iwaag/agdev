@@ -25,7 +25,9 @@ For an entry with `state: summoned`:
    ancestor of `commit`, `main` moves forward. Otherwise the entry is refused,
    and the refusal names both heads and their merge base. When they have no
    common history, the refusal says that they are unrelated. Merging is a
-   person's or an agent's work, not apply's.
+   person's or an agent's work, not apply's (*A site copy that diverged*, below).
+   `agdev core summon acquire` accepts an abbreviated `<commit>` (7 to 39 hex): it is expanded after
+   fetching `source`, and refused when it names no commit or more than one there. A plan's `commit` stays a full id.
 4. **Submodules.** `.gitmodules` is read at `commit`, and so is the gitlink of
    each path. A relative URL (`../x.git`) is resolved against `source`. Each
    submodule is acquired, recursively, at the commit the superproject pins and
@@ -149,6 +151,22 @@ The credential to write the home is the owner's own token on the home's Gitea, w
 inventory entry (`agdev-child` `[child] home_token` places it on a child; see *Reading a source that needs a
 credential*). On Linux it is kept where the core account can read it (`data/state/gitea/`), not in the root-only
 `config/secrets/`.
+
+### A site copy that diverged (merging the public version)
+
+A site's copy of a public project (`<owner>/<project>` on its Gitea) gains that site's own run records, so it
+is no fast-forward of the public version and `acquire` refuses it ("diverged from …"). Two supported ways:
+
+- **Standing:** `agdev core summon follow <owner>/<project> --from <public url> --merge` (below). Each check merges the
+  home's head into the local `main` and pushes the merge; a conflict changes nothing and is reported. After it, `acquire`
+  of a commit the copy now contains answers `main … already contains …`. Use it for a project whose public version the
+  site keeps taking.
+- **Once, by hand:** clone the site's copy, fetch the public `main`, merge the wanted full commit, push to the site's
+  Gitea (`agdev core gitea git -- push origin HEAD:main`, which carries the credential), then `acquire` the same commit.
+  The checkout an agent account owns is touched as that account (`sudo -u <account>`), or from a temporary clone, because
+  git refuses another user's checkout (`dubious ownership`).
+
+A site that took neither `--merge` nor the hand merge stays at its own `main`; nothing is lost, and apply only refuses.
 
 ### Follow with merge: a system project with its own history (update_from_parent p2)
 
@@ -322,7 +340,11 @@ both hangout roles deploys once), when:
 - the workspace was obtained or moved;
 - a pointer of the role (`current`, `renderer-current`) is missing (first assignment, a deployment lost);
 - the role's holder changed since the last apply (a change of provider);
-- the last deployment of that folder by the same project failed (`agdev core summon apply` retries it).
+- the last deployment of that folder by the same project failed (`agdev core summon apply` retries it);
+- the project's checkout is at a different commit than the last successful deployment of that folder recorded
+  (`commit` in `deployments.json`): a workspace advanced by `summon acquire` (which moves the checkout itself, so apply
+  does not count it as moved) is deployed by the next apply. A deployment recorded before commits were kept counts once as
+  unknown and is repeated; the repeat reuses a complete release of the same commit.
 
 Its last output line is reported. A failure is reported with what the folder still serves
 (`current` is moved only by a complete deployment), and recorded in
