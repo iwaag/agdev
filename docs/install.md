@@ -517,6 +517,18 @@ reads the same settings, so none need rewriting. When the health check itself ca
 calling a launcher the new release removed), nothing else was skipped: see `agdevctl status` (release,
 services running) and run `agdevctl activate main` again with the installed tool, which is by then the newer one.
 
+`activate` does not write the executor's and Observer's settings (see the paragraph on them above), so *a release
+reads the same settings* holds for a site whose settings are from p4 or later. A site whose core is from before p4
+(its `data/state/agautolab/wfexec.toml` and `data/state/agobserver/workflow.toml` say
+`wfe = ["<area>/bin/wfe"]`, no `exec_store`, no `[policy] api`) activated to a release after p6 (no `bin/wfe`): the
+executor and Observer of that release read `<area>/bin/wfe`, find it gone while `<area>/bin/agdev` is there, and use
+`["<area>/bin/agdev", "core"]` instead, saying so in their start log. They run, but without the explicit
+`exec_store` and policy `api` (the executor claims on every pass, the policy watch stays off). Finish the update with
+`agdevctl services-config --restart` at an idle point; it writes the settings, and the log line stops. A release
+from before this fallback does not have it: there, every executor tick fails with `No such file … bin/wfe` and the
+node goes silent until `services-config --restart` is run (it needs no running service:
+`config/install/agdevctl --config config/instance.toml services-config --restart`).
+
 An `agdevctl` from before p5 (a9e65e0) checks health through `<area>/bin/wfe`; run with a release built after p6
 (which removes that launcher) it ends `FileNotFoundError … bin/wfe`, exit 1, *after* the release was selected and the
 services and web were started: the health print is the only step `activate` has after that. The running tool is the old

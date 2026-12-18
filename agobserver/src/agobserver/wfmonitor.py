@@ -53,6 +53,19 @@ HEALTH_SCHEMA = "agobserver.workflow-health.v1"
 JUDGMENT_TIMEOUT = 150.0
 
 
+def current_launcher(wfe: list[str], path: Path) -> list[str]:
+    """A release after agdev_core_redesign p6 has no <area>/bin/wfe. Settings written before p4 still name it, and
+    `activate` does not rewrite them; `<area>/bin/wfe <cmd>` is `<area>/bin/agdev core <cmd>`. Use the latter,
+    say so, and name the command that writes the setting."""
+    if len(wfe) == 1 and Path(wfe[0]).name == "wfe" and not Path(wfe[0]).exists():
+        agdev = Path(wfe[0]).with_name("agdev")
+        if agdev.exists():
+            print(f"{path}: `wfe` names {wfe[0]}, which this release no longer has; using [{str(agdev)!r}, 'core']. "
+                  "Run `agdevctl services-config --restart` to write the setting.", file=sys.stderr, flush=True)
+            return [str(agdev), "core"]
+    return wfe
+
+
 @dataclass
 class Settings:
     wfe: list[str]
@@ -80,7 +93,7 @@ class Settings:
         api = (data.get("policy") or {}).get("api")
         if api is not None and policy_api_problem(api):
             raise SystemExit(f"{path}: [policy] api {api!r} {policy_api_problem(api)}; nothing was started")
-        return Settings(wfe=list(wfe) if isinstance(wfe, list) else [str(wfe)], channel=str(data.get("channel") or "observer"),
+        return Settings(wfe=current_launcher(list(wfe) if isinstance(wfe, list) else [str(wfe)], path), channel=str(data.get("channel") or "observer"),
                         interval=float(data.get("interval_seconds") or 60), enabled=bool(data.get("enabled", True)),
                         timing={k: float(v) for k, v in (data.get("timing") or {}).items()}, recovery=dict(data.get("recovery") or {}),
                         judge=bool(data.get("judge", True)), roles=str(data["roles"]) if data.get("roles") else None,

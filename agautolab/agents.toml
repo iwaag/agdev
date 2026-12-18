@@ -38,12 +38,18 @@ effort = "high"
 
 # Mistral 5 Flash Preview (MXFP4 GGUF, llama.cpp) on the author's workstation: pj-localllm project service `localllm/mistral5-flash`,
 # an Anthropic Messages API proxy (not ollama; the proxy rewrites the model field). `base_url` is this model's own
-# endpoint (read by the agcode launch, agautolab.wfexec). The first call after idle waits ~2 min for the model load
-# (request timeout is 1800 s); it answers 503 overloaded_error while an ollama model is loaded. Context 65536, one
-# slot. effort "low": plain answers in seconds instead of long thinking; sampling is forced by the server.
+# endpoint (read by the agcode launch, agautolab.wfexec). Context 1048576 (the model's trained maximum; localllm
+# freework/run-a-005, one slot, ~256 GiB RSS): agcode sends the whole conversation each turn and has no window of its
+# own or compaction, so nothing here caps it. Prefill is slow at depth (~196 tok/s at 129K, ~163 tok/s at 232K: a
+# 232K prompt takes ~1430 s before the first token, non-streaming), so `request_timeout_s` is 3600, the proxy's own
+# ceiling for a backend request (agcode does not stream; the attempt's deadline still bounds it). The first call
+# after idle waits ~2 min for the model load; it answers 503 overloaded_error while another model holds the memory
+# (it needs ~270 GiB free). `max_tokens` 65536 is localllm's recommendation. effort "low": plain answers in seconds
+# instead of long thinking; sampling is forced by the server.
 [models."localllm/mistral5-flash"]
 base_url = "http://localhost:18136"
-max_tokens = 32768
+max_tokens = 65536
+request_timeout_s = 3600
 effort = "low"
 
 # The Claude Code alias: the newest Sonnet the installed CLI knows.

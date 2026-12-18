@@ -267,6 +267,19 @@ def _profile_names() -> list[str]:
     return sorted(names)
 
 
+def current_launcher(wfe: list[str], path: Path) -> list[str]:
+    """A release after agdev_core_redesign p6 has no <area>/bin/wfe. Settings written before p4 still name it, and
+    `activate` does not rewrite them; `<area>/bin/wfe <cmd>` is `<area>/bin/agdev core <cmd>`. Use the latter,
+    say so, and name the command that writes the setting."""
+    if len(wfe) == 1 and Path(wfe[0]).name == "wfe" and not Path(wfe[0]).exists():
+        agdev = Path(wfe[0]).with_name("agdev")
+        if agdev.exists():
+            print(f"{path}: `wfe` names {wfe[0]}, which this release no longer has; using [{str(agdev)!r}, 'core']. "
+                  "Run `agdevctl services-config --restart` to write the setting.", file=sys.stderr, flush=True)
+            return [str(agdev), "core"]
+    return wfe
+
+
 @dataclass
 class Settings:
     wfe: list[str]
@@ -331,7 +344,7 @@ class Settings:
         return Settings(
             exec_store=explicit.get("exec_store"),
             worker_area=explicit.get("worker_area"),
-            wfe=list(wfe) if isinstance(wfe, list) else [str(wfe)],
+            wfe=current_launcher(list(wfe) if isinstance(wfe, list) else [str(wfe)], path),
             worker=str(data.get("worker") or ""),
             lanes=[str(x) for x in (data.get("lanes") or []) if str(x) != DEFAULT_LANE],
             agent_command=list(data["agent_command"]) if data.get("agent_command") else None,
@@ -712,7 +725,10 @@ class Executor:
         if agent.harness == "agcode":
             # ultracheap_task p1: agcode with the executor's request timeout (agautolab/agcode_run.py).
             argv = [("agautolab.agcode_run" if a == "agag.agcode" else a) for a in argv]
-            env["AGCODE_REQUEST_TIMEOUT_S"] = str(int(self.s.agcode_request_timeout_s))
+            # A model may declare its own `request_timeout_s` (a slow, wide-context model, e.g. a 1M window with a
+            # prefill of ~160-200 tokens/s); it replaces the executor-wide default for that model only.
+            request_timeout = agent.model_options.get("request_timeout_s") or self.s.agcode_request_timeout_s
+            env["AGCODE_REQUEST_TIMEOUT_S"] = str(int(float(request_timeout)))
             env["AGCODE_OUTPUT_LIMIT_REPEATS"] = str(self.s.agcode_output_limit_repeats)
             # ochestration_knowledge p3: the model's declared thinking effort, sent as output_config.effort.
             if agent.model_options.get("effort"):
